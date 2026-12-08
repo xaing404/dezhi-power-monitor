@@ -1,0 +1,23 @@
+{
+  "roomChargeType": "BILL",
+  "communicationCode": "TEST000000001",
+  "electricNumber": "100000000003",
+  "roomId": "1000000000000000001",
+  "roomType": "PROPERTY",
+  "deviceId": "1000000000000000002",
+  "deviceName": "1-101",
+  "deviceStatus": "normal",
+  "deviceStatusName": "正常",
+  "online": true,
+  "overdue": false,
+  "chargeTypeDetail": {
+    "balance": null
+  },
+  "buyElecTypeDetail": {
+    "electricBalance": null
+  },
+  "billTypeDetail": {
+    "fee": 120.0,
+    "billCount": 2
+  }
+}

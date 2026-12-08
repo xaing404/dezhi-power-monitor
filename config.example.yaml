@@ -1,0 +1,115 @@
+# 复制为 config.yaml 后修改。凭证建议走环境变量（见 .env.example），不要提交到仓库。
+#
+# 端点来源：docs/05-端点结论.md（已通过 103 响应验证路径存在）
+# 注意：C 端与 B 端同一主机，前缀不同 —— /api/applet/** 与 /api/web/**
+gateway:
+  base_url: "https://dm.delixi-electric.com"
+  timeout: 10
+  verify_tls: true
+  min_interval: 0.4        # 两次请求最小间隔（秒），别调太小
+  max_retries: 3
+  user_agent: "dezhi-probe/1.0"
+
+auth:
+  # token  : 从小程序抓包获得的 token（C 端唯一可行方式）
+  # password: 仅 B 端账号可用；C 端登录是短信 + wx.login，无法离线复现
+  mode: token
+  header_name: "token"
+  login_path: "api/web/account/login"
+  username: ""
+  password: ""
+  token: ""                # 也可用环境变量 DEZHI_TOKEN 注入
+  token_file: ".state/token.json"
+  token_ttl_hours: 12
+  extra_login_params: {}   # 例如 {"companyCode": "xxx"}
+
+# 房间三要素。填了 id/type 就能跳过 overview，每次查询从 2 次请求降到 1 次。
+room:
+  code: ""                 # 页面「编码」= communicationCode，如 YOUR_ROOM_CODE
+  id: ""                   # roomId，如 YOUR_ROOM_ID
+  type: ""                 # roomType，如 PROPERTY
+  name: ""                 # 展示名，如 YOUR_ROOM_NAME
+
+endpoints:
+  room_list: "api/applet/user/bill/overview"
+  room_detail: "api/applet/user/bill/roomOverviewDetail"
+  balance: "api/applet/user/bill/roomOverviewDetail"
+  balance_candidates:
+    - "api/applet/user/bill/roomOverviewDetail"
+    - "api/applet/user/bill/deviceBalance"
+  unit_price: "api/applet/user/bill/getElectricUnitPrice"
+  trend: "api/applet/user/bill/deviceElectricTrending"
+
+params:
+  room_id: "roomId"
+  room_type: "roomType"
+  device_id: "deviceId"
+  room_code: ""            # C 端不作为请求参数，仅用于本地匹配 electricNumber
+  page_num: "pageNum"
+  page_size: "pageSize"
+  page_size_value: 50
+  time_granularity: "timeGranularity"
+
+parse:
+  # 按 roomChargeType 三选一，顺序即优先级
+  amount_paths:
+    - "chargeTypeDetail.balance"          # CHARGE 类型：剩余金额(元)
+    - "buyElecTypeDetail.electricBalance" # BUY_ELEC 类型：剩余电量/余额
+    - "billTypeDetail.fee"                # BILL 类型：应缴费用
+    - "electricBalance"
+    - "balance"
+    - "surplusMoney"
+    - "remainMoney"
+    - "money"
+    - "amount"
+  # 今日已花费 = todayElectricUsed × 电价（平台随余额响应免费带回）
+  today_kwh_paths:
+    - "chargeTypeDetail.todayElectricUsed"
+    - "buyElecTypeDetail.todayElectricUsed"
+  status_paths: ["state", "status", "meterState", "roomState", "deviceState"]
+  unit: "CNY"
+
+alert:
+  threshold: 10.0          # 预警线：余额 ≤ 此值写 ALERT，仅日志
+  mail_threshold: 5.0      # 告警线：余额 ≤ 此值写 ALERT + 发邮件（两级独立去重）
+  webhook: ""              # 留空 = 只写本地日志
+  webhook_kind: generic    # generic | wecom | dingtalk | serverchan
+  quiet_hours: "23:00-07:00"   # 空字符串表示不静默
+  defer_in_quiet: true     # 静默期命中则挂起，结束后首次运行补记一次
+  min_interval_hours: 6    # 同一级别两次告警的最小间隔
+  spike:
+    enabled: true
+    threshold: 4.0         # 元/小时，超过即告警
+    window_minutes: 60     # 目标窗口：最近一小时
+    min_gap_minutes: 20    # 间隔太短，噪声大，不判
+    max_gap_minutes: 90    # 间隔太长，错过巡检，不判
+    cooldown_hours: 2      # 两次高耗告警的最小间隔
+    ignore_quiet_hours: true  # 安全告警，默认突破静默
+
+notify:
+  channels: ["log", "email"]
+  email:
+    enabled: true
+    smtp_host: "smtp.qq.com"
+    smtp_port: 465         # 465 用 SSL；587 需把 use_ssl 设为 false 走 STARTTLS
+    use_ssl: true
+    username: ""           # 发件 QQ 邮箱，走 .env 的 DEZHI_SMTP_USER
+    auth_code: ""          # QQ 邮箱授权码（不是登录密码），走 DEZHI_SMTP_AUTH_CODE
+    sender: ""             # 留空 = username
+    recipients: []         # 收件人列表，走 .env 的 DEZHI_MAIL_TO（逗号分隔）
+    subject_prefix: "[德智用电]"
+    timeout: 15
+
+stats:
+  timezone: "Asia/Shanghai"
+  # 固定电价（元/kWh）。学校统一定价时填这里，如 "0.5500"；留空则调用接口并缓存
+  unit_price: ""
+  trend_days: 7            # report 默认展示天数
+  unit_price_ttl_hours: 24 # 电价缓存时长（仅未固定电价时生效）
+  daily_summary:
+    enabled: false         # 每日汇总邮件，默认关闭
+    at: "09:00"
+
+storage:
+  sqlite: ".state/readings.db"
+  failed_dir: ".state/failed"

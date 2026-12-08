@@ -1,0 +1,24 @@
+# 版本库与本地数据
+.git
+.gitignore
+.state
+.workbuddy-ai
+config.yaml
+.env
+.env.*
+
+# Python 缓存
+__pycache__
+*.py[cod]
+.pytest_cache
+.venv
+venv
+
+# 非运行时产物
+tests
+docs
+recon
+unpacked
+scripts
+*.md
+!requirements.txt

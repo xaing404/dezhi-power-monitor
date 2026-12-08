@@ -1,0 +1,266 @@
+"""配置加载：YAML 覆盖内置默认值，环境变量优先级最高。
+
+所有可变量（端点路径、参数名、解析路径、告警阈值、通知邮箱、统计周期）都在这里，
+抓包结论或使用偏好变化时只需要改 config.yaml / .env，不用改代码。
+
+加载顺序（后者覆盖前者）：
+    1. DEFAULTS
+    2. config.yaml（或 DEZHI_CONFIG 指定的文件）
+    3. .env 文件（KEY=VALUE，不覆盖已存在的真实环境变量）
+    4. 进程环境变量
+"""
+
+from __future__ import annotations
+
+import copy
+import os
+from pathlib import Path
+from typing import Any
+
+import yaml
+
+DEFAULTS: dict[str, Any] = {
+    "gateway": {
+        # C 端与 B 端同一主机，路径前缀不同：/api/applet/** 与 /api/web/**
+        "base_url": "https://dm.delixi-electric.com",
+        "timeout": 10,
+        "verify_tls": True,
+        "min_interval": 0.4,
+        "max_retries": 3,
+        "user_agent": "dezhi-probe/1.0",
+    },
+    "auth": {
+        "mode": "token",                 # token | password
+        "header_name": "token",
+        "login_path": "api/web/account/login",   # B 端账号密码；C 端仅短信+wx.login
+        "username": "",
+        "password": "",
+        "token": "",
+        "token_file": ".state/token.json",
+        "token_ttl_hours": 12,
+        "extra_login_params": {},
+    },
+    "room": {
+        # 填了 id/type 就能跳过 overview 请求（每次查询从 2 次降到 1 次）
+        "code": "",                      # 页面「编码」= communicationCode
+        "id": "",                        # roomId
+        "type": "",                      # roomType，如 PROPERTY / DORM
+        "name": "",                      # 展示名，如 YOUR_ROOM_NAME
+    },
+    "endpoints": {
+        "room_list": "api/applet/user/bill/overview",
+        "room_detail": "api/applet/user/bill/roomOverviewDetail",
+        "balance": "api/applet/user/bill/roomOverviewDetail",
+        "balance_candidates": [
+            "api/applet/user/bill/roomOverviewDetail",
+            "api/applet/user/bill/deviceBalance",
+        ],
+        "unit_price": "api/applet/user/bill/getElectricUnitPrice",
+        "trend": "api/applet/user/bill/deviceElectricTrending",
+    },
+    "params": {
+        "room_id": "roomId",
+        "room_type": "roomType",
+        "device_id": "deviceId",
+        "room_code": "",                 # C 端不作为请求参数，仅用于本地匹配
+        "page_num": "pageNum",
+        "page_size": "pageSize",
+        "page_size_value": 50,
+        "time_granularity": "timeGranularity",
+    },
+    "parse": {
+        "amount_paths": [
+            "chargeTypeDetail.balance",
+            "buyElecTypeDetail.electricBalance",
+            "billTypeDetail.fee",
+            "electricBalance",
+            "balance",
+            "surplusMoney",
+            "surplusAmount",
+            "surplus",
+            "remainMoney",
+            "remainAmount",
+            "remainingMoney",
+            "money",
+            "amount",
+        ],
+        "today_kwh_paths": [
+            "chargeTypeDetail.todayElectricUsed",
+            "buyElecTypeDetail.todayElectricUsed",
+        ],
+        "status_paths": ["state", "status", "meterState", "roomState", "deviceState"],
+        "unit": "CNY",
+    },
+    "alert": {
+        "threshold": 10.0,               # 预警线：低于即写 ALERT（仅日志）
+        "mail_threshold": 5.0,           # 告警线：低于即发邮件（同时写 ALERT）
+        "webhook": "",
+        "webhook_kind": "generic",       # generic | wecom | dingtalk | serverchan
+        "quiet_hours": "23:00-07:00",    # 空字符串表示不设静默
+        "defer_in_quiet": True,          # 静默期命中则顺延到结束时刻补记一次
+        "min_interval_hours": 6,         # 同一级别两次告警的最小间隔
+        "spike": {
+            "enabled": True,
+            "threshold": 4.0,            # 元/小时，超过即告警
+            "window_minutes": 60,        # 目标窗口：最近一小时
+            "min_gap_minutes": 20,       # 间隔太短，噪声大
+            "max_gap_minutes": 90,       # 间隔太长，数据过期
+            "cooldown_hours": 2,         # 两次高耗告警的最小间隔
+            "ignore_quiet_hours": True,  # 安全告警，默认突破静默
+        },
+    },
+    "notify": {
+        "channels": ["log", "email"],
+        "email": {
+            "enabled": True,
+            "smtp_host": "smtp.qq.com",
+            "smtp_port": 465,
+            "use_ssl": True,             # 465 走 SSL；587 自动 STARTTLS
+            "username": "",              # 发件 QQ 邮箱
+            "auth_code": "",             # QQ 邮箱授权码（不是登录密码）
+            "sender": "",                # 留空 = username
+            "recipients": [],            # 收件人列表
+            "subject_prefix": "[德智用电]",
+            "timeout": 15,
+        },
+    },
+    "stats": {
+        "timezone": "Asia/Shanghai",
+        "unit_price": None,              # 固定电价（元/kWh）；为空则调用接口并缓存
+        "trend_days": 7,                 # report 默认展示天数
+        "unit_price_ttl_hours": 24,      # 电价缓存时长（仅未固定电价时生效）
+        "daily_summary": {
+            "enabled": False,            # 每日汇总邮件，默认关闭
+            "at": "09:00",
+        },
+    },
+    "storage": {"sqlite": ".state/readings.db", "failed_dir": ".state/failed"},
+}
+
+
+def _deep_merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:
+    out = copy.deepcopy(base)
+    for key, value in (override or {}).items():
+        if isinstance(value, dict) and isinstance(out.get(key), dict):
+            out[key] = _deep_merge(out[key], value)
+        else:
+            out[key] = value
+    return out
+
+
+def load_dotenv(path: str | os.PathLike[str] | None = None) -> dict[str, str]:
+    """极简 .env 读取：只认 KEY=VALUE，跳过注释与无法解析的行。
+
+    不覆盖已存在的环境变量（真实环境变量优先），避免容器里注入的值被文件覆盖。
+    """
+    env_path = Path(path or os.environ.get("DEZHI_ENV_FILE", ".env"))
+    if not env_path.exists():
+        return {}
+    loaded: dict[str, str] = {}
+    try:
+        text = env_path.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return {}
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, _, value = line.partition("=")
+        key = key.strip()
+        value = value.strip().strip('"').strip("'")
+        if not key or not value:
+            continue
+        loaded[key] = value
+        os.environ.setdefault(key, value)
+    return loaded
+
+
+def _as_list(value: Any) -> list[str]:
+    if isinstance(value, (list, tuple)):
+        return [str(x).strip() for x in value if str(x).strip()]
+    if isinstance(value, str):
+        return [x.strip() for x in value.replace(";", ",").split(",") if x.strip()]
+    return []
+
+
+def load_config(path: str | os.PathLike[str] | None = None) -> dict[str, Any]:
+    load_dotenv()
+    cfg = copy.deepcopy(DEFAULTS)
+    if path is None:
+        env_path = os.environ.get("DEZHI_CONFIG")
+        candidate = Path(env_path) if env_path else Path("config.yaml")
+        path = candidate if candidate.exists() else None
+    if path is not None and Path(path).exists():
+        with open(path, "r", encoding="utf-8") as fh:
+            user_cfg = yaml.safe_load(fh) or {}
+        cfg = _deep_merge(cfg, user_cfg)
+
+    # 环境变量优先级最高，便于 CI / 容器 / 定时任务注入凭证
+    env_token = os.environ.get("DEZHI_TOKEN")
+    if env_token:
+        cfg["auth"]["token"] = env_token
+        cfg["auth"]["mode"] = "token"
+    if os.environ.get("DEZHI_USERNAME"):
+        cfg["auth"]["username"] = os.environ["DEZHI_USERNAME"]
+    if os.environ.get("DEZHI_PASSWORD"):
+        cfg["auth"]["password"] = os.environ["DEZHI_PASSWORD"]
+    if os.environ.get("DEZHI_BASE_URL"):
+        cfg["gateway"]["base_url"] = os.environ["DEZHI_BASE_URL"]
+
+    if os.environ.get("DEZHI_ROOM_CODE"):
+        cfg["room"]["code"] = os.environ["DEZHI_ROOM_CODE"]
+    if os.environ.get("DEZHI_ROOM_ID"):
+        cfg["room"]["id"] = os.environ["DEZHI_ROOM_ID"]
+    if os.environ.get("DEZHI_ROOM_TYPE"):
+        cfg["room"]["type"] = os.environ["DEZHI_ROOM_TYPE"]
+    if os.environ.get("DEZHI_ROOM_NAME"):
+        cfg["room"]["name"] = os.environ["DEZHI_ROOM_NAME"]
+
+    email_cfg = cfg["notify"]["email"]
+    if os.environ.get("DEZHI_SMTP_HOST"):
+        email_cfg["smtp_host"] = os.environ["DEZHI_SMTP_HOST"]
+    if os.environ.get("DEZHI_SMTP_PORT"):
+        try:
+            email_cfg["smtp_port"] = int(os.environ["DEZHI_SMTP_PORT"])
+        except ValueError:
+            pass
+    if os.environ.get("DEZHI_SMTP_USE_SSL"):
+        email_cfg["use_ssl"] = os.environ["DEZHI_SMTP_USE_SSL"].strip().lower() in {
+            "1", "true", "yes", "on",
+        }
+    if os.environ.get("DEZHI_SMTP_USER"):
+        email_cfg["username"] = os.environ["DEZHI_SMTP_USER"]
+    if os.environ.get("DEZHI_SMTP_AUTH_CODE"):
+        email_cfg["auth_code"] = os.environ["DEZHI_SMTP_AUTH_CODE"]
+    if os.environ.get("DEZHI_MAIL_FROM"):
+        email_cfg["sender"] = os.environ["DEZHI_MAIL_FROM"]
+    if os.environ.get("DEZHI_MAIL_TO"):
+        email_cfg["recipients"] = _as_list(os.environ["DEZHI_MAIL_TO"])
+    if os.environ.get("DEZHI_ALERT_THRESHOLD"):
+        try:
+            cfg["alert"]["threshold"] = float(os.environ["DEZHI_ALERT_THRESHOLD"])
+        except ValueError:
+            pass
+    if os.environ.get("DEZHI_MAIL_THRESHOLD"):
+        try:
+            cfg["alert"]["mail_threshold"] = float(os.environ["DEZHI_MAIL_THRESHOLD"])
+        except ValueError:
+            pass
+    if os.environ.get("DEZHI_SPIKE_THRESHOLD"):
+        try:
+            cfg["alert"]["spike"]["threshold"] = float(os.environ["DEZHI_SPIKE_THRESHOLD"])
+        except ValueError:
+            pass
+
+    # 收件人允许写成字符串（YAML 里用逗号分隔）
+    email_cfg["recipients"] = _as_list(email_cfg.get("recipients"))
+    return cfg
+
+
+def get(cfg: dict[str, Any], dotted: str, default: Any = None) -> Any:
+    node: Any = cfg
+    for part in dotted.split("."):
+        if not isinstance(node, dict) or part not in node:
+            return default
+        node = node[part]
+    return node

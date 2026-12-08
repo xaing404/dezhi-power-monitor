@@ -1,0 +1,16 @@
+services:
+  dezhi:
+    build: .
+    image: dezhi-electricity:1.1.0
+    container_name: dezhi-electricity
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      TZ: Asia/Shanghai
+    volumes:
+      - ./.state:/app/.state
+      # 想用完整 config.yaml（阈值/静默/房间/统计）时取消下一行注释；
+      # 仅靠 .env 也能跑，config.py 会用内置默认值 + 环境变量覆盖。
+      # - ./config.yaml:/app/config.yaml:ro
+    command: ["watch", "--interval", "3600"]

@@ -1,0 +1,44 @@
+# 凭证与运行时数据
+config.yaml
+.env
+.env.*
+!.env.example
+.state/
+*.token
+*.db
+*.sqlite
+*.sqlite3
+*.log
+*.pid
+
+# IDE
+.idea/
+.vscode/
+
+# 抓包产物
+capture.jsonl
+capture.curl.sh
+*.har
+unpacked/
+.recon/
+
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+
+# 工具产物
+recon_report.json
+recon_report.md
+candidates.txt
+
+# 本地工具元数据（项目记忆，留在本机，不入库）
+.workbuddy-ai/
+
+# 调试 CA 与站点私钥（绝不入库）
+recon/certs/
+*.key
+*.csr
+*.srl

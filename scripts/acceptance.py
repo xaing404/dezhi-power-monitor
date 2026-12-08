@@ -1,0 +1,602 @@
+#!/usr/bin/env python
+"""一键验收：逐条执行 `docs/04-验收标准.md` 的检查项，输出 PASS / FAIL / SKIP 表。
+
+用法::
+
+    python scripts/acceptance.py              # 离线项（不需要 token、不消耗接口）
+    python scripts/acceptance.py --online     # 追加真实接口项（约 4 次请求）
+    python scripts/acceptance.py -v           # 打印每项证据
+
+退出码：0 = 无 FAIL（允许 SKIP）；1 = 存在 FAIL。
+
+约定：
+    * 所有会写盘或写库的检查都用临时目录，绝不碰 `.state/readings.db`；
+    * SKIP 只用于「需要真实 token / 需要人工观察」的项，不算失败；
+    * 每项都能单独定位到验收标准里的编号。
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import time
+import unicodedata
+from dataclasses import dataclass, field
+from decimal import Decimal
+from pathlib import Path
+from typing import Callable
+
+import yaml
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+
+from dezhi.alert import AlertPolicy  # noqa: E402
+from dezhi.balance import BalanceService  # noqa: E402
+from dezhi.client import GatewayClient, redact  # noqa: E402
+from dezhi.config import DEFAULTS, load_config  # noqa: E402
+from dezhi.errors import ParseError  # noqa: E402
+from dezhi.models import BalanceReading, Room  # noqa: E402
+from dezhi.store import ReadingStore  # noqa: E402
+
+FIXTURES = ROOT / "tests" / "fixtures"
+_BOOT_CFG = load_config(None)
+LIVE_ROOM = str(_BOOT_CFG.get("room", {}).get("code") or "").strip()
+LIVE_ROOM_NAME = str(_BOOT_CFG.get("room", {}).get("name") or "").strip()
+# 离线检查用固定假房间；真实接口检查必须显式配置房间编码
+ROOM = LIVE_ROOM or "TEST000000001"
+ROOM_NAME = LIVE_ROOM_NAME or "1-101"
+
+
+class Skip(Exception):
+    """当前环境不满足执行条件，记为 SKIP。"""
+
+
+@dataclass
+class Check:
+    item: str
+    title: str
+    func: Callable[[], str]
+    online: bool = False
+
+
+CHECKS: list[Check] = []
+
+
+def check(item: str, title: str, *, online: bool = False):
+    def deco(func: Callable[[], str]):
+        CHECKS.append(Check(item, title, func, online))
+        return func
+
+    return deco
+
+
+@dataclass
+class Result:
+    item: str
+    title: str
+    status: str
+    detail: str = ""
+
+
+# --------------------------------------------------------------------- helpers
+def load_fixture(name: str):
+    return json.loads((FIXTURES / f"{name}.json").read_text(encoding="utf-8"))
+
+
+def balance_service(tmp: Path) -> BalanceService:
+    cfg = json.loads(json.dumps(DEFAULTS))
+    cfg["storage"]["failed_dir"] = str(tmp / "failed")
+    client = GatewayClient("https://example.invalid", min_interval=0)
+    return BalanceService(client, cfg)
+
+
+def temp_store(tmp: Path) -> ReadingStore:
+    return ReadingStore(tmp / "acceptance.db")
+
+
+def local_cfg(**alert) -> dict:
+    cfg = {
+        "alert": {
+            "threshold": 10.0,
+            "webhook": "",
+            "webhook_kind": "generic",
+            "quiet_hours": "23:00-07:00",
+            "defer_in_quiet": True,
+            "min_interval_hours": 6,
+        }
+    }
+    cfg["alert"].update(alert)
+    return cfg
+
+
+def reading(amount, when, code: str = ROOM, name: str = ROOM_NAME) -> BalanceReading:
+    return BalanceReading(
+        amount=Decimal(str(amount)) if amount is not None else None,
+        room=Room(room_code=code, name=name),
+        fetched_at=when,
+    )
+
+
+def dt(year: int, month: int, day: int, hour: int = 0, minute: int = 0):
+    from datetime import datetime, timedelta, timezone
+
+    return datetime(year, month, day, hour, minute,
+                    tzinfo=timezone(timedelta(hours=8)))
+
+
+def at(hour: int, minute: int = 0, day: int = 7):
+    """2026-12 的某个时刻（本项目验收样本的基准月份）。"""
+    return dt(2026, 12, day, hour, minute)
+
+
+def live_service():
+    """真实服务实例；没有可用 token 时抛 Skip。"""
+    cfg = load_config(None)
+    from dezhi import DezhiService
+
+    svc = DezhiService(cfg)
+    if not svc.auth.store.load() and not cfg["auth"].get("token"):
+        raise Skip("无本地 token，跳过真实接口检查（见 docs/07 §2）")
+    return svc
+
+
+# ------------------------------------------------------------------ P0 端点锁定
+@check("P0-1", "解包情报报告存在且含 baseURL / 余额候选")
+def p0_1() -> str:
+    report = ROOT / "recon_report.md"
+    assert report.exists(), "缺少 recon_report.md（可用 recon/extract_api.py 重新生成）"
+    text = report.read_text(encoding="utf-8", errors="ignore")
+    assert "baseURL" in text or "baseUrl" in text, "报告里没有 baseURL 段"
+    assert "余额候选" in text, "报告里没有余额候选段"
+    return f"{report.name} {len(text)} 字符"
+
+
+@check("P0-2", "候选端点清单存在（probe 输入）")
+def p0_2() -> str:
+    path = ROOT / "candidates.txt"
+    assert path.exists(), "缺少 candidates.txt"
+    lines = [x for x in path.read_text(encoding="utf-8").splitlines() if x.strip()]
+    assert lines, "candidates.txt 为空"
+    return f"{len(lines)} 条候选"
+
+
+@check("P0-3", "真实查询返回金额且端点与配置一致", online=True)
+def p0_3() -> str:
+    svc = live_service()
+    reading_ = svc.balance(room_code=LIVE_ROOM or None, save=False)
+    assert reading_.amount is not None, "amount 为空"
+    assert reading_.endpoint, "endpoint 为空"
+    assert reading_.source_path, "source_path 为空"
+    return f"amount={reading_.amount} source={reading_.source_path}"
+
+
+@check("P0-4", "与小程序同分钟截图比对")
+def p0_4() -> str:
+    raise Skip("人工项：已确认小程序与接口金额一致，脚本无法复验")
+
+
+# --------------------------------------------------------------- P1 配置落地
+@check("P1-1", "doctor 连通性 reachable / code 100", online=True)
+def p1_1() -> str:
+    svc = live_service()
+    ping = svc.client.ping()
+    assert ping.get("reachable") is True, f"不可达：{ping}"
+    assert ping.get("code") == 100, f"业务码异常：{ping}"
+    return f"reachable={ping['reachable']} code={ping['code']}"
+
+
+@check("P1-2", "rooms 返回含目标房间编码", online=True)
+def p1_2() -> str:
+    if not LIVE_ROOM:
+        raise Skip("未配置真实房间编码（DEZHI_ROOM_CODE）")
+    svc = live_service()
+    rooms = svc.rooms()
+    assert rooms, "房间列表为空"
+    codes = {r.room_code for r in rooms if r.room_code}
+    assert LIVE_ROOM in codes, f"未找到 {LIVE_ROOM}，实际：{sorted(codes)}"
+    return f"{len(rooms)} 个房间，含 {LIVE_ROOM}"
+
+
+@check("P1-3", "balance 四项字段齐全", online=True)
+def p1_3() -> str:
+    svc = live_service()
+    started = time.perf_counter()
+    reading_ = svc.balance(room_code=LIVE_ROOM or None, save=False)
+    elapsed = time.perf_counter() - started
+    missing = [k for k, v in {
+        "amount": reading_.amount,
+        "status": reading_.status,
+        "source_path": reading_.source_path,
+        "endpoint": reading_.endpoint,
+    }.items() if v in (None, "")]
+    assert not missing, f"缺字段：{missing}"
+    return f"四项齐全，耗时 {elapsed:.2f}s"
+
+
+@check("P1-4", "改配置即可切换端点（无需改代码）")
+def p1_4() -> str:
+    with tempfile.TemporaryDirectory() as tmp:
+        cfg_path = Path(tmp) / "config.yaml"
+        cfg_path.write_text(
+            "endpoints:\n  balance: api/applet/__acceptance__\n"
+            "alert:\n  threshold: 12.5\n",
+            encoding="utf-8",
+        )
+        cfg = load_config(cfg_path)
+    assert cfg["endpoints"]["balance"] == "api/applet/__acceptance__", "端点未被配置覆盖"
+    assert cfg["alert"]["threshold"] == 12.5, "阈值未被配置覆盖"
+    assert cfg["gateway"]["base_url"] == DEFAULTS["gateway"]["base_url"], "默认值应保留"
+    return "端点/阈值均被 YAML 覆盖，默认值保留"
+
+
+@check("P1-5", "域名只在 config.py 出现，业务模块无硬编码")
+def p1_5() -> str:
+    hits: list[str] = []
+    for path in sorted((ROOT / "dezhi").glob("*.py")):
+        text = path.read_text(encoding="utf-8", errors="ignore")
+        if "delixi-electric" in text and path.name != "config.py":
+            hits.append(path.name)
+    assert not hits, f"以下模块硬编码了域名：{hits}"
+    assert "delixi-electric" in (ROOT / "dezhi" / "config.py").read_text(encoding="utf-8")
+    return "仅 config.py 命中"
+
+
+# --------------------------------------------------------------- P2 解析固化
+@check("P2-1", "pytest 全绿且用例数 ≥ 78（P6 提高下限）")
+def p2_1() -> str:
+    proc = subprocess.run(
+        [sys.executable, "-m", "pytest", "-q"],
+        cwd=ROOT, capture_output=True, text=True,
+    )
+    tail = (proc.stdout or proc.stderr).strip().splitlines()
+    summary = tail[-1] if tail else "(无输出)"
+    assert proc.returncode == 0, f"pytest 失败：{summary}"
+    match = re.search(r"(\d+) passed", summary)
+    assert match, f"无法解析用例数：{summary}"
+    count = int(match.group(1))
+    assert count >= 78, f"用例数 {count} < 78"
+    return summary
+
+
+@check("P2-2", "真实结构命中 L1 显式路径")
+def p2_2() -> str:
+    with tempfile.TemporaryDirectory() as tmp:
+        svc = balance_service(Path(tmp))
+        reading_ = svc.parse(load_fixture("charge_normal"))
+    assert reading_.source_path in DEFAULTS["parse"]["amount_paths"], \
+        f"{reading_.source_path} 不在 amount_paths 内（落到了 L2/L3）"
+    return f"source_path={reading_.source_path} amount={reading_.amount}"
+
+
+@check("P2-3", "字段改名后 L2 语义兜底仍命中")
+def p2_3() -> str:
+    with tempfile.TemporaryDirectory() as tmp:
+        svc = balance_service(Path(tmp))
+        reading_ = svc.parse(load_fixture("renamed"))
+    assert reading_.amount == Decimal("7.20"), f"金额错误：{reading_.amount}"
+    assert reading_.source_path == "remainingAmount", reading_.source_path
+    return f"L2 命中 {reading_.source_path} = {reading_.amount}"
+
+
+@check("P2-4", "畸形响应抛 ParseError，不返回 0")
+def p2_4() -> str:
+    with tempfile.TemporaryDirectory() as tmp:
+        svc = balance_service(Path(tmp))
+        for name in ("empty", "malformed"):
+            try:
+                svc.parse(load_fixture(name))
+            except ParseError:
+                continue
+            raise AssertionError(f"{name} 未抛 ParseError")
+    return "empty / malformed 均抛 ParseError"
+
+
+@check("P2-5", "ParseError 时原始响应落盘")
+def p2_5() -> str:
+    with tempfile.TemporaryDirectory() as tmp:
+        svc = balance_service(Path(tmp))
+        try:
+            svc.parse(load_fixture("empty"))
+        except ParseError:
+            pass
+        dumped = list((Path(tmp) / "failed").glob("*.json"))
+        assert dumped, "未生成失败样本"
+        return f"{dumped[0].name}"
+
+
+# ------------------------------------------------------------- P3 健壮性安全
+@check("P3-1", "token 失效只刷新一次，不循环重登")
+def p3_1() -> str:
+    proc = subprocess.run(
+        [sys.executable, "-m", "pytest", "-q",
+         "tests/test_client.py::test_unauthorized_triggers_one_refresh_then_replays"],
+        cwd=ROOT, capture_output=True, text=True,
+    )
+    assert proc.returncode == 0, (proc.stdout or proc.stderr).strip()[-300:]
+    return "单测通过"
+
+
+@check("P3-4", "429 退避 ≥60s 且只重试一次")
+def p3_4() -> str:
+    proc = subprocess.run(
+        [sys.executable, "-m", "pytest", "-q", "tests/test_resilience.py",
+         "-k", "429"],
+        cwd=ROOT, capture_output=True, text=True,
+    )
+    assert proc.returncode == 0, (proc.stdout or proc.stderr).strip()[-300:]
+    return "429 两个用例通过"
+
+
+@check("P3-5", "连续 3 次失败触发熔断")
+def p3_5() -> str:
+    proc = subprocess.run(
+        [sys.executable, "-m", "pytest", "-q", "tests/test_resilience.py",
+         "-k", "circuit"],
+        cwd=ROOT, capture_output=True, text=True,
+    )
+    assert proc.returncode == 0, (proc.stdout or proc.stderr).strip()[-300:]
+    return "熔断用例通过"
+
+
+@check("P3-6", "token 落盘非明文")
+def p3_6() -> str:
+    path = ROOT / ".state" / "token.json"
+    if not path.exists():
+        raise Skip("无 .state/token.json（未抓包）")
+    raw = path.read_text(encoding="utf-8")
+    data = json.loads(raw)
+    assert data.get("enc") == "dpapi", f"未加密：enc={data.get('enc')}"
+    assert "token" not in data, "文件里仍存在明文 token 字段"
+    return "enc=dpapi，无明文 token 字段"
+
+
+@check("P3-7", "日志脱敏只留前 6 位")
+def p3_7() -> str:
+    token = "ABCDEF1234567890"
+    masked = redact(token)
+    assert token not in masked, "redact 未脱敏"
+    assert masked.startswith("ABCDEF"), masked
+    return masked
+
+
+# --------------------------------------------------------------- P4 调度告警
+@check("P4-1", "阈值 10 元、余额 9.5 触发 1 行 ALERT")
+def p4_1() -> str:
+    with tempfile.TemporaryDirectory() as tmp:
+        store = temp_store(Path(tmp))
+        decisions = AlertPolicy(local_cfg(), store).process(reading("9.50", at(10)))
+    line = decisions[0].line()
+    assert decisions[0].status == "sent", decisions[0]
+    assert line.startswith("ALERT "), line
+    for token in (f"room={ROOM_NAME}", f"code={ROOM}", "amount=9.50", "threshold=10.00"):
+        assert token in line, f"日志缺少 {token}"
+    return line
+
+
+@check("P4-2", "同一余额连续查询 + 重启进程只记 1 次")
+def p4_2() -> str:
+    with tempfile.TemporaryDirectory() as tmp:
+        db = Path(tmp) / "acceptance.db"
+        first = AlertPolicy(local_cfg(), ReadingStore(db)).process(reading("9.50", at(10)))
+        # 新实例 = 进程重启
+        second = AlertPolicy(local_cfg(), ReadingStore(db)).process(reading("9.50", at(22, 30)))
+        rows = ReadingStore(db).alerts(ROOM)
+    assert first[0].status == "sent", first[0]
+    assert second[0].status == "suppressed", second[0]
+    assert second[0].reason == "same_amount", second[0]
+    assert len(rows) == 1, f"应只有 1 条记录，实际 {len(rows)}"
+    return "首次 sent，重启后 suppressed(same_amount)，库内 1 条"
+
+
+@check("P4-3", "静默期挂起，次日 07:00 后补记 1 次")
+def p4_3() -> str:
+    with tempfile.TemporaryDirectory() as tmp:
+        db = Path(tmp) / "acceptance.db"
+        policy = AlertPolicy(local_cfg(), ReadingStore(db))
+        night = policy.process(reading("9.50", at(23, 30)))[0]
+        morning = policy.process(reading("9.50", at(7, 5, day=8)))
+        store = ReadingStore(db)
+        pending = store.pending_alert(ROOM)
+        sent = [d for d in morning if d.status == "sent"]
+        total = store.alerts(ROOM)
+    assert night.status == "deferred", night
+    assert night.line().startswith("DEFER "), night.line()
+    assert len(sent) == 1, f"补记条数应为 1，实际 {len(sent)}"
+    assert sent[0].reason == "deferred_flushed", sent[0]
+    assert pending is None, "补记后不应再有挂起项"
+    assert len(total) == 1, f"应复用挂起记录，实际 {len(total)} 条"
+    return "夜间 DEFER，07:05 ALERT(deferred_flushed)，库内 1 条"
+
+
+@check("P4-5", "90 天前数据被清理，近期与挂起项保留")
+def p4_5() -> str:
+    with tempfile.TemporaryDirectory() as tmp:
+        store = temp_store(Path(tmp))
+        store.save(reading("8.00", dt(2026, 6, 1, 10)))
+        store.save(reading("9.00", at(10)))
+        store.add_alert(ROOM, "8.00", status="sent", created_at=dt(2026, 6, 1, 10))
+        store.add_alert(ROOM, "8.00", status="deferred", created_at=dt(2026, 6, 1, 23))
+        result = store.purge(days=90, now=at(12))
+        readings = store.history(ROOM, limit=100)
+        alerts = store.alerts(ROOM)
+    assert result["readings"] == 1, result
+    assert result["alerts"] == 1, result
+    assert len(readings) == 1, "近期读数被误删"
+    assert len(alerts) == 1 and alerts[0]["status"] == "deferred", "挂起项不应被清理"
+    return f"删除 {result}，保留近期读数与 deferred 告警"
+
+
+@check("P4-6", "24h 运行请求次数与稳定性")
+def p4_6() -> str:
+    raise Skip("进行中：2026-12-08 12:50 起每小时巡检，12-09 12:50 后判定")
+
+
+# ---------------------------------------------------------------- P5 交付物
+@check("P5-2", "README 含可复现的快速开始")
+def p5_2() -> str:
+    text = (ROOT / "README.md").read_text(encoding="utf-8")
+    for cmd in ("python cli.py doctor", "python cli.py balance"):
+        assert cmd in text, f"README 缺少命令：{cmd}"
+    assert "docs/07-运维手册.md" in text, "README 未链接运维手册"
+    return "README 含 doctor / balance / 运维手册入口"
+
+
+@check("P5-3", "验收报告存在且逐条附命令")
+def p5_3() -> str:
+    path = ROOT / "docs" / "08-验收报告.md"
+    assert path.exists(), "缺少 docs/08-验收报告.md"
+    text = path.read_text(encoding="utf-8")
+    for item in ("P0-1", "P4-1", "P5-1"):
+        assert item in text, f"报告缺少 {item}"
+    return f"{path.name} {len(text)} 字符"
+
+
+@check("S1", "CLI 子命令齐全（含 report / notify-test）")
+def s1() -> str:
+    proc = subprocess.run(
+        [sys.executable, "cli.py", "--help"], cwd=ROOT, capture_output=True, text=True
+    )
+    assert proc.returncode == 0, (proc.stderr or "").strip()[-300:]
+    for cmd in ("doctor", "rooms", "balance", "report", "trend", "alerts",
+                "notify-test", "maintenance", "probe", "watch"):
+        assert cmd in proc.stdout, f"--help 缺少 {cmd}"
+    return "10 个子命令齐全"
+
+
+@check("S2", "版本号已更新（≥ 1.1.0）")
+def s2() -> str:
+    from dezhi import __version__
+
+    parts = tuple(int(x) for x in __version__.split(".") if x.isdigit())
+    assert parts >= (1, 1, 0), f"版本号过低：{__version__}"
+    return __version__
+
+
+# ------------------------------------------------------- P6 v1.1.0 通知与统计
+@check("AC-1", "config.example.yaml 含 room/spike/notify/stats 段")
+def ac_1() -> str:
+    path = ROOT / "config.example.yaml"
+    data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+    for key in ("room", "alert", "notify", "stats"):
+        assert key in data, f"缺少 {key} 段"
+    assert "spike" in (data["alert"] or {}), "缺少 alert.spike"
+    assert "email" in (data["notify"] or {}), "缺少 notify.email"
+    assert "unit_price_ttl_hours" in (data["stats"] or {}), "缺少 stats.unit_price_ttl_hours"
+    return "room / alert.spike / notify.email / stats 齐全"
+
+
+@check("AC-3", "邮件通道就绪（notify-test 实测）")
+def ac_3() -> str:
+    from dezhi.notify import EmailNotifier
+
+    notifier = EmailNotifier(load_config(None))
+    ready, why = notifier.readiness()
+    if not ready:
+        raise Skip(f"{why}；补齐 DEZHI_SMTP_USER / DEZHI_MAIL_TO 后重试")
+    return f"就绪：{notifier.mask()}（实际发信用 python cli.py notify-test）"
+
+
+@check("AC-11", "Docker 五件套齐全且可静态解析")
+def ac_11() -> str:
+    required = ["Dockerfile", ".dockerignore", "docker-compose.yaml",
+                ".env.example", "scripts/build-image.ps1"]
+    missing = [name for name in required if not (ROOT / name).exists()]
+    assert not missing, f"缺少 {missing}"
+
+    dockerfile = (ROOT / "Dockerfile").read_text(encoding="utf-8")
+    assert "FROM " in dockerfile, "Dockerfile 缺少 FROM"
+
+    compose = yaml.safe_load((ROOT / "docker-compose.yaml").read_text(encoding="utf-8")) or {}
+    assert "services" in compose, "docker-compose.yaml 缺少 services"
+
+    env_example = (ROOT / ".env.example").read_text(encoding="utf-8")
+    for key in ("DEZHI_TOKEN", "DEZHI_SMTP_USER", "DEZHI_SMTP_AUTH_CODE", "DEZHI_MAIL_TO"):
+        assert key in env_example, f".env.example 缺少 {key}"
+    return "5 个文件齐全，Dockerfile / compose / env 模板可解析"
+
+
+@check("AC-12", "v1.1.0 文档更新齐全")
+def ac_12() -> str:
+    changelog = (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
+    assert "[1.1.0]" in changelog, "CHANGELOG 缺少 1.1.0"
+
+    readme = (ROOT / "README.md").read_text(encoding="utf-8")
+    for token in ("python cli.py report", "python cli.py notify-test"):
+        assert token in readme, f"README 缺少 {token}"
+
+    for name in ("07-运维手册.md", "08-验收报告.md"):
+        text = (ROOT / "docs" / name).read_text(encoding="utf-8")
+        assert "v1.1.0" in text, f"docs/{name} 未更新到 v1.1.0"
+    return "CHANGELOG / README / docs/07 / docs/08 均已更新"
+
+
+# ------------------------------------------------------------------- reporting
+def _width(text: str) -> int:
+    return sum(2 if unicodedata.east_asian_width(ch) in "WF" else 1 for ch in text)
+
+
+def _pad(text: str, width: int) -> str:
+    return text + " " * max(0, width - _width(text))
+
+
+def run(online: bool, verbose: bool) -> int:
+    results: list[Result] = []
+    print(f"验收基线：docs/04-验收标准.md v1.8   项目：{ROOT}")
+    print(f"模式：{'含真实接口' if online else '离线'}    Python {sys.version.split()[0]}")
+    print()
+
+    for item in CHECKS:
+        if item.online and not online:
+            results.append(Result(item.item, item.title, "SKIP", "未加 --online"))
+            continue
+        try:
+            detail = item.func()
+            results.append(Result(item.item, item.title, "PASS", detail or ""))
+        except Skip as exc:
+            results.append(Result(item.item, item.title, "SKIP", str(exc)))
+        except AssertionError as exc:
+            results.append(Result(item.item, item.title, "FAIL", str(exc) or "断言失败"))
+        except Exception as exc:  # noqa: BLE001
+            results.append(Result(item.item, item.title, "FAIL", f"{type(exc).__name__}: {exc}"))
+
+    w_item, w_title = 6, 34
+    print(f"{_pad('项', w_item)} {_pad('检查内容', w_title)} {'结果':6} 证据")
+    print("-" * 110)
+    for res in results:
+        detail = res.detail if (verbose or res.status == "FAIL") else (
+            res.detail[:44] + "…" if len(res.detail) > 44 else res.detail
+        )
+        print(f"{_pad(res.item, w_item)} {_pad(res.title, w_title)} {res.status:6} {detail}")
+
+    passed = sum(1 for r in results if r.status == "PASS")
+    failed = [r for r in results if r.status == "FAIL"]
+    skipped = sum(1 for r in results if r.status == "SKIP")
+    print("-" * 110)
+    print(f"PASS {passed}   FAIL {len(failed)}   SKIP {skipped}   共 {len(results)} 项")
+    if skipped:
+        print("SKIP 项：" + "、".join(r.item for r in results if r.status == "SKIP"))
+    if failed:
+        print("\n未通过项：")
+        for res in failed:
+            print(f"  {res.item} {res.title} -> {res.detail}")
+        return 1
+    print("\n结论：无 FAIL，可交付。")
+    return 0
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="德智用电项目一键验收")
+    parser.add_argument("--online", action="store_true", help="追加真实接口检查（消耗约 4 次请求）")
+    parser.add_argument("-v", "--verbose", action="store_true", help="完整打印每项证据")
+    args = parser.parse_args()
+    return run(args.online, args.verbose)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,12 @@
+# 核心依赖
+requests>=2.31
+PyYAML>=6.0
+
+# 可选：解包 PC 微信小程序包（recon/wxapkg_unpack.py）
+pycryptodome>=3.20
+
+# 可选：抓包（recon/capture_addon.py）
+# mitmproxy>=10.0
+
+# 开发/测试
+pytest>=8.0
