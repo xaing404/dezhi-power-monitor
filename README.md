@@ -146,7 +146,7 @@ cp .env.example .env                     # Windows: copy .env.example .env
 # 3. 自检
 python cli.py doctor
 
-# 4. 跑测试（应 116 passed）
+# 4. 跑测试（应 146 passed）
 python -m pytest -q
 
 # 5. 查余额（房间已缓存时 1 次请求）
@@ -386,9 +386,11 @@ docker compose logs -f
 .\scripts\build-private-image.ps1 -IncludeToken
 ```
 
-产物为 `dist/dezhi-electricity-1.1.0-private.tar` 与 `.sha256`。
-完整步骤、导入/运行/验证和安全红线见
-[docs/09-私有镜像打包与导入.md](docs/09-私有镜像打包与导入.md)。
+产物为 `dist/dezhi-electricity-1.2.0-private.tar` 与 `.sha256`。当前最新私有镜像为
+`dezhi-electricity:1.2.0-private`（含 v1.2 的 3 元高频提醒、动态轮询与日报/周报）；
+目标机升级时复用原命名卷 `dezhi-state`，按「停容器 → 备份 → `docker load` →
+删旧容器 → 同卷启动新容器」执行，完整命令见
+[docs/09-私有镜像打包与导入.md](docs/09-私有镜像打包与导入.md) 第 7.4 节。
 
 > **严禁**把该镜像 tar 或其内置配置上传到 GitHub、Gitee、任何镜像仓库或公开链接。
 > 公开构建请继续使用上面的 `Dockerfile` + `build-image.ps1`。
@@ -432,6 +434,7 @@ Docker 静态校验。
 | `docs/06-故障演练.md` | 故障注入与演练矩阵 |
 | `docs/07-运维手册.md` | 安装、告警、邮件、清理、排障 |
 | `docs/08-验收报告.md` | 验收结果与冒烟记录 |
+| `docs/09-私有镜像打包与导入.md` | 私有镜像打包、导入、运行、升级与安全红线 |
 | `docs/10-电费监控增强-实施计划.md` | 3 元提醒、动态轮询、日报/周报的实施计划与结果 |
 | `CHANGELOG.md` | 版本变更 |
 
@@ -444,5 +447,6 @@ Docker 静态校验。
 - **扣费非线性**：短时间内余额可能跳变，阈值需留缓冲；
 - **单房间**：当前以单个房间为主，多房间接口已预留；
 - **Docker 已验证可构建**：2026-12-08 在 Docker Desktop 4.102.0 / linux-amd64 完成
-  公开镜像与私有镜像构建；镜像 tar 属本地产物，不入库；
+  公开镜像与私有镜像构建；私有镜像已更新到 `1.2.0-private`（含 v1.2 功能），
+  镜像 tar 属本地产物，不入库；
 - **仅限本人使用**：不得用于代充、套现或对外提供查询服务。
