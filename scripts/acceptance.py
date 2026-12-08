@@ -36,13 +36,20 @@ import yaml
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from dezhi.alert import AlertPolicy  # noqa: E402
+from dezhi.alert import KIND_REPEAT, AlertPolicy  # noqa: E402
 from dezhi.balance import BalanceService  # noqa: E402
 from dezhi.client import GatewayClient, redact  # noqa: E402
 from dezhi.config import DEFAULTS, load_config  # noqa: E402
 from dezhi.errors import ParseError  # noqa: E402
 from dezhi.models import BalanceReading, Room  # noqa: E402
 from dezhi.store import ReadingStore  # noqa: E402
+from dezhi.summary import (  # noqa: E402
+    build_daily_summary,
+    build_weekly_summary,
+    daily_due,
+    mark_sent,
+    next_summary_wake,
+)
 
 FIXTURES = ROOT / "tests" / "fixtures"
 _BOOT_CFG = load_config(None)
@@ -248,7 +255,7 @@ def p1_5() -> str:
 
 
 # --------------------------------------------------------------- P2 解析固化
-@check("P2-1", "pytest 全绿且用例数 ≥ 78（P6 提高下限）")
+@check("P2-1", "pytest 全绿且用例数 ≥ 146（P7 提高下限）")
 def p2_1() -> str:
     proc = subprocess.run(
         [sys.executable, "-m", "pytest", "-q"],
@@ -260,7 +267,7 @@ def p2_1() -> str:
     match = re.search(r"(\d+) passed", summary)
     assert match, f"无法解析用例数：{summary}"
     count = int(match.group(1))
-    assert count >= 78, f"用例数 {count} < 78"
+    assert count >= 146, f"用例数 {count} < 146"
     return summary
 
 
@@ -464,9 +471,9 @@ def s1() -> str:
     )
     assert proc.returncode == 0, (proc.stderr or "").strip()[-300:]
     for cmd in ("doctor", "rooms", "balance", "report", "trend", "alerts",
-                "notify-test", "maintenance", "probe", "watch"):
+                "notify-test", "maintenance", "probe", "watch", "summary"):
         assert cmd in proc.stdout, f"--help 缺少 {cmd}"
-    return "10 个子命令齐全"
+    return "11 个子命令齐全"
 
 
 @check("S2", "版本号已更新（≥ 1.1.0）")
@@ -536,6 +543,114 @@ def ac_12() -> str:
     return "CHANGELOG / README / docs/07 / docs/08 均已更新"
 
 
+# ------------------------------------------------- P7 v1.2 监控增强（离线）
+@check("P7-1", "余额 ≤3 元每 30 分钟提醒，回升后停止")
+def p7_1() -> str:
+    cfg = local_cfg(
+        mail_threshold=5.0,
+        repeat={
+            "enabled": True,
+            "threshold": 3.0,
+            "interval_minutes": 30,
+            "ignore_quiet_hours": True,
+        },
+    )
+    with tempfile.TemporaryDirectory() as tmp:
+        store = temp_store(Path(tmp))
+        policy = AlertPolicy(cfg, store)
+        first = policy.process(reading("2.90", at(10, 0)))[0]
+        early = policy.process(reading("2.80", at(10, 10)))[0]
+        due = policy.process(reading("2.70", at(10, 30)))[0]
+        recovered = policy.process(reading("5.50", at(11, 0)))[0]
+        rows = store.alerts(ROOM, kind=KIND_REPEAT)
+    assert first.status == "sent" and first.kind == KIND_REPEAT, first
+    assert early.status == "suppressed" and early.reason == "repeat_interval", early
+    assert due.status == "sent", due
+    assert recovered.kind != KIND_REPEAT, recovered
+    assert len(rows) == 2, f"应记录 2 条 repeat，实际 {len(rows)}"
+    return "首次 sent，10 分钟后 suppressed，30 分钟后 sent，回升后退出"
+
+
+@check("P7-2", "日报 22:00 字段齐全且按天去重")
+def p7_2() -> str:
+    from datetime import datetime, timedelta, timezone
+
+    local = timezone(timedelta(hours=8))
+    now = datetime(2026, 12, 8, 22, 0, tzinfo=local)
+    with tempfile.TemporaryDirectory() as tmp:
+        store = temp_store(Path(tmp))
+        for amount, when in (
+            ("60.00", now - timedelta(days=7)),
+            ("50.00", now - timedelta(days=2)),
+            ("40.00", now - timedelta(days=1)),
+            ("39.00", now - timedelta(hours=1)),
+            ("38.80", now),
+        ):
+            store.save(reading(amount, when))
+        report = build_daily_summary(
+            store, reading("38.80", now), unit_price=Decimal("0.55"), now=now
+        )
+        cfg = {"stats": {"daily_summary": {"enabled": True, "at": "22:00"}}}
+        before = daily_due(cfg, now - timedelta(minutes=1), store)
+        due = daily_due(cfg, now, store)
+        mark_sent("daily", store, now)
+        after = daily_due(cfg, now, store)
+
+    assert report["usage"]["spend_text"] == "1.20", report["usage"]
+    assert report["prev_usage"]["spend_text"] == "10.00", report["prev_usage"]
+    assert report["avg7_text"] == "3.03", report["avg7_text"]
+    assert report["days_left"] == 12.8, report["days_left"]
+    assert report["runtime_text"].endswith("小时）"), report["runtime_text"]
+    assert before is False and due is True and after is False, (before, due, after)
+    return "24h=1.20，前24h=10.00，日均=3.03，可用=12.8 天；当天只发一次"
+
+
+@check("P7-3", "周报滚动 7 天对比前 7 天")
+def p7_3() -> str:
+    from datetime import datetime, timedelta, timezone
+
+    local = timezone(timedelta(hours=8))
+    now = datetime(2026, 12, 15, 22, 0, tzinfo=local)
+    with tempfile.TemporaryDirectory() as tmp:
+        store = temp_store(Path(tmp))
+        store.save(reading("100.00", now - timedelta(days=14)))
+        store.save(reading("80.00", now - timedelta(days=7)))
+        store.save(reading("70.00", now))
+        report = build_weekly_summary(
+            store, reading("70.00", now), unit_price=Decimal("0.55"), now=now
+        )
+
+    assert report["usage"]["spend_text"] == "10.00", report["usage"]
+    assert report["prev_usage"]["spend_text"] == "20.00", report["prev_usage"]
+    assert report["delta_text"] == "-10.00", report["delta_text"]
+    assert report["delta_pct"] == -50.0, report["delta_pct"]
+    assert report["daily_avg_text"] == "1.43", report["daily_avg_text"]
+    return "7天=10.00，前7天=20.00，环比 -50.0%，日均 1.43 元"
+
+
+@check("P7-4", "动态轮询配置与汇总唤醒时刻")
+def p7_4() -> str:
+    from datetime import datetime, timedelta, timezone
+
+    data = yaml.safe_load((ROOT / "config.example.yaml").read_text(encoding="utf-8")) or {}
+    watch = data.get("watch") or {}
+    assert int(watch.get("interval_minutes", 0)) == 60, watch
+    assert int(watch.get("low_interval_minutes", 0)) == 30, watch
+
+    local = timezone(timedelta(hours=8))
+    cfg = {
+        "stats": {
+            "daily_summary": {"enabled": True, "at": "22:00"},
+            "weekly_summary": {"enabled": True, "weekday": 6, "at": "22:00"},
+        }
+    }
+    sunday = datetime(2026, 12, 13, 21, 0, tzinfo=local)
+    wake = next_summary_wake(cfg, sunday)
+    expected = datetime(2026, 12, 13, 22, 0, tzinfo=local)
+    assert wake == expected, wake
+    return "正常 60 分钟 / 低余额 30 分钟；周日 21:00 的下一次唤醒为 22:00"
+
+
 # ------------------------------------------------------------------- reporting
 def _width(text: str) -> int:
     return sum(2 if unicodedata.east_asian_width(ch) in "WF" else 1 for ch in text)
@@ -547,7 +662,7 @@ def _pad(text: str, width: int) -> str:
 
 def run(online: bool, verbose: bool) -> int:
     results: list[Result] = []
-    print(f"验收基线：docs/04-验收标准.md v1.8   项目：{ROOT}")
+    print(f"验收基线：docs/04-验收标准.md v1.9   项目：{ROOT}")
     print(f"模式：{'含真实接口' if online else '离线'}    Python {sys.version.split()[0]}")
     print()
 

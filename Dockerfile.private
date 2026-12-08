@@ -1,0 +1,38 @@
+# 私有镜像：把本机 config.yaml / .env 一并打入镜像，仅限本人离线使用。
+# 该镜像包含真实房间编码、邮箱授权码、收件人，可能包含 token：
+#   严禁 docker push，严禁上传 GitHub / Gitee / 网盘公开链接 / 任何镜像仓库。
+# 公开、可分享的构建请继续使用仓库根目录的 Dockerfile（不含任何本机配置）。
+FROM python:3.12-slim
+
+# 时区影响静默时段（23:00-07:00），容器内必须固定为北京时间
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    TZ=Asia/Shanghai \
+    PIP_DISABLE_PIP_VERSION_CHECK=1
+
+# 国内构建可传 --build-arg PIP_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple
+ARG PIP_INDEX_URL=https://pypi.org/simple
+
+WORKDIR /app
+
+COPY requirements.txt ./
+RUN pip install --no-cache-dir --index-url "$PIP_INDEX_URL" -r requirements.txt
+
+COPY cli.py ./
+COPY dezhi ./dezhi
+COPY config.yaml ./
+COPY .env ./
+
+# .env 含授权码/token，运行用户只保留只读权限；.state 由数据卷接管
+RUN mkdir -p /app/.state \
+    && chmod 600 /app/config.yaml /app/.env \
+    && useradd --create-home --uid 1000 dezhi \
+    && chown -R dezhi:dezhi /app
+
+USER dezhi
+
+# token（DPAPI 密文不可跨系统）与 readings.db 都放在这里，挂载卷持久化
+VOLUME ["/app/.state"]
+
+ENTRYPOINT ["python", "cli.py"]
+CMD ["watch", "--interval", "3600"]

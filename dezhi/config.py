@@ -99,6 +99,12 @@ DEFAULTS: dict[str, Any] = {
         "quiet_hours": "23:00-07:00",    # 空字符串表示不设静默
         "defer_in_quiet": True,          # 静默期命中则顺延到结束时刻补记一次
         "min_interval_hours": 6,         # 同一级别两次告警的最小间隔
+        "repeat": {
+            "enabled": True,
+            "threshold": 3.0,            # 余额 ≤ 此值进入高频提醒
+            "interval_minutes": 30,      # 重复邮件间隔
+            "ignore_quiet_hours": True,  # 停电风险优先，默认突破静默
+        },
         "spike": {
             "enabled": True,
             "threshold": 4.0,            # 元/小时，超过即告警
@@ -130,9 +136,18 @@ DEFAULTS: dict[str, Any] = {
         "trend_days": 7,                 # report 默认展示天数
         "unit_price_ttl_hours": 24,      # 电价缓存时长（仅未固定电价时生效）
         "daily_summary": {
-            "enabled": False,            # 每日汇总邮件，默认关闭
-            "at": "09:00",
+            "enabled": True,
+            "at": "22:00",
         },
+        "weekly_summary": {
+            "enabled": True,
+            "weekday": 6,                # 0=周一 … 6=周日
+            "at": "22:00",
+        },
+    },
+    "watch": {
+        "interval_minutes": 60,          # 余额正常时的轮询间隔
+        "low_interval_minutes": 30,      # 余额 ≤ alert.repeat.threshold 时的轮询间隔
     },
     "storage": {"sqlite": ".state/readings.db", "failed_dir": ".state/failed"},
 }

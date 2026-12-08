@@ -5,6 +5,49 @@
 
 ---
 
+## [Unreleased] - 2026-12-08
+
+电费监控增强：3 元高频提醒、动态轮询、每日 22:00 日报、周日周报。
+版本号暂保持 `1.1.0`，Docker 镜像未重建。
+
+### 新增
+
+- `dezhi/alert.py`：`kind=balance_repeat` 低余额高频提醒
+  - 余额 ≤3 元时接管余额判定，每 30 分钟一封邮件；
+  - 不受同金额去重、`min_interval_hours` 与静默期约束；
+  - 接管期间原两级的静默挂起项标记 `cancelled(reason=superseded_by_repeat)`；
+  - 余额回升到 3 元以上后恢复 10 元/5 元两级。
+- `dezhi/store.py`：`window_usage()`，按相邻读数只累加余额下降部分，
+  充值不产生负消费；返回窗口消费、样本数、覆盖时长。
+- `dezhi/summary.py`：
+  - `build_daily_summary()`：最近 24h 金额/kWh、前 24h、近 7 天日均、
+    可用天数与小时数；
+  - `build_weekly_summary()`：滚动 7 天 vs 前 7 天、环比、每日平均金额/kWh；
+  - 覆盖率门槛 75%，不足时明确标记“数据不足”；
+  - `daily_due / weekly_due / next_summary_wake / mark_sent` 负责 22:00 调度与去重。
+- `dezhi/notify.py`：`render_repeat` / `render_daily_summary` / `render_weekly_summary`。
+- CLI：`summary daily|weekly [--json] [--send]` 手动生成/发送汇总；
+  `watch` 支持动态轮询与 22:00 汇总唤醒；`doctor` 展示新配置；
+  `alerts --kind balance_repeat`；`--repeat-threshold` 临时覆盖。
+- 配置：`alert.repeat`、`watch.interval_minutes / low_interval_minutes`、
+  `stats.daily_summary`（默认 22:00）、`stats.weekly_summary`（周日 22:00）。
+- 测试：`tests/test_repeat.py` / `tests/test_summary.py`，全库 116 → 146 passed；
+  `scripts/acceptance.py` 新增 P7-1～P7-4，离线 30 PASS / 0 FAIL / 6 SKIP。
+
+### 变更
+
+- 正常轮询保持 60 分钟；余额 ≤3 元时缩短为 30 分钟（下限 1800 秒）。
+- 日报从 09:00 改为 22:00，并改为统计最近 24 小时本地读数，不再额外请求平台趋势。
+- 日报/周报通过把下一次轮询提前到目标时刻触发，常规请求数不增加。
+
+### Docker
+
+- 重建私有镜像 `dezhi-electricity:1.2.0-private`（内置 v1.2 代码与当前配置/token），
+  导出 `dist/dezhi-electricity-1.2.0-private.tar` + SHA256；
+  旧 `1.1.0-private` 保留用于回滚，升级步骤见 `docs/09` 第 7.4 节。
+
+---
+
 ## [1.1.0] - 2026-12-08
 
 通知与统计：余额两级告警（10 元写日志 / 5 元发邮件）、短时高耗、今日已花费、
@@ -31,7 +74,12 @@
   `balance` / `watch` 接入两级余额 + 高耗判定。
 - `config.example.yaml` 补齐 `room` / `alert.spike` / `notify.email` / `stats` 段。
 - Docker 交付：`Dockerfile`、`.dockerignore`、`docker-compose.yaml`、`.env.example`、
-  `scripts/build-image.ps1`（本机无 Docker，只做静态校验与文件交付）。
+  `scripts/build-image.ps1`（2026-12-08 已在 Docker Desktop 4.102.0 / linux-amd64
+  实际构建并验证）。
+- 私有 Docker 镜像：`Dockerfile.private`、`scripts/build-private-image.ps1`
+  （白名单打入 `config.yaml` / `.env`，可选 `-IncludeToken`，`docker save`
+  导出 tar + SHA256），教程见 `docs/09-私有镜像打包与导入.md`；
+  产物含真实房间与邮箱凭证，仅限本人离线使用，严禁上传公开仓库或 `docker push`。
 - 测试：`tests/test_notify.py` / `test_stats.py` / `test_spike.py`，
   全库 65 → 116 passed。
 

@@ -196,6 +196,125 @@ def render_spike(reading, cfg: dict[str, Any], rate) -> tuple[str, str, str]:
     return subject, body, _html(title, rows, "由德智用电余额监控自动发送")
 
 
+def _usage_text(usage: dict[str, Any] | None) -> str:
+    if not usage or usage.get("spend_text") is None:
+        coverage = float((usage or {}).get("coverage_hours") or 0)
+        return f"数据不足（实际覆盖 {coverage:.1f} 小时）"
+    text = f"{usage['spend_text']} 元"
+    if usage.get("kwh_text") is not None:
+        text += f" / {usage['kwh_text']} kWh"
+    if not usage.get("sufficient"):
+        text += f"（数据不足，实际覆盖 {float(usage.get('coverage_hours') or 0):.1f} 小时）"
+    return text
+
+
+def _delta_text(delta_text: Any, pct: Any) -> str:
+    if delta_text is None:
+        return "数据不足，暂不比较"
+    if pct is None:
+        return f"{delta_text} 元"
+    return f"{delta_text} 元（{float(pct):+.1f}%）"
+
+
+def render_repeat(
+    reading,
+    cfg: dict[str, Any],
+    *,
+    usage: dict[str, Any] | None = None,
+    avg7: dict[str, Any] | None = None,
+    days_left: float | None = None,
+    hours_left: float | None = None,
+) -> tuple[str, str, str]:
+    """低余额高频提醒邮件（≤3 元，每 30 分钟）。"""
+    repeat = cfg.get("alert", {}).get("repeat", {}) or {}
+    threshold = float(repeat.get("threshold", 3.0))
+    interval = float(repeat.get("interval_minutes", 30) or 30)
+    room_name = (reading.room.name if reading.room else "") or "房间"
+    code = (reading.room.room_code if reading.room else "") or "-"
+    amount = f"{reading.amount:.2f}" if reading.amount is not None else "-"
+    title = f"{room_name} 余额 {amount} 元（低于 {threshold:.2f} 元）"
+
+    rows: list[tuple[str, str]] = [
+        ("房间", f"{room_name}（{code}）"),
+        ("当前余额", f"{amount} 元"),
+        ("触发阈值", f"{threshold:.2f} 元"),
+        ("最近 60 分钟", _usage_text(usage)),
+    ]
+    if avg7 and avg7.get("avg7_text") is not None:
+        text = f"{avg7['avg7_text']} 元/天"
+        if avg7.get("avg7_kwh_text") is not None:
+            text += f"（{avg7['avg7_kwh_text']} kWh/天）"
+        rows.append(("近 7 天日均", text))
+    if days_left is not None:
+        runtime = f"{days_left:.1f} 天（{hours_left or 0:.1f} 小时）"
+        if reading.amount is not None and reading.amount <= 0:
+            runtime = "0 天（0 小时，余额已耗尽）"
+        rows.append(("预计可用", runtime))
+    rows.append(("提醒频率", f"每 {interval:.0f} 分钟"))
+    rows.append(("时间", reading.fetched_at.strftime("%Y-%m-%d %H:%M:%S")))
+
+    body = "\n".join(f"{k}：{v}" for k, v in rows)
+    body += "\n\n余额已低于阈值，请尽快充值，避免停电。"
+    return title, body, _html(title, rows, "由德智用电余额监控自动发送")
+
+
+def render_daily_summary(report: dict[str, Any]) -> tuple[str, str, str]:
+    """每日 22:00 汇总。"""
+    room = report.get("room") or {}
+    title = f"{room.get('name') or '房间'} 用电日报（最近 24 小时）"
+    rows: list[tuple[str, str]] = [
+        ("房间", f"{room.get('name') or '房间'}（{room.get('room_code') or '-'}）"),
+        ("当前余额", f"{report.get('balance_text') or '-'} 元"),
+        ("最近 24 小时", _usage_text(report.get("usage"))),
+        ("前 24 小时", _usage_text(report.get("prev_usage"))),
+        ("较前 24 小时", _delta_text(report.get("delta_prev_text"),
+                                      report.get("delta_prev_pct"))),
+        ("近 7 天日均", _daily_avg_text(report, "avg7")),
+        ("较近 7 天日均", _delta_text(report.get("delta_avg7_text"),
+                                      report.get("delta_avg7_pct"))),
+        ("预计可用", report.get("runtime_text") or "-"),
+        ("统计时间", report.get("at") or "-"),
+    ]
+    body = "\n".join(f"{k}：{v}" for k, v in rows)
+    body += "\n\n统计口径：本地读数相邻下降额累加，充值区间会被低估；覆盖不足时标注数据不足。"
+    return title, body, _html(title, rows, "由德智用电余额监控自动发送")
+
+
+def render_weekly_summary(report: dict[str, Any]) -> tuple[str, str, str]:
+    """每周日 22:00 用电周报。"""
+    room = report.get("room") or {}
+    period = report.get("period") or {}
+    title = (
+        f"{room.get('name') or '房间'} 用电周报"
+        f"（{period.get('start') or '-'} ~ {period.get('end') or '-'}）"
+    )
+    rows: list[tuple[str, str]] = [
+        ("房间", f"{room.get('name') or '房间'}（{room.get('room_code') or '-'}）"),
+        ("统计区间", f"{period.get('start') or '-'} ~ {period.get('end') or '-'}"),
+        ("最近 7 天", _usage_text(report.get("usage"))),
+        ("前 7 天", _usage_text(report.get("prev_usage"))),
+        ("环比", _delta_text(report.get("delta_text"), report.get("delta_pct"))),
+        ("每日平均", _daily_avg_text(report, "daily_avg")),
+        ("当前余额", f"{report.get('balance_text') or '-'} 元"),
+        ("预计可用", report.get("runtime_text") or "-"),
+        ("统计时间", report.get("at") or "-"),
+    ]
+    body = "\n".join(f"{k}：{v}" for k, v in rows)
+    body += "\n\n统计口径：滚动 7 天 vs 前 7 天，数据来自本地读数。"
+    return title, body, _html(title, rows, "由德智用电余额监控自动发送")
+
+
+def _daily_avg_text(report: dict[str, Any], key: str) -> str:
+    amount = report.get(f"{key}_text")
+    if amount is None:
+        return "-"
+    text = f"{amount} 元/天"
+    kwh = report.get(f"{key}_kwh_text")
+    if kwh is not None:
+        text += f"（{kwh} kWh/天）"
+    return text
+
+
 def render_report(report: dict[str, Any], trend_text: str) -> tuple[str, str, str]:
     room = report.get("room") or {}
     title = f"{room.get('name') or '房间'} 用电日报"

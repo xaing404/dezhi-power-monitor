@@ -208,6 +208,68 @@ class ReadingStore:
         burn = (oldest - newest) / Decimal(str(span_days))
         return burn if burn > 0 else Decimal("0")
 
+    def window_usage(
+        self,
+        room_code: str,
+        start: datetime,
+        end: datetime,
+    ) -> dict[str, Any]:
+        """窗口内消费估算：只累加相邻读数中余额下降的部分。
+
+        充值造成的余额上升不会被当成负消费；若两次读数之间「先充值后消费」，
+        该区间会被低估，这是本地稀疏采样的固有限制。
+
+        返回 ``{"spend", "samples", "coverage_hours", "first_at", "last_at"}``；
+        有效读数少于 2 条时 ``spend`` 为 None。
+        """
+        if end <= start:
+            raise ValueError("end 必须晚于 start")
+        with self._conn() as conn:
+            rows = conn.execute(
+                """SELECT amount, fetched_at FROM readings
+                   WHERE room_code=? AND fetched_at>=? AND fetched_at<=?
+                   ORDER BY fetched_at ASC""",
+                (room_code, _iso(start), _iso(end)),
+            ).fetchall()
+
+        spend = Decimal("0")
+        samples = 0
+        first_at: datetime | None = None
+        last_at: datetime | None = None
+        prev: tuple[Decimal, datetime] | None = None
+        for row in rows:
+            try:
+                amount = Decimal(str(row["amount"]))
+            except (InvalidOperation, TypeError, ValueError):
+                continue
+            stamp = parse_ts(row["fetched_at"])
+            if stamp is None:
+                continue
+            if prev is not None and prev[0] > amount:
+                spend += prev[0] - amount
+            prev = (amount, stamp)
+            samples += 1
+            if first_at is None:
+                first_at = stamp
+            last_at = stamp
+
+        if samples < 2 or first_at is None or last_at is None:
+            return {
+                "spend": None,
+                "samples": samples,
+                "coverage_hours": 0.0,
+                "first_at": first_at,
+                "last_at": last_at,
+            }
+        coverage = (last_at - first_at).total_seconds() / 3600.0
+        return {
+            "spend": spend,
+            "samples": samples,
+            "coverage_hours": round(coverage, 3),
+            "first_at": first_at,
+            "last_at": last_at,
+        }
+
     # ------------------------------------------------------------------ 告警
     def add_alert(
         self,

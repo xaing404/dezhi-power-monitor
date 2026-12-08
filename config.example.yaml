@@ -77,6 +77,11 @@ alert:
   quiet_hours: "23:00-07:00"   # 空字符串表示不静默
   defer_in_quiet: true     # 静默期命中则挂起，结束后首次运行补记一次
   min_interval_hours: 6    # 同一级别两次告警的最小间隔
+  repeat:
+    enabled: true          # 余额 ≤ threshold 时进入高频提醒
+    threshold: 3.0         # 高频提醒阈值（元）
+    interval_minutes: 30   # 重复邮件间隔（分钟）
+    ignore_quiet_hours: true  # 停电风险优先，默认突破静默
   spike:
     enabled: true
     threshold: 4.0         # 元/小时，超过即告警
@@ -107,8 +112,16 @@ stats:
   trend_days: 7            # report 默认展示天数
   unit_price_ttl_hours: 24 # 电价缓存时长（仅未固定电价时生效）
   daily_summary:
-    enabled: false         # 每日汇总邮件，默认关闭
-    at: "09:00"
+    enabled: true          # 每日汇总邮件
+    at: "22:00"            # 每天 22:00 发送最近 24 小时汇总
+  weekly_summary:
+    enabled: true          # 每周汇总邮件
+    weekday: 6             # 0=周一 … 6=周日
+    at: "22:00"            # 周日 22:00 发送滚动 7 天周报
+
+watch:
+  interval_minutes: 60     # 余额正常时的轮询间隔
+  low_interval_minutes: 30 # 余额 ≤ alert.repeat.threshold 时的轮询间隔
 
 storage:
   sqlite: ".state/readings.db"

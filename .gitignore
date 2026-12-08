@@ -42,3 +42,8 @@ recon/certs/
 *.key
 *.csr
 *.srl
+
+# 私有镜像构建上下文与导出产物（含明文配置，绝不入库、绝不上传）
+dist/
+*.tar
+*.tar.gz

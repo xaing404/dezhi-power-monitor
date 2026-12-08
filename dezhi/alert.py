@@ -9,6 +9,12 @@
     * 同一金额只记一次（判据落 SQLite，重启仍生效）；
     * 静默时段挂起为 `deferred`，结束后首次运行补记；夜里充值则撤销。
 
+**低余额高频提醒**（`process` 内前置分支）
+    * 余额 ≤ `alert.repeat.threshold`（默认 3 元）时接管余额判定；
+    * 每 `interval_minutes`（默认 30 分钟）发一封邮件，不看金额是否变化；
+    * 默认**突破静默**，余额回升到阈值以上后恢复原两级；
+    * 接管期间不再单独触发 10 元 / 5 元档，避免同一读数连发多封。
+
 **短时高耗**（`check_spike`）
     * 最近窗口（默认 1 小时）费用速率 > `alert.spike.threshold`（默认 4 元/小时）；
     * 默认**不受静默限制**——高耗可能是电器异常，属于安全告警；
@@ -47,6 +53,7 @@ _VERBS = {"sent": "ALERT", "deferred": "DEFER", "cancelled": "CANCEL"}
 
 KIND_LOW = "balance_low"
 KIND_CRITICAL = "balance_critical"
+KIND_REPEAT = "balance_repeat"
 KIND_SPIKE = "hourly_spike"
 KIND_ORDER = (KIND_CRITICAL, KIND_LOW)
 
@@ -146,6 +153,11 @@ class AlertDecision:
                 f"{rate} 元/小时，超过阈值 {self.threshold:.2f} 元/小时"
             )
         amount = f"{self.amount:.2f}" if self.amount is not None else "-"
+        if self.kind == KIND_REPEAT:
+            return (
+                f"【德智用电】{name} 余额 {amount} 元，已低于 "
+                f"{self.threshold:.2f} 元，请尽快充值"
+            )
         return f"【德智用电】{name} 余额 {amount} 元，已低于阈值 {self.threshold:.2f} 元"
 
     def as_dict(self) -> dict[str, Any]:
@@ -183,6 +195,11 @@ class AlertPolicy:
         self.quiet = parse_quiet_hours(str(section.get("quiet_hours", "") or ""))
         self.defer_in_quiet = bool(section.get("defer_in_quiet", True))
         self.min_interval_hours = float(section.get("min_interval_hours", 6) or 0)
+        repeat = section.get("repeat", {}) or {}
+        self.repeat_enabled = bool(repeat.get("enabled", False))
+        self.repeat_threshold = float(repeat.get("threshold", 3.0))
+        self.repeat_interval = float(repeat.get("interval_minutes", 30) or 0)
+        self.repeat_ignore_quiet = bool(repeat.get("ignore_quiet_hours", True))
         spike = section.get("spike", {}) or {}
         self.spike_enabled = bool(spike.get("enabled", False))
         self.spike_threshold = float(spike.get("threshold", 4.0))
@@ -211,11 +228,79 @@ class AlertPolicy:
         room_name = (room.name if room else "") or ""
         decisions: list[AlertDecision] = []
 
+        # ≤3 元时由高频提醒接管，原两级挂起项直接作废，避免补发旧提醒
+        if self._repeat_active(reading.amount):
+            self._supersede_pending(room_code)
+            decisions.append(self._evaluate_repeat(reading, at, room_code, room_name))
+            return decisions
+
         flushed = self._flush_pending(reading, at, room_code, room_name)
         if flushed is not None:
             decisions.append(flushed)
         decisions.append(self._evaluate_balance(reading, at, room_code, room_name))
         return decisions
+
+    # --------------------------------------------------------- 低余额高频提醒
+    def _repeat_active(self, amount) -> bool:
+        if not self.repeat_enabled or amount is None:
+            return False
+        try:
+            return amount <= Decimal(str(self.repeat_threshold))
+        except (InvalidOperation, ValueError):
+            return False
+
+    def _supersede_pending(self, room_code: str) -> None:
+        """高频提醒接管后，原两级的静默挂起项不再补发。"""
+        if not room_code:
+            return
+        for kind in KIND_ORDER:
+            row = self.store.pending_alert(room_code, kind)
+            if row:
+                self.store.cancel_alert(
+                    int(row["id"]), reason="superseded_by_repeat"
+                )
+
+    def _evaluate_repeat(
+        self,
+        reading: BalanceReading,
+        at: datetime,
+        room_code: str,
+        room_name: str,
+    ) -> AlertDecision:
+        amount = reading.amount
+        base = dict(
+            threshold=self.repeat_threshold,
+            room_code=room_code,
+            room_name=room_name,
+            at=at,
+            kind=KIND_REPEAT,
+        )
+        if amount is None:
+            return AlertDecision(status="ok", reason="no_amount", amount=None, **base)
+        if not room_code:
+            return AlertDecision(status="ok", reason="no_room", amount=amount, **base)
+
+        if not self.repeat_ignore_quiet and self.in_quiet_hours(at):
+            return AlertDecision(status="suppressed", reason="quiet_hours",
+                                 amount=amount, **base)
+
+        # 只看时间间隔：金额变化不重置，也不受 min_interval_hours 约束
+        last = self.store.last_sent_alert(room_code, KIND_REPEAT)
+        if last and self.repeat_interval > 0:
+            sent_at = _parse_dt(last.get("sent_at")) or _parse_dt(last.get("created_at"))
+            if sent_at is not None and at - sent_at < timedelta(minutes=self.repeat_interval):
+                return AlertDecision(status="suppressed", reason="repeat_interval",
+                                     amount=amount, **base)
+
+        detail = {"interval_minutes": self.repeat_interval}
+        alert_id = self.store.add_alert(
+            room_code, amount, status="sent", reason="repeat_low",
+            kind=KIND_REPEAT, detail=detail, created_at=at, sent_at=at,
+        )
+        return AlertDecision(
+            status="sent", reason="repeat_low", amount=amount, email=True,
+            alert_id=alert_id, detail=detail, **base,
+        )
 
     # ----------------------------------------------------------- 静默期结算
     def _flush_pending(

@@ -27,10 +27,18 @@ from typing import Any
 import requests
 
 from dezhi import AlertDecision, AlertPolicy, DezhiService, EmailNotifier, load_config
-from dezhi.alert import KIND_SPIKE
+from dezhi import summary as summary_mod
+from dezhi.alert import KIND_REPEAT, KIND_SPIKE
 from dezhi.client import dump, redact
 from dezhi.errors import DezhiError, NotifyError
-from dezhi.notify import render_alert, render_report, render_spike
+from dezhi.notify import (
+    render_alert,
+    render_daily_summary,
+    render_repeat,
+    render_report,
+    render_spike,
+    render_weekly_summary,
+)
 from dezhi.probe import PRESETS, probe_many, summarize
 from dezhi.stats import build_report, format_trend, hourly_rate
 
@@ -82,6 +90,7 @@ def deliver_email(
     reading,
     rate=None,
     days_left: float | None = None,
+    context: dict[str, Any] | None = None,
 ) -> None:
     """按决策发邮件；未配置或发送失败只记日志，不打断主流程。"""
     if not decision.email:
@@ -93,6 +102,8 @@ def deliver_email(
     try:
         if decision.kind == KIND_SPIKE and rate is not None:
             subject, body, html = render_spike(reading, cfg, rate)
+        elif decision.kind == KIND_REPEAT:
+            subject, body, html = render_repeat(reading, cfg, **(context or {}))
         else:
             subject, body, html = render_alert(
                 reading, cfg, level="critical", rate=rate, days_left=days_left
@@ -110,6 +121,7 @@ def emit_alerts(
     reading=None,
     rate=None,
     days_left: float | None = None,
+    context: dict[str, Any] | None = None,
 ) -> None:
     """把策略决策落到本地日志，并按需发邮件 / webhook。
 
@@ -129,7 +141,7 @@ def emit_alerts(
             push(cfg, decision.message())
             if reading is not None:
                 deliver_email(cfg, decision, notifier, reading, rate=rate,
-                              days_left=days_left)
+                              days_left=days_left, context=context)
         elif decision.status == "deferred":
             print(decision.line())
         elif decision.status == "cancelled":
@@ -223,6 +235,27 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     print(f"spike        : {'on' if spike.get('enabled') else 'off'} "
           f"{spike.get('threshold')} 元/小时，窗口 {spike.get('window_minutes')} 分钟，"
           f"静默{'不生效' if spike.get('ignore_quiet_hours') else '生效'}")
+    repeat = alert_cfg.get("repeat", {}) or {}
+    print(f"repeat       : {'on' if repeat.get('enabled', True) else 'off'} "
+          f"{float(repeat.get('threshold', 3.0)):.2f} 元 / "
+          f"{float(repeat.get('interval_minutes', 30) or 30):.0f} 分钟，"
+          f"静默{'不生效' if repeat.get('ignore_quiet_hours', True) else '生效'}")
+    watch_cfg = cfg.get("watch", {}) or {}
+    print(f"watch        : 正常 {watch_cfg.get('interval_minutes', 60)} 分钟，"
+          f"低余额 {watch_cfg.get('low_interval_minutes', 30)} 分钟")
+    stats_cfg = cfg.get("stats", {}) or {}
+    daily = stats_cfg.get("daily_summary", {}) or {}
+    weekly = stats_cfg.get("weekly_summary", {}) or {}
+    weekdays = "一二三四五六日"
+    try:
+        raw_weekday = int(weekly.get("weekday", 6))
+        weekday = weekdays[raw_weekday] if 0 <= raw_weekday <= 6 else "-"
+    except (TypeError, ValueError):
+        weekday = "-"
+    print(f"daily        : {'on' if daily.get('enabled') else 'off'} "
+          f"{daily.get('at') or '-'}（按天去重）")
+    print(f"weekly       : {'on' if weekly.get('enabled') else 'off'} "
+          f"周{weekday} {weekly.get('at') or '-'}（按 ISO 周去重）")
     print()
     print("== 通知通道 ==")
     notifier = svc.notifier
@@ -267,6 +300,8 @@ def cmd_balance(args: argparse.Namespace) -> int:
         cfg["alert"]["threshold"] = args.threshold
     if args.mail_threshold is not None:
         cfg["alert"]["mail_threshold"] = args.mail_threshold
+    if args.repeat_threshold is not None:
+        cfg["alert"].setdefault("repeat", {})["threshold"] = args.repeat_threshold
     svc = DezhiService(cfg)
     reading = svc.balance(room_code=args.room, room_id=args.room_id, room_type=args.room_type)
     out = reading.as_dict()
@@ -275,10 +310,15 @@ def cmd_balance(args: argparse.Namespace) -> int:
 
     policy = AlertPolicy(cfg, svc.store)
     decisions, rate = check_reading(svc, cfg, policy, reading)
+    repeat_sent = any(d.kind == KIND_REPEAT and d.status == "sent" for d in decisions)
+    context = (
+        summary_mod.repeat_context(svc.store, reading, unit_price=reading.unit_price)
+        if repeat_sent else None
+    )
     emit_alerts(
         cfg, decisions,
         notifier=svc.notifier, reading=reading, rate=rate,
-        days_left=days_left_for(svc, reading),
+        days_left=days_left_for(svc, reading), context=context,
     )
     return 0
 
@@ -382,6 +422,38 @@ def cmd_notify_test(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_summary(args: argparse.Namespace) -> int:
+    cfg = load_config(args.config)
+    svc = DezhiService(cfg)
+    report = svc.summary(args.kind)
+    if args.json:
+        print(dump(report))
+        return 0
+
+    if args.kind == "daily":
+        subject, body, html = render_daily_summary(report)
+    else:
+        subject, body, html = render_weekly_summary(report)
+    print(f"主题        : {subject}")
+    print(body)
+    if not args.send:
+        print("\n（未发送；加 --send 才会投递邮件）")
+        return 0
+
+    notifier = svc.notifier
+    ready, why = notifier.readiness()
+    if not ready:
+        print(f"未发送      : {why}")
+        return 2
+    try:
+        notifier.send(subject, body, html)
+    except NotifyError as exc:
+        print(f"发送失败    : {exc}")
+        return 1
+    print("\n已发送      : 手动发送不写入自动调度去重键")
+    return 0
+
+
 def cmd_probe(args: argparse.Namespace) -> int:
     cfg = load_config(args.config)
     svc = DezhiService(cfg)
@@ -424,31 +496,31 @@ def cmd_probe(args: argparse.Namespace) -> int:
     return 0
 
 
-def _maybe_daily_summary(svc: DezhiService, cfg: dict[str, Any], reading) -> None:
-    """到点发一次用电日报（默认关闭），按天去重。"""
-    daily = cfg.get("stats", {}).get("daily_summary", {})
-    if not daily.get("enabled"):
-        return
-    target = str(daily.get("at") or "09:00")
-    moment = reading.fetched_at
-    if moment.strftime("%H:%M") < target:
-        return
-    today = moment.strftime("%Y-%m-%d")
-    if svc.store.meta_get("daily_summary_date") == today:
+def _maybe_summaries(svc: DezhiService, cfg: dict[str, Any], reading) -> None:
+    """到点发送日报 / 周报，按天 / ISO 周去重。"""
+    now = reading.fetched_at
+    due = summary_mod.due_summaries(cfg, now, svc.store)
+    if not due:
         return
     notifier = svc.notifier
     ready, why = notifier.readiness()
     if not ready:
-        logging.warning("日报未发送：%s", why)
+        logging.warning("汇总未发送（%s）：%s", "/".join(due), why)
         return
-    try:
-        report = build_report(svc.client, cfg, svc.store, reading,
-                              days=int(cfg["stats"].get("trend_days", 7)))
-        subject, body, html = render_report(report, format_trend(report.get("trend") or []))
-        notifier.send(subject, body, html)
-        svc.store.meta_set("daily_summary_date", today, now=moment)
-    except (NotifyError, DezhiError) as exc:
-        logging.warning("日报发送失败：%s", exc)
+    for kind in due:
+        try:
+            report = summary_mod.build_summary(
+                kind, svc.store, reading, unit_price=reading.unit_price, now=now
+            )
+            if kind == "daily":
+                subject, body, html = render_daily_summary(report)
+            else:
+                subject, body, html = render_weekly_summary(report)
+            notifier.send(subject, body, html)
+            summary_mod.mark_sent(kind, svc.store, now)
+            logging.info("汇总已发送 kind=%s at=%s", kind, report.get("at"))
+        except NotifyError as exc:
+            logging.warning("%s 汇总发送失败：%s", kind, exc)
 
 
 def cmd_watch(args: argparse.Namespace) -> int:
@@ -461,37 +533,71 @@ def cmd_watch(args: argparse.Namespace) -> int:
         cfg["alert"]["webhook"] = args.webhook
     if args.webhook_kind:
         cfg["alert"]["webhook_kind"] = args.webhook_kind
+    if args.repeat_threshold is not None:
+        cfg["alert"].setdefault("repeat", {})["threshold"] = args.repeat_threshold
 
     svc = DezhiService(cfg)
     policy = AlertPolicy(cfg, svc.store)
     notifier = svc.notifier
-    interval = max(300, int(args.interval))  # 硬下限 5 分钟，避免高频打第三方接口
+    watch_cfg = cfg.get("watch", {}) or {}
+    normal = args.interval if args.interval is not None else int(
+        float(watch_cfg.get("interval_minutes", 60) or 60) * 60
+    )
+    normal = max(300, int(normal))  # 硬下限 5 分钟，避免高频打第三方接口
+    low = args.low_interval if args.low_interval is not None else int(
+        float(watch_cfg.get("low_interval_minutes", 30) or 30) * 60
+    )
+    low = max(1800, int(low))       # 低余额 30 分钟下限
+    low = min(low, normal)          # 正常间隔更短时，不退化成更慢
+    repeat = cfg["alert"].get("repeat", {}) or {}
+    repeat_threshold = float(repeat.get("threshold", 3.0))
     room_code = args.room or cfg["room"].get("code") or ""
     print(
-        f"开始监控 room={room_code or '-'} interval={interval}s "
+        f"开始监控 room={room_code or '-'} interval={normal}s low={low}s "
         f"warn={policy.threshold} mail={policy.mail_threshold} "
-        f"spike={policy.spike_threshold}/h quiet={cfg['alert'].get('quiet_hours') or 'off'} "
-        f"db={svc.store.path}"
+        f"spike={policy.spike_threshold}/h repeat={repeat_threshold:.2f}元/"
+        f"{float(repeat.get('interval_minutes', 30) or 30):.0f}m "
+        f"quiet={cfg['alert'].get('quiet_hours') or 'off'} db={svc.store.path}"
     )
     ready, why = notifier.readiness()
     print(f"邮件通道：{'就绪' if ready else '未就绪 - ' + why}  {notifier.mask()}")
     while True:
+        reading = None
         try:
             reading = svc.balance(room_code=args.room)
             print(f"[{reading.fetched_at:%H:%M:%S}] {reading.amount} {reading.unit} "
                   f"status={reading.status} via {reading.endpoint}")
             decisions, rate = check_reading(svc, cfg, policy, reading)
+            repeat_sent = any(
+                d.kind == KIND_REPEAT and d.status == "sent" for d in decisions
+            )
+            context = (
+                summary_mod.repeat_context(
+                    svc.store, reading, unit_price=reading.unit_price
+                )
+                if repeat_sent else None
+            )
             emit_alerts(
                 cfg, decisions, notifier=notifier, reading=reading, rate=rate,
-                days_left=days_left_for(svc, reading),
+                days_left=days_left_for(svc, reading), context=context,
             )
-            _maybe_daily_summary(svc, cfg, reading)
+            _maybe_summaries(svc, cfg, reading)
         except DezhiError as exc:
             print(f"查询失败：{exc}")
         except KeyboardInterrupt:
             print("停止")
             return 0
-        time.sleep(interval)
+
+        interval = normal
+        if (reading is not None and reading.amount is not None
+                and float(reading.amount) <= repeat_threshold):
+            interval = low
+        now = reading.fetched_at if reading is not None else datetime.now().astimezone()
+        wake = summary_mod.next_summary_wake(cfg, now)
+        delay = float(interval)
+        if wake is not None:
+            delay = min(delay, max(1.0, (wake - now).total_seconds()))
+        time.sleep(delay)
 
 
 # ----------------------------------------------------------------------- main
@@ -517,6 +623,8 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--threshold", type=float, default=None, help="临时覆盖预警阈值（元）")
     sp.add_argument("--mail-threshold", dest="mail_threshold", type=float, default=None,
                     help="临时覆盖邮件告警阈值（元）")
+    sp.add_argument("--repeat-threshold", dest="repeat_threshold", type=float, default=None,
+                    help="临时覆盖低余额高频提醒阈值（元）")
     sp.set_defaults(func=cmd_balance)
 
     sp = sub.add_parser("report", help="余额 + 今日花费 + 最近一小时 + 每日趋势")
@@ -534,8 +642,15 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--room", help="只看某个房间")
     sp.add_argument("--limit", type=int, default=20)
     sp.add_argument("--status", choices=["sent", "deferred", "cancelled"])
-    sp.add_argument("--kind", choices=["balance_low", "balance_critical", "hourly_spike"])
+    sp.add_argument("--kind", choices=["balance_low", "balance_critical",
+                                       "balance_repeat", "hourly_spike"])
     sp.set_defaults(func=cmd_alerts)
+
+    sp = sub.add_parser("summary", help="生成或发送日报 / 周报")
+    sp.add_argument("kind", choices=["daily", "weekly"])
+    sp.add_argument("--json", action="store_true", help="输出原始 JSON")
+    sp.add_argument("--send", action="store_true", help="实际发送邮件")
+    sp.set_defaults(func=cmd_summary)
 
     sp = sub.add_parser("maintenance", help="清理历史数据（默认保留 90 天）")
     sp.add_argument("--days", type=int, default=90, help="保留天数，默认 90")
@@ -554,10 +669,15 @@ def build_parser() -> argparse.ArgumentParser:
 
     sp = sub.add_parser("watch", help="常驻监控 + 阈值/高耗告警")
     sp.add_argument("--room", help="房间编码，缺省读配置")
-    sp.add_argument("--interval", type=int, default=3600)
+    sp.add_argument("--interval", type=int, default=None,
+                    help="正常轮询间隔（秒），缺省读 watch.interval_minutes")
+    sp.add_argument("--low-interval", dest="low_interval", type=int, default=None,
+                    help="低余额轮询间隔（秒），下限 1800，缺省读 watch.low_interval_minutes")
     sp.add_argument("--threshold", type=float, default=None, help="预警阈值（元）")
     sp.add_argument("--mail-threshold", dest="mail_threshold", type=float, default=None,
                     help="邮件告警阈值（元）")
+    sp.add_argument("--repeat-threshold", dest="repeat_threshold", type=float, default=None,
+                    help="低余额高频提醒阈值（元）")
     sp.add_argument("--webhook", help="告警推送地址（留空则只写本地日志/邮件）")
     sp.add_argument("--webhook-kind", dest="webhook_kind",
                     choices=["generic", "wecom", "dingtalk", "serverchan"])

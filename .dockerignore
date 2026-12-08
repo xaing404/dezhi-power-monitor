@@ -6,6 +6,7 @@
 config.yaml
 .env
 .env.*
+dist
 
 # Python 缓存
 __pycache__

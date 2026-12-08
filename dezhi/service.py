@@ -13,6 +13,7 @@ from .models import BalanceReading, Room
 from .notify import EmailNotifier
 from .stats import build_report, fetch_unit_price
 from .store import ReadingStore
+from .summary import build_summary
 
 log = logging.getLogger("dezhi")
 
@@ -100,6 +101,11 @@ class DezhiService:
         """完整报表：余额、今日花费、最近一小时速率、每日趋势。"""
         reading = self.balance(room_code=room_code, save=save)
         return build_report(self.client, self.cfg, self.store, reading, days=days)
+
+    def summary(self, kind: str, *, room_code: str | None = None) -> dict[str, Any]:
+        """查询一次余额并组装日报/周报数据（不发送）。"""
+        reading = self.balance(room_code=room_code)
+        return build_summary(kind, self.store, reading)
 
     def trend(self, room_code: str, days: int = 7) -> dict[str, Any]:
         """余额趋势：日均消耗按最近 days 天估算，可用天数 = 最新余额 / 日均。"""

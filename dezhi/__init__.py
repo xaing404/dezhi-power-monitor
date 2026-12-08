@@ -27,6 +27,13 @@ from .notify import EmailNotifier
 from .service import DezhiService
 from .stats import HourlyRate, build_report, fetch_trend, fetch_unit_price, hourly_rate
 from .store import ReadingStore
+from .summary import (
+    WindowUsage,
+    build_daily_summary,
+    build_summary,
+    build_weekly_summary,
+    estimate_runtime,
+)
 
 __version__ = "1.1.0"
 
@@ -46,6 +53,11 @@ __all__ = [
     "fetch_unit_price",
     "fetch_trend",
     "build_report",
+    "WindowUsage",
+    "build_summary",
+    "build_daily_summary",
+    "build_weekly_summary",
+    "estimate_runtime",
     "load_config",
     "load_dotenv",
     "redact",

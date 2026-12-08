@@ -1,7 +1,8 @@
 # dezhi-power-monitor
 
-> 德智用电小程序宿舍电费余额监控与告警工具：余额查询、两级阈值告警、短时高耗检测、
-> 每日趋势、QQ 邮箱通知，全部配置化，可本机运行或 Docker 部署。
+> 德智用电小程序宿舍电费余额监控与告警工具：余额查询、三级阈值告警、
+> 3 元高频提醒、短时高耗检测、每日/每周汇总、QQ 邮箱通知，全部配置化，
+> 可本机运行或 Docker 部署。
 
 > **示例说明**：仓库中的房间编码、roomId、设备 ID、姓名/地址、邮箱、token、本机路径
 > 均已脱敏为占位符（如 `YOUR_ROOM_CODE`）。使用前请替换为你本人账号的真实值，
@@ -41,21 +42,26 @@
 | 一页报表 | `report`：余额、今日花费、最近一小时、日均、可用天数、趋势 |
 | 报表 JSON | `report --json`，便于二次处理 |
 | 余额趋势 | `trend`：日均消耗、可用天数、样本数、`daily_burn_text` |
+| 日报 / 周报 | `summary daily|weekly`，本地读数统计，可 `--json` 或 `--send` |
 
 ### 2.2 告警与通知
 
 | 功能 | 说明 |
 |---|---|
-| 两级余额告警 | ≤10 元写 `ALERT`（仅日志）；≤5 元写 `ALERT` 并发邮件；两级独立去重 |
-| 告警去重 | 同类别同金额只记一次，判据在 SQLite，重启进程仍生效 |
-| 最小间隔 | 同类别金额变化也受 `min_interval_hours`（默认 6h）限制 |
-| 静默时段 | 默认 23:00–07:00；余额告警挂起 `DEFER`，次日补记；夜间充值则撤销 |
+| 三级余额告警 | ≤10 元写 `ALERT`（仅日志）；≤5 元写 `ALERT` + 邮件；≤3 元进入高频提醒 |
+| 3 元高频提醒 | 每 30 分钟一封邮件，含余额、最近 60 分钟用电、预计可用天数/小时；突破静默 |
+| 动态轮询 | 余额正常 60 分钟一次；≤3 元缩短为 30 分钟一次，余额回升后自动恢复 |
+| 告警去重 | 同类别同金额只记一次，判据在 SQLite，重启进程仍生效；3 元档只看 30 分钟间隔 |
+| 最小间隔 | 同类别金额变化也受 `min_interval_hours`（默认 6h）限制（3 元档除外） |
+| 静默时段 | 默认 23:00–07:00；5 元/10 元档挂起 `DEFER`，次日补记；3 元档夜间照发 |
 | 短时高耗 | 最近 1 小时速率 >4 元/小时触发；冷却 2h；默认突破静默 |
 | 速率保护 | 两条读数间隔 <20 或 >90 分钟返回 `too_close/stale`，不猜 |
 | 邮件通知 | QQ 邮箱 SMTP，465 SSL / 587 STARTTLS；授权码认证失败单独提示 |
 | 邮件脱敏 | `doctor`、`watch`、发送日志只显示 `1234***@qq.com`；仅 `notify-test` 显示完整收发地址 |
 | Webhook（可选） | 企业微信、钉钉、Server酱、通用 JSON |
-| 每日汇总邮件 | 配置项 `stats.daily_summary.enabled`，默认关闭 |
+| 每日汇总 | 每天 22:00 发最近 24 小时用电、余额、可用天/小时、与前 24h 和近 7 天日均对比 |
+| 每周汇总 | 周日 22:00 发滚动 7 天 vs 前 7 天、环比、每日平均用电、当前余额与可用时间 |
+| 数据不足保护 | 窗口覆盖不足 75% 时明确标注“数据不足”，不把部分数据当完整周期 |
 
 ### 2.3 存储与运维
 
@@ -78,27 +84,30 @@ dezhi-power-monitor/
 ├── config.example.yaml        配置模板（复制为 config.yaml）
 ├── .env.example               环境变量模板（复制为 .env）
 ├── requirements.txt
-├── Dockerfile
+├── Dockerfile                 公开镜像（不含本机配置）
+├── Dockerfile.private         私有镜像（打入 config.yaml / .env）
 ├── .dockerignore
 ├── docker-compose.yaml
 ├── scripts/
 │   ├── acceptance.py          一键验收（PASS/FAIL/SKIP）
-│   └── build-image.ps1        Docker 构建脚本
+│   ├── build-image.ps1        公开镜像构建脚本
+│   └── build-private-image.ps1 私有镜像构建 + 导出 tar + SHA256
 ├── dezhi/
 │   ├── client.py              HTTP：信封、限流、重试、429、熔断、103 重放
 │   ├── auth.py                token 生命周期、DPAPI 加密存储
 │   ├── secure.py              Windows DPAPI 封装
 │   ├── balance.py             余额查询 + 三层解析 + 失败落盘
 │   ├── stats.py               今日花费 / 最近一小时 / 每日趋势 / 报表
-│   ├── notify.py              SMTP 邮件与告警/日报渲染
-│   ├── alert.py               两级余额 + 高耗 + 去重 + 静默
+│   ├── summary.py             日报 / 周报口径、可用时间、22:00 调度
+│   ├── notify.py              SMTP 邮件与告警/日报/周报渲染
+│   ├── alert.py               三级余额 + 高耗 + 去重 + 静默
 │   ├── store.py               readings / alerts / meta 三表
 │   ├── models.py              Room / BalanceReading
 │   ├── probe.py               端点探测
 │   ├── service.py             对外统一入口
 │   ├── config.py              默认配置 + YAML + .env + 环境变量
 │   └── errors.py              异常体系
-├── tests/                     116 个用例，7 份结构 fixture
+├── tests/                     146 个用例，7 份结构 fixture
 ├── docs/                      调研、方案、抓包、验收、运维文档
 └── recon/                     小程序解包、抓包与代理辅助脚本
 ```
@@ -308,14 +317,32 @@ python cli.py notify-test
 ### 7.6 常驻监控
 
 ```bash
-python cli.py watch --interval 3600
+python cli.py watch                          # 正常 60 分钟，低余额 30 分钟
+python cli.py watch --interval 3600 --low-interval 1800
 ```
 
-- `--interval` 最短 300 秒；
-- 房间三要素缓存后每小时 1 次请求（24 次/天）；
+- 正常间隔读 `watch.interval_minutes`，低余额间隔读 `watch.low_interval_minutes`；
+- 余额 ≤`alert.repeat.threshold`（默认 3 元）时自动切到低余额间隔，回升后恢复；
+- `--interval` 最短 300 秒，`--low-interval` 最短 1800 秒；
+- 房间三要素缓存后正常每小时 1 次请求（24 次/天），低余额 48 次/天；
+- 每天 22:00 的日报/周报会把下一次轮询提前到点，不额外增加常规请求；
 - 按 `Ctrl+C` 停止。
 
-### 7.7 清理历史
+### 7.7 日报与周报
+
+```bash
+python cli.py summary daily --json        # 只看数据，不发邮件
+python cli.py summary daily --send        # 立即发送一封日报
+python cli.py summary weekly --send       # 立即发送一封周报
+```
+
+- 自动发送时间：日报每天 22:00，周报周日 22:00（`stats.*_summary`）；
+- 统计窗口：日报最近 24h，周报滚动 7 天 vs 前 7 天；
+- 覆盖不足 75% 时邮件标注“数据不足”；
+- 手动 `--send` 不写自动调度去重键，不影响当天自动发送；
+- `summary` 会新增一条读数，紧接着跑 `report` 可能显示 `too_close`，属预期。
+
+### 7.8 清理历史
 
 ```bash
 python cli.py maintenance --days 90
@@ -323,7 +350,7 @@ python cli.py maintenance --days 90
 
 删除 90 天前读数与已结束告警，保留 `deferred` 告警。
 
-### 7.8 端点探测
+### 7.9 端点探测
 
 ```bash
 python cli.py probe
@@ -351,6 +378,21 @@ docker compose logs -f
 - 容器内固定 `TZ=Asia/Shanghai`；
 - Windows 的 DPAPI token 不能跨系统使用，容器内请用 `.env` 的 `DEZHI_TOKEN`。
 
+### 私有镜像（内置本机配置）
+
+需要把当前 `config.yaml` / `.env` 一起打进镜像、导出成离线 tar 时：
+
+```powershell
+.\scripts\build-private-image.ps1 -IncludeToken
+```
+
+产物为 `dist/dezhi-electricity-1.1.0-private.tar` 与 `.sha256`。
+完整步骤、导入/运行/验证和安全红线见
+[docs/09-私有镜像打包与导入.md](docs/09-私有镜像打包与导入.md)。
+
+> **严禁**把该镜像 tar 或其内置配置上传到 GitHub、Gitee、任何镜像仓库或公开链接。
+> 公开构建请继续使用上面的 `Dockerfile` + `build-image.ps1`。
+
 ---
 
 ## 9. 数据与安全
@@ -366,13 +408,14 @@ docker compose logs -f
 ## 10. 测试与验收
 
 ```bash
-python -m pytest -q                      # 116 passed
-python scripts/acceptance.py             # 离线验收
+python -m pytest -q                      # 146 passed
+python scripts/acceptance.py             # 离线验收 30 PASS / 0 FAIL / 6 SKIP
 python scripts/acceptance.py --online    # 含真实接口（需要 token）
 ```
 
-覆盖：解析三层、告警两级/去重/静默、邮件 465/587、高耗、统计口径、429、熔断、
-无效 token、90 天清理、SQLite 迁移、Docker 静态校验。
+覆盖：解析三层、告警三级/去重/静默、3 元高频提醒、日报/周报口径与调度、
+邮件 465/587、高耗、统计口径、429、熔断、无效 token、90 天清理、SQLite 迁移、
+Docker 静态校验。
 
 ---
 
@@ -389,6 +432,7 @@ python scripts/acceptance.py --online    # 含真实接口（需要 token）
 | `docs/06-故障演练.md` | 故障注入与演练矩阵 |
 | `docs/07-运维手册.md` | 安装、告警、邮件、清理、排障 |
 | `docs/08-验收报告.md` | 验收结果与冒烟记录 |
+| `docs/10-电费监控增强-实施计划.md` | 3 元提醒、动态轮询、日报/周报的实施计划与结果 |
 | `CHANGELOG.md` | 版本变更 |
 
 ---
@@ -399,5 +443,6 @@ python scripts/acceptance.py --online    # 含真实接口（需要 token）
 - **抄表延迟**：平台抄表有 15–60 分钟延迟，不适合做「余额为 0 立即断电」判断；
 - **扣费非线性**：短时间内余额可能跳变，阈值需留缓冲；
 - **单房间**：当前以单个房间为主，多房间接口已预留；
-- **Docker 未在本机构建**：文件已交付，需在有 Docker 的机器执行构建；
+- **Docker 已验证可构建**：2026-12-08 在 Docker Desktop 4.102.0 / linux-amd64 完成
+  公开镜像与私有镜像构建；镜像 tar 属本地产物，不入库；
 - **仅限本人使用**：不得用于代充、套现或对外提供查询服务。
