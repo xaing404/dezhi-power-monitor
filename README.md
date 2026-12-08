@@ -107,7 +107,7 @@ dezhi-power-monitor/
 │   ├── service.py             对外统一入口
 │   ├── config.py              默认配置 + YAML + .env + 环境变量
 │   └── errors.py              异常体系
-├── tests/                     146 个用例，7 份结构 fixture
+├── tests/                     151 个用例，7 份结构 fixture
 ├── docs/                      调研、方案、抓包、验收、运维文档
 └── recon/                     小程序解包、抓包与代理辅助脚本
 ```
@@ -146,7 +146,7 @@ cp .env.example .env                     # Windows: copy .env.example .env
 # 3. 自检
 python cli.py doctor
 
-# 4. 跑测试（应 147 passed）
+# 4. 跑测试（应 151 passed）
 python -m pytest -q
 
 # 5. 查余额（房间已缓存时 1 次请求）
@@ -161,6 +161,8 @@ python cli.py balance --room YOUR_ROOM_CODE
 > ```
 >
 > 然后在电脑版微信打开小程序、首页下拉刷新一次。token 过期报 `103`，需重新抓包。
+> `watch` 检测到 `103` 会按 `alert.auth_failure` 发提醒邮件（默认每 6 小时最多一封），
+> 抓包更新 token 后监控自动恢复。
 
 ---
 
@@ -187,6 +189,9 @@ alert:
   quiet_hours: "23:00-07:00"   # 空字符串 = 不静默
   defer_in_quiet: true         # 静默期挂起，结束后补记
   min_interval_hours: 6        # 同级别最小告警间隔
+  auth_failure:
+    enabled: true              # token 失效（103）时发提醒
+    min_interval_hours: 6      # 同一失效状态的提醒间隔
   spike:
     enabled: true
     threshold: 4.0             # 元/小时
@@ -326,6 +331,8 @@ python cli.py watch --interval 3600 --low-interval 1800
 - `--interval` 最短 300 秒，`--low-interval` 最短 1800 秒；
 - 房间三要素缓存后正常每小时 1 次请求（24 次/天），低余额 48 次/天；
 - 每天 22:00 的日报/周报会把下一次轮询提前到点，不额外增加常规请求；
+- 查询返回 `103` 时打印 `token 失效`，并按 `alert.auth_failure` 发提醒邮件 /
+  webhook（同一失效状态默认 6 小时一次）；恢复查询成功后自动重置提醒节流；
 - 按 `Ctrl+C` 停止。
 
 ### 7.7 日报与周报
@@ -381,11 +388,14 @@ docker compose logs -f
 ### 公开镜像（GitHub Releases）
 
 仓库的 [Releases](https://github.com/xaing404/dezhi-power-monitor/releases) 提供
-`dezhi-electricity-1.2.1.tar` 与对应 `.sha256`，镜像内只有示例配置（`config.example.yaml`），
+`dezhi-electricity-1.2.2.tar` 与对应 `.sha256`，镜像内只有示例配置（`config.example.yaml`），
 **不含** 任何真实房间、token 或邮箱凭证，通过环境变量注入：
 
+> 最新 Release：`v1.2.2`（2026-12-08）
+> 公开镜像 SHA256：`4e21207df3caf09f14ac465c7f7034f5d0915b61995e63e8f05d198d43b5e817`
+
 ```powershell
-docker load -i .\dezhi-electricity-1.2.1.tar
+docker load -i .\dezhi-electricity-1.2.2.tar
 
 docker run -d --name dezhi-electricity --restart unless-stopped `
   -e TZ=Asia/Shanghai `
@@ -397,7 +407,7 @@ docker run -d --name dezhi-electricity --restart unless-stopped `
   -e DEZHI_SMTP_AUTH_CODE="<QQ 授权码>" `
   -e DEZHI_MAIL_TO="<收件人>" `
   -v dezhi-state:/app/.state `
-  dezhi-electricity:1.2.1
+  dezhi-electricity:1.2.2
 ```
 
 下载后请先用 `.sha256` 校验完整性，再执行 `docker load`。
@@ -410,8 +420,8 @@ docker run -d --name dezhi-electricity --restart unless-stopped `
 .\scripts\build-private-image.ps1 -IncludeToken
 ```
 
-产物为 `dist/dezhi-electricity-1.2.1-private.tar` 与 `.sha256`。当前最新私有镜像为
-`dezhi-electricity:1.2.1-private`（包含可用时长小时（天数）展示与日报邮件修订）；
+产物为 `dist/dezhi-electricity-1.2.2-private.tar` 与 `.sha256`。当前最新私有镜像为
+`dezhi-electricity:1.2.2-private`（包含 Token 失效提醒与可用时长展示）；
 目标机升级时复用原命名卷 `dezhi-state`，按「停容器 → 备份 → `docker load` →
 删旧容器 → 同卷启动新容器」执行，完整命令见
 [docs/09-私有镜像打包与导入.md](docs/09-私有镜像打包与导入.md) 第 7.4 节。
@@ -434,8 +444,8 @@ docker run -d --name dezhi-electricity --restart unless-stopped `
 ## 10. 测试与验收
 
 ```bash
-python -m pytest -q                      # 147 passed
-python scripts/acceptance.py             # 离线验收 30 PASS / 0 FAIL / 6 SKIP
+python -m pytest -q                      # 151 passed
+python scripts/acceptance.py             # 离线验收 31 PASS / 0 FAIL / 6 SKIP
 python scripts/acceptance.py --online    # 含真实接口（需要 token）
 ```
 
@@ -467,10 +477,11 @@ Docker 静态校验。
 ## 12. 已知限制
 
 - **token 会过期且无法自动续期**：C 端无密码登录，过期需重新抓包；
+  `watch` 会发提醒邮件，但无法代替人工更新 token；
 - **抄表延迟**：平台抄表有 15–60 分钟延迟，不适合做「余额为 0 立即断电」判断；
 - **扣费非线性**：短时间内余额可能跳变，阈值需留缓冲；
 - **单房间**：当前以单个房间为主，多房间接口已预留；
 - **Docker 已验证可构建**：2026-12-08 在 Docker Desktop 4.102.0 / linux-amd64 完成
-  公开镜像与私有镜像构建；私有镜像已更新到 `1.2.1-private`（含 v1.2 功能与修订），
+  公开镜像与私有镜像构建；私有镜像已更新到 `1.2.2-private`（含 Token 失效提醒），
   镜像 tar 属本地产物，不入库；
 - **仅限本人使用**：不得用于代充、套现或对外提供查询服务。

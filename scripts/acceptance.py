@@ -372,6 +372,46 @@ def p3_7() -> str:
     return masked
 
 
+@check("P3-8", "Token 失效提醒按 6 小时去重，恢复后可重发")
+def p3_8() -> str:
+    from cli import AUTH_FAILURE_KEY, clear_auth_failure_flag, notify_auth_failure
+    from dezhi.errors import AuthError
+
+    class Svc:
+        def __init__(self, store):
+            self.store = store
+
+    class Notifier:
+        def __init__(self):
+            self.sent: list[str] = []
+
+        def readiness(self):
+            return True, "ok"
+
+        def send(self, subject, body, html=None):
+            self.sent.append(subject)
+
+    with tempfile.TemporaryDirectory() as tmp:
+        store = temp_store(Path(tmp))
+        cfg = json.loads(json.dumps(DEFAULTS))
+        cfg["alert"]["auth_failure"] = {"enabled": True, "min_interval_hours": 6}
+        cfg["alert"]["webhook"] = ""
+        svc = Svc(store)
+        notifier = Notifier()
+        exc = AuthError(103, "请先登录")
+
+        first = notify_auth_failure(svc, cfg, notifier, exc, now=dt(2026, 12, 7, 12))
+        second = notify_auth_failure(svc, cfg, notifier, exc, now=dt(2026, 12, 7, 13))
+        assert "已发送" in first and "已发送过" in second
+        assert len(notifier.sent) == 1, "6 小时内应去重"
+
+        clear_auth_failure_flag(store)
+        notify_auth_failure(svc, cfg, notifier, exc, now=dt(2026, 12, 7, 13, 30))
+        assert len(notifier.sent) == 2, "恢复后应能立即重发"
+        assert store.meta_get(AUTH_FAILURE_KEY)
+    return "首封已发，1 小时内去重，恢复后可重发"
+
+
 # --------------------------------------------------------------- P4 调度告警
 @check("P4-1", "阈值 10 元、余额 9.5 触发 1 行 ALERT")
 def p4_1() -> str:
@@ -662,7 +702,7 @@ def _pad(text: str, width: int) -> str:
 
 def run(online: bool, verbose: bool) -> int:
     results: list[Result] = []
-    print(f"验收基线：docs/04-验收标准.md v1.9   项目：{ROOT}")
+    print(f"验收基线：docs/04-验收标准.md v1.10   项目：{ROOT}")
     print(f"模式：{'含真实接口' if online else '离线'}    Python {sys.version.split()[0]}")
     print()
 

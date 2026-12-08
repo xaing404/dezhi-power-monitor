@@ -99,6 +99,10 @@ DEFAULTS: dict[str, Any] = {
         "quiet_hours": "23:00-07:00",    # 空字符串表示不设静默
         "defer_in_quiet": True,          # 静默期命中则顺延到结束时刻补记一次
         "min_interval_hours": 6,         # 同一级别两次告警的最小间隔
+        "auth_failure": {
+            "enabled": True,             # token 失效（103）时发提醒
+            "min_interval_hours": 6,     # 同一失效状态两次提醒的最小间隔
+        },
         "repeat": {
             "enabled": True,
             "threshold": 3.0,            # 余额 ≤ 此值进入高频提醒

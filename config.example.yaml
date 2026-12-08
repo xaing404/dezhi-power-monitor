@@ -77,6 +77,9 @@ alert:
   quiet_hours: "23:00-07:00"   # 空字符串表示不静默
   defer_in_quiet: true     # 静默期命中则挂起，结束后首次运行补记一次
   min_interval_hours: 6    # 同一级别两次告警的最小间隔
+  auth_failure:
+    enabled: true          # token 失效（103）时发提醒邮件 / webhook
+    min_interval_hours: 6  # 同一失效状态两次提醒的最小间隔，恢复后重新计时
   repeat:
     enabled: true          # 余额 ≤ threshold 时进入高频提醒
     threshold: 3.0         # 高频提醒阈值（元）

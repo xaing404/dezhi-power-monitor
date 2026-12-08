@@ -12,10 +12,10 @@
 | 项目 | 德智用电小程序宿舍电费余额监控与告警 |
 | 入口 | `cli.py` |
 | Python | 3.10+（本机验证 3.13） |
-| 版本 | `dezhi.__version__ = "1.2.1"`（2026-12-08 补丁版，CHANGELOG 记 `[1.2.1]`） |
-| 测试 | `pytest -q` → **147 passed** |
-| 验收 | `python scripts/acceptance.py` → 离线 30 PASS / 0 FAIL / 6 SKIP |
-| 镜像 | `dezhi-electricity:1.2.1`（公开，GitHub Release）/ `dezhi-electricity:1.2.1-private`（私有，内置本机配置）/ `dezhi-electricity:1.2.0`、`1.2.0-private`、`1.1.0-private`（旧镜像，仅回滚用） |
+| 版本 | `dezhi.__version__ = "1.2.2"`（2026-12-08 Token 失效提醒，CHANGELOG 记 `[1.2.2]`） |
+| 测试 | `pytest -q` → **151 passed** |
+| 验收 | `python scripts/acceptance.py` → 离线 31 PASS / 0 FAIL / 6 SKIP |
+| 镜像 | `dezhi-electricity:1.2.2`（公开，GitHub Release `v1.2.2`）/ `dezhi-electricity:1.2.2-private`（私有，内置本机配置，未发布）/ `1.2.1`、`1.2.1-private`、`1.2.0`、`1.2.0-private`、`1.1.0-private`（旧镜像，仅回滚用） |
 | Docker | Docker Desktop 4.102.0 / Engine 29.10.1，linux/amd64（2026-12-08 实测） |
 | 数据 | SQLite `.state/readings.db`（readings / alerts / meta） |
 | 配置 | `config.yaml` + `.env` + 环境变量；后两者优先级更高 |
@@ -72,7 +72,7 @@
 │   ├── service.py              统一服务入口
 │   ├── config.py               默认配置与加载
 │   └── errors.py               异常体系
-├── tests/                      146 个用例与 fixtures
+├── tests/                      151 个用例与 fixtures
 ├── docs/                       00–10 项目文档
 └── recon/                      小程序解包、抓包、代理辅助脚本
 ```
@@ -131,8 +131,8 @@ python cli.py balance --room YOUR_ROOM_CODE
 .\scripts\build-private-image.ps1 -IncludeToken
 ```
 
-- 公开镜像：`dezhi-electricity:1.2.1`，来源 `Dockerfile`；
-- 私有镜像：`dezhi-electricity:1.2.1-private`，来源 `Dockerfile.private`；
+- 公开镜像：`dezhi-electricity:1.2.2`，来源 `Dockerfile`；
+- 私有镜像：`dezhi-electricity:1.2.2-private`，来源 `Dockerfile.private`；
 - 产物在 `dist/`（gitignore）：两个 tar、`.sha256`、`IMAGE-MANIFEST.md`；
 - 跨机安装：`docker load -i ...` 后按 `docs/09` 运行。
 
@@ -174,6 +174,8 @@ python cli.py balance --room YOUR_ROOM_CODE
 | `alert.quiet_hours` | `23:00-07:00` | 空串表示不静默 |
 | `alert.defer_in_quiet` | `true` | 静默期挂起，结束后补记 |
 | `alert.min_interval_hours` | `6` | 同一 `kind` 最小间隔（3 元档除外） |
+| `alert.auth_failure.enabled` | `true` | token 失效（103）时发提醒 |
+| `alert.auth_failure.min_interval_hours` | `6` | 同一失效状态两次提醒的最小间隔 |
 | `alert.repeat.enabled` | `true` | 3 元高频提醒开关 |
 | `alert.repeat.threshold` | `3.0` | 余额 ≤ 此值进入高频提醒 |
 | `alert.repeat.interval_minutes` | `30` | 高频邮件间隔 |
@@ -537,6 +539,17 @@ meta(
 - 充值/余额上升 → 返回 `0`；
 - `days <= 0` 抛 `ValueError`。
 
+### 9.4 Token 失效提醒
+
+- 仅 `watch` 主动通知：捕获 `AuthError`（103）后调用
+  `cli.notify_auth_failure()`，发邮件 + 配置的 webhook；
+- 不写 `alerts` 表，不参与余额告警去重；
+- 节流键 `alert:auth_failure:last_notified` 存在 `meta` 表，值为 epoch 秒；
+  默认 6 小时内只提醒一次；
+- 任一查询成功即调用 `cli.clear_auth_failure_flag()` 清空节流键；
+- 邮件未就绪且无 webhook 时只写日志，`watch` 不退出；
+- 一次性命令遇到 103 仍由 `main()` 输出提示并以退出码 1 结束。
+
 ---
 
 ## 10. 接口与端点
@@ -580,8 +593,8 @@ python scripts/acceptance.py --online
 
 - 单测：147 个，覆盖解析、告警、3 元高频、日报/周报、静默、邮件、统计、
   可用时长边界、429、熔断、迁移、清理；
-- `acceptance.py` 离线：30 PASS / 0 FAIL / 6 SKIP；
-- `acceptance.py --online`：34 PASS / 0 FAIL / 2 SKIP（需 token；P1-2 需要配置房间编码）；
+- `acceptance.py` 离线：31 PASS / 0 FAIL / 6 SKIP；
+- `acceptance.py --online`：在离线项之外追加 4 项真实接口检查（需 token；P1-2 需要配置房间编码）；
 - `P0-4` 为人工比对项，`P4-6` 为 24h 观察项；
 - 公开仓库没有真实 token 时，在线项会 SKIP，不是失败。
 
@@ -595,21 +608,22 @@ python scripts/acceptance.py --online
 
 | 服务 | 镜像:标签 | 构建来源 | 产物 | 大小 |
 |---|---|---|---|---|
-| dezhi | `dezhi-electricity:1.2.1` | `Dockerfile` | `dist/dezhi-electricity-1.2.1.tar` | 54,690,304 B |
-| dezhi | `dezhi-electricity:1.2.1-private` | `Dockerfile.private` | `dist/dezhi-electricity-1.2.1-private.tar` | 54,510,080 B |
+| dezhi | `dezhi-electricity:1.2.2` | `Dockerfile` | `dist/dezhi-electricity-1.2.2.tar` | 54,695,424 B |
+| dezhi | `dezhi-electricity:1.2.2-private` | `Dockerfile.private` | `dist/dezhi-electricity-1.2.2-private.tar` | 54,514,176 B |
 
 - 两个镜像均为 `linux/amd64`、运行用户 `dezhi`（UID 1000）、入口 `python cli.py`、
   默认 `watch --interval 3600`；
 - `docker save` 产物为 OCI 归档（顶层 `index.json` + `blobs/`），目标机建议 Docker 25+；
   本机用 Docker 29.10.1 验证过 `docker load`；
 - 镜像 ID：
-  - 公开：`sha256:c6bcade896f432f45bd09eefc253d43a31886d861f456c9cd97137b3ed37c022`
-  - 私有：`sha256:39578f55134f13f2f30578aa10fd4642c0dc3038c58e43f0c1605f727a6e8d30`
+  - 公开：`sha256:b8e538542596abe7d4a0592da8dd31fcf7b85d381648c9a821143da9c3f4541f`
+  - 私有：`sha256:cfe344632e7c2e277f069409becfc7f39a697792e0117460e3c5dade1824dfe5`
 - SHA256：
-  - 公开：`9e74ae1ddf5f2409b1508b0f1f82ca3c0cf93054fb56e5f0c62480770277c18c`
-  - 私有：`8b7f91146298869af19c3a38127bbb3b236a86a5f1d249f3e5dbbe73b6f0c3ee`
-- 公开镜像已作为 GitHub Release `v1.2.1` 的资产发布（tar + `.sha256`）；
-  旧 `1.2.0` / `1.2.0-private` / `1.1.0-private` 镜像仅保留在本机用于回滚，不再更新；
+  - 公开：`4e21207df3caf09f14ac465c7f7034f5d0915b61995e63e8f05d198d43b5e817`
+  - 私有：`2e6e9eede82add52eb814267bceef2962018ea20aa8aac94b4cdb98f31a52ff5`
+- 公开镜像 `1.2.2` 已作为 GitHub Release `v1.2.2` 的资产发布（tar + `.sha256`）；
+- 旧 `1.2.1` / `1.2.1-private` / `1.2.0` / `1.2.0-private` / `1.1.0-private`
+  仅保留在本机用于回滚，不再更新；
 - 本机清单：`dist/IMAGE-MANIFEST.md`（含镜像 ID、哈希、构建参数；`dist/` 已 gitignore）；
 - **公开镜像只含代码与 `config.example.yaml`，不含任何真实配置/凭证**；
 - **私有镜像含真实房间、QQ 邮箱授权码、收件人与 token**：仅限本人离线使用，
@@ -618,11 +632,11 @@ python scripts/acceptance.py --online
 ### 12.2 构建
 
 ```powershell
-# 公开镜像：不含本机配置，默认标签 dezhi-electricity:1.2.1
-.\scripts\build-image.ps1 -Tag dezhi-electricity:1.2.1
+# 公开镜像：不含本机配置，默认标签 dezhi-electricity:1.2.2
+.\scripts\build-image.ps1 -Tag dezhi-electricity:1.2.2
 
 # 私有镜像：白名单打入 config.yaml / .env，可选解密 token，自动导出 tar
-.\scripts\build-private-image.ps1 -Tag dezhi-electricity:1.2.0-private -IncludeToken
+.\scripts\build-private-image.ps1 -Tag dezhi-electricity:1.2.2-private -IncludeToken
 ```
 
 构建参数与依赖：
@@ -647,7 +661,7 @@ python scripts/acceptance.py --online
 公开镜像（从 GitHub Release 下载，只有代码与示例配置，必须用环境变量注入个人配置）：
 
 ```powershell
-docker load -i .\dezhi-electricity-1.2.1.tar
+docker load -i .\dezhi-electricity-1.2.2.tar
 docker run -d --name dezhi-electricity --restart unless-stopped `
   -e TZ=Asia/Shanghai `
   -e DEZHI_TOKEN="<抓包 token>" `
@@ -658,19 +672,19 @@ docker run -d --name dezhi-electricity --restart unless-stopped `
   -e DEZHI_SMTP_AUTH_CODE="<QQ 授权码>" `
   -e DEZHI_MAIL_TO="<收件人>" `
   -v dezhi-state:/app/.state `
-  dezhi-electricity:1.2.1
+  dezhi-electricity:1.2.2
 ```
 
 私有镜像（内置本机配置）：
 
 ```powershell
-docker load -i .\dist\dezhi-electricity-1.2.1-private.tar
-docker run --rm dezhi-electricity:1.2.1-private doctor
+docker load -i .\dist\dezhi-electricity-1.2.2-private.tar
+docker run --rm dezhi-electricity:1.2.2-private doctor
 
 docker run -d --name dezhi-electricity --restart unless-stopped `
   -e TZ=Asia/Shanghai `
   -v dezhi-state:/app/.state `
-  dezhi-electricity:1.2.1-private
+  dezhi-electricity:1.2.2-private
 
 docker logs -f --tail 100 dezhi-electricity
 ```
@@ -810,9 +824,9 @@ docker logs -f --tail 100 dezhi-electricity
     30 分钟一次 = 48 次/天；未固定电价时再加 1 次缓存刷新，正好 50 次。
     不要再并发或缩短间隔。
 
-37. **私有镜像已更新到 1.2.1**  
-    2026-12-08 已重建 `dezhi-electricity:1.2.1-private`（可用时长小时（天数）展示、
-    日报邮件去掉 7 天日均两行），产物 `dist/dezhi-electricity-1.2.1-private.tar`；
+37. **私有镜像已更新到 1.2.2**  
+    2026-12-08 已重建 `dezhi-electricity:1.2.2-private`（Token 失效提醒与可用时长展示），
+    产物 `dist/dezhi-electricity-1.2.2-private.tar`；
     旧 `1.2.0-private` / `1.1.0-private` 仅保留用于回滚。升级时复用命名卷
     `dezhi-state`，见 `docs/09` 第 7.4 节。
 
@@ -829,8 +843,13 @@ docker logs -f --tail 100 dezhi-electricity
     `%LOCALAPPDATA%\Programs\DockerDesktop\resources\bin\docker.exe`。
 
 41. **公开镜像不含任何配置**  
-    GitHub Release 里的 `1.2.1` 镜像只有 `config.example.yaml`，直接运行会缺 token/房间；
+    GitHub Release 里的镜像只有 `config.example.yaml`，直接运行会缺 token/房间；
     必须用 `-e DEZHI_*` 注入。含个人配置的私有镜像只允许本地保存，绝不发布。
+
+42. **Token 失效提醒不等于自动恢复**  
+    `watch` 收到 `103` 会按 `alert.auth_failure` 发提醒（默认 6 小时一次），
+    但不会自动续期；节流键在 `meta` 表 `alert:auth_failure:last_notified`，
+    查询成功后自动清空。邮件未就绪且未配 webhook 时只有日志，不要据此认为告警失效。
 
 ---
 
@@ -866,7 +885,8 @@ python cli.py doctor
 
 | 现象 | 原因 | 处理 |
 |---|---|---|
-| `AuthError [103]` | token 失效 | 重新抓包；无法自动续期 |
+| `AuthError [103]` | token 失效 | `watch` 已发提醒；重新抓包并更新 `DEZHI_TOKEN`；无法自动续期 |
+| `token 失效提醒未发送：...` | 邮件未就绪且无 webhook | 补 `.env` 或配置 `alert.webhook`；节流键见 §9.4 |
 | `TransportError` / `ConnectionError` | 网络/代理/网关抖动 | 恢复网络；连续 3 次失败会熔断 600s |
 | `CircuitOpenError` | 熔断中 | 等冷却或重启进程（熔断是内存态） |
 | `ParseError ... 原始响应已存` | 接口改版 | 看 `.state/failed/`，调 `parse.amount_paths` |

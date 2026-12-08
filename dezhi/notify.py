@@ -12,6 +12,7 @@ from __future__ import annotations
 import logging
 import smtplib
 import ssl
+from datetime import datetime
 from email.message import EmailMessage
 from email.utils import formataddr, formatdate
 from typing import Any
@@ -195,6 +196,43 @@ def render_spike(reading, cfg: dict[str, Any], rate) -> tuple[str, str, str]:
 
     body = "\n".join(f"{k}：{v}" for k, v in rows)
     body += "\n\n短时间内用电明显偏高，请检查是否有大功率电器长时间运行。"
+    return subject, body, _html(title, rows, "由德智用电余额监控自动发送")
+
+
+def render_auth_failure(
+    exc: Any,
+    cfg: dict[str, Any],
+    *,
+    when: datetime | None = None,
+) -> tuple[str, str, str]:
+    """Token 失效通知：登录态 103 时监控已无法查询，需要人工重新抓包。"""
+    room = (cfg or {}).get("room", {}) or {}
+    gateway = (cfg or {}).get("gateway", {}) or {}
+    room_name = room.get("name") or "房间"
+    code = room.get("code") or "-"
+    stamp = (when or datetime.now().astimezone()).strftime("%Y-%m-%d %H:%M:%S")
+    title = "Token 已失效，余额监控暂停"
+    subject = f"{title}（{room_name}）"
+
+    rows: list[tuple[str, str]] = [
+        ("房间", f"{room_name}（{code}）"),
+        ("网关", gateway.get("base_url") or "-"),
+        ("错误", str(exc)),
+        ("发生时间", stamp),
+    ]
+    body = "\n".join(f"{k}：{v}" for k, v in rows)
+    body += (
+        "\n\n处理步骤：\n"
+        "1. 电脑版微信打开小程序，首页下拉刷新，重新抓包：\n"
+        "   python recon/pc_capture.py --save-token\n"
+        "2. Docker 部署时用新 token 重建容器：\n"
+        "   docker rm -f dezhi-electricity\n"
+        "   docker run -d --name dezhi-electricity --restart unless-stopped \\\n"
+        "     -e TZ=Asia/Shanghai -e DEZHI_TOKEN=\"<新 token>\" \\\n"
+        "     -v dezhi-state:/app/.state <镜像>\n"
+        "3. token 更新后监控自动恢复，无需修改其他配置。\n"
+        "\n在恢复之前，余额告警、日报、周报都不会触发。"
+    )
     return subject, body, _html(title, rows, "由德智用电余额监控自动发送")
 
 

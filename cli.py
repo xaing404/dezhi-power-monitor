@@ -30,9 +30,10 @@ from dezhi import AlertDecision, AlertPolicy, DezhiService, EmailNotifier, load_
 from dezhi import summary as summary_mod
 from dezhi.alert import KIND_REPEAT, KIND_SPIKE
 from dezhi.client import dump, redact
-from dezhi.errors import DezhiError, NotifyError
+from dezhi.errors import AuthError, DezhiError, NotifyError
 from dezhi.notify import (
     render_alert,
+    render_auth_failure,
     render_daily_summary,
     render_repeat,
     render_report,
@@ -50,6 +51,8 @@ RATE_STATUS_HINTS = {
     "recharge": "余额未下降（充值或抄表延迟）",
     "insufficient_data": "样本不足",
 }
+
+AUTH_FAILURE_KEY = "alert:auth_failure:last_notified"
 
 
 def setup_logging(verbose: bool) -> None:
@@ -155,6 +158,69 @@ def emit_alerts(
             )
         else:
             logging.debug("%s", decision.line())
+
+
+def notify_auth_failure(
+    svc: DezhiService,
+    cfg: dict[str, Any],
+    notifier: EmailNotifier,
+    exc: Exception,
+    *,
+    now: datetime | None = None,
+) -> str:
+    """Token 失效提醒：邮件 + webhook，按 alert.auth_failure 配置去重。
+
+    返回可直接打印的一行中文状态，便于 watch 日志排查。
+    """
+    conf = cfg["alert"].get("auth_failure") or {}
+    if not conf.get("enabled", True):
+        return "Token 失效提醒已关闭（alert.auth_failure.enabled=false）"
+
+    now = now or datetime.now().astimezone()
+    interval = max(0.0, float(conf.get("min_interval_hours", 6) or 0))
+    last_raw = svc.store.meta_get(AUTH_FAILURE_KEY)
+    try:
+        last_at = float(last_raw) if last_raw else None
+    except (TypeError, ValueError):
+        last_at = None
+    if last_at is not None and interval > 0:
+        elapsed = (now.timestamp() - last_at) / 3600.0
+        if elapsed < interval:
+            return f"Token 失效提醒已发送过，约 {interval - elapsed:.1f} 小时后再次提醒"
+
+    ready, why = notifier.readiness()
+    email_sent = False
+    if ready:
+        subject, body, html = render_auth_failure(exc, cfg, when=now)
+        try:
+            notifier.send(subject, body, html)
+            email_sent = True
+        except NotifyError as send_exc:
+            logging.error("Token 失效提醒邮件发送失败：%s", send_exc)
+    else:
+        logging.warning("Token 失效提醒邮件未发送：%s", why)
+
+    webhook = bool(cfg["alert"].get("webhook"))
+    if webhook:
+        push(
+            cfg,
+            "【德智用电】Token 已失效，余额监控暂停。\n"
+            f"{exc}\n请重新抓包，并通过 DEZHI_TOKEN 更新容器。",
+        )
+
+    if email_sent or webhook:
+        svc.store.meta_set(AUTH_FAILURE_KEY, int(now.timestamp()), now=now)
+        channels = " + ".join(
+            name for name, ok in (("邮件", email_sent), ("webhook", webhook)) if ok
+        )
+        return f"已发送 Token 失效提醒（{channels}），请重新抓包后更新 token"
+    return f"Token 失效提醒未发送：{why}"
+
+
+def clear_auth_failure_flag(store) -> None:
+    """查询恢复成功后清空去重键，下一次失效立即提醒。"""
+    if store.meta_get(AUTH_FAILURE_KEY):
+        store.meta_set(AUTH_FAILURE_KEY, None)
 
 
 def check_reading(
@@ -573,6 +639,7 @@ def cmd_watch(args: argparse.Namespace) -> int:
         reading = None
         try:
             reading = svc.balance(room_code=args.room)
+            clear_auth_failure_flag(svc.store)
             print(f"[{reading.fetched_at:%H:%M:%S}] {reading.amount} {reading.unit} "
                   f"status={reading.status} via {reading.endpoint}")
             decisions, rate = check_reading(svc, cfg, policy, reading)
@@ -591,6 +658,9 @@ def cmd_watch(args: argparse.Namespace) -> int:
                 days_left=days_left, hours_left=hours_left, context=context,
             )
             _maybe_summaries(svc, cfg, reading)
+        except AuthError as exc:
+            print(f"token 失效：{exc}")
+            print(notify_auth_failure(svc, cfg, notifier, exc))
         except DezhiError as exc:
             print(f"查询失败：{exc}")
         except KeyboardInterrupt:
@@ -699,6 +769,13 @@ def main(argv: list[str] | None = None) -> int:
     setup_logging(args.verbose)
     try:
         return int(args.func(args) or 0)
+    except AuthError as exc:
+        logging.error(
+            "%s；token 已失效，请重新抓包（python recon/pc_capture.py --save-token）"
+            "后更新 DEZHI_TOKEN",
+            exc,
+        )
+        return 1
     except DezhiError as exc:
         logging.error("%s", exc)
         return 1

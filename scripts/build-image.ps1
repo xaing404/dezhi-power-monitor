@@ -3,7 +3,7 @@
 #   .\scripts\build-image.ps1
 #   .\scripts\build-image.ps1 -Tag dezhi-electricity:dev -NoCache
 param(
-    [string]$Tag = "dezhi-electricity:1.2.1",
+    [string]$Tag = "dezhi-electricity:1.2.2",
     [switch]$NoCache
 )
 

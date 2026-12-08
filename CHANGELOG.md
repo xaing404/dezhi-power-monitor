@@ -5,6 +5,38 @@
 
 ---
 
+## [1.2.2] - 2026-12-08
+
+Token 失效主动提醒。版本号 1.2.1 → 1.2.2。
+
+### 新增
+
+- `watch` 捕获 `103` 后不再只写日志：按 `alert.auth_failure` 发送提醒邮件，
+  配置了 `alert.webhook` 时同时推送；
+  - 默认 `enabled: true`，同一失效状态每 6 小时最多提醒一次；
+  - 邮件包含房间、网关、错误、发生时间，以及重新抓包和重建容器的步骤；
+  - 任一查询恢复成功后自动清空节流键，下次失效立即提醒；
+  - 邮件未就绪时退回 webhook / 日志，不中断 `watch` 循环。
+- 一次性命令（`balance` / `report` / `rooms` 等）遇到 `103` 时输出
+  「token 已失效，请重新抓包」并以退出码 1 结束。
+- `dezhi/notify.py`：新增 `render_auth_failure()` 纯文本 + HTML 模板。
+- 配置：`alert.auth_failure.enabled` / `alert.auth_failure.min_interval_hours`。
+
+### 测试与验收
+
+- 新增 `tests/test_auth_failure.py`，147 → 151 passed；
+- `acceptance.py` 新增 P3-8（失效提醒节流与恢复后重发），
+  离线 31 PASS / 0 FAIL / 6 SKIP。
+
+### Docker
+
+- 公开镜像 `dezhi-electricity:1.2.2`（仅代码与示例配置，无个人信息），
+  导出 `dist/dezhi-electricity-1.2.2.tar` + SHA256，随 GitHub Release `v1.2.2` 发布；
+- 私有镜像 `dezhi-electricity:1.2.2-private` 重建，用于目标机升级；
+- 旧 `1.2.1` / `1.2.1-private` 保留用于回滚。
+
+---
+
 ## [1.2.1] - 2026-12-08
 
 可用时长展示与日报邮件内容修订。版本号 1.2.0 → 1.2.1。

@@ -30,7 +30,7 @@
     .\scripts\build-private-image.ps1 -Platform linux/arm64 -PipIndexUrl https://pypi.tuna.tsinghua.edu.cn/simple
 #>
 param(
-    [string]$Tag = "dezhi-electricity:1.2.1-private",
+    [string]$Tag = "dezhi-electricity:1.2.2-private",
     [string]$OutputDir = "dist",
     [string]$Platform = "",
     [string]$PipIndexUrl = "",
