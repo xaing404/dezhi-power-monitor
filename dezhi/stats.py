@@ -25,6 +25,7 @@ from typing import Any
 
 from .balance import to_decimal
 from .store import ReadingStore, parse_ts
+from .summary import estimate_runtime, format_runtime
 
 log = logging.getLogger("dezhi.stats")
 
@@ -217,9 +218,9 @@ def build_report(
     ) if room_code else HourlyRate(None, None, None, "insufficient_data")
 
     burn = store.daily_burn(room_code, days=days, now=moment) if room_code else None
-    days_left = None
+    days_left, hours_left = (None, None)
     if burn and burn > 0 and reading.amount is not None:
-        days_left = round(float(reading.amount / burn), 1)
+        days_left, hours_left = estimate_runtime(reading.amount, burn)
 
     trend: list[dict[str, Any]] = []
     try:
@@ -236,6 +237,8 @@ def build_report(
         "hourly_rate": rate.as_dict(),
         "daily_burn": str(burn) if burn is not None else None,
         "days_left": days_left,
+        "hours_left": hours_left,
+        "runtime_text": format_runtime(reading.amount, days_left, hours_left),
         "window_days": days,
         "trend": trend,
         "at": reading.fetched_at.isoformat(timespec="seconds"),

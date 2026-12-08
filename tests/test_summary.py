@@ -24,6 +24,7 @@ from dezhi.summary import (
     build_weekly_summary,
     daily_due,
     estimate_runtime,
+    format_runtime,
     mark_sent,
     next_summary_wake,
     repeat_context,
@@ -175,7 +176,7 @@ def test_daily_summary_complete(store):
     assert report["delta_avg7_pct"] == -60.4
     assert report["days_left"] == 12.8
     assert report["hours_left"] == 307.3
-    assert report["runtime_text"] == "12.8 天（307.3 小时）"
+    assert report["runtime_text"] == "307.3 小时（12.8 天）"
 
 
 def test_daily_summary_marks_insufficient_data(store):
@@ -283,6 +284,15 @@ def test_estimate_runtime():
     assert estimate_runtime(None, Decimal("1")) == (None, None)
 
 
+def test_format_runtime_units_and_boundaries():
+    assert format_runtime(Decimal("38.80"), 12.8, 307.3) == "307.3 小时（12.8 天）"
+    assert format_runtime(Decimal("0"), 0.0, 0.0) == "0 小时（0 天，余额已耗尽）"
+    assert format_runtime(Decimal("-1"), 0.0, 0.0) == "0 小时（0 天，余额已耗尽）"
+    assert format_runtime(Decimal("1"), None, None) == "-"
+    # 余额 >0 但不足 0.1 小时，不能显示成已耗尽
+    assert format_runtime(Decimal("0.01"), 0.0, 0.0) == "不足 0.1 小时（0.0 天）"
+
+
 # ------------------------------------------------------------ 邮件渲染
 def test_render_daily_summary_contains_fields(store):
     seed_daily(store)
@@ -293,7 +303,9 @@ def test_render_daily_summary_contains_fields(store):
     assert "用电日报" in subject
     assert "最近 24 小时" in body
     assert "较前 24 小时：-8.80 元（-88.0%）" in body
-    assert "12.8 天（307.3 小时）" in body
+    assert "近 7 天日均" not in body
+    assert "较近 7 天日均" not in body
+    assert "307.3 小时（12.8 天）" in body
     assert "<table" in html
 
 
@@ -329,7 +341,7 @@ def test_render_repeat_contains_usage_and_runtime(store):
 
     assert "2.50" in subject
     assert "最近 60 分钟：0.30 元 / 0.55 kWh" in body
-    assert "预计可用：1.7 天（40.4 小时）" in body
+    assert "预计可用：40.4 小时（1.7 天）" in body
     assert "每 30 分钟" in body
     assert "<table" in html
 

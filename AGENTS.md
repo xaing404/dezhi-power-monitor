@@ -12,10 +12,10 @@
 | 项目 | 德智用电小程序宿舍电费余额监控与告警 |
 | 入口 | `cli.py` |
 | Python | 3.10+（本机验证 3.13） |
-| 版本 | `dezhi.__version__ = "1.2.0"`（2026-12-08 发版，CHANGELOG 记 `[1.2.0]`） |
-| 测试 | `pytest -q` → **146 passed** |
+| 版本 | `dezhi.__version__ = "1.2.1"`（2026-12-08 补丁版，CHANGELOG 记 `[1.2.1]`） |
+| 测试 | `pytest -q` → **147 passed** |
 | 验收 | `python scripts/acceptance.py` → 离线 30 PASS / 0 FAIL / 6 SKIP |
-| 镜像 | `dezhi-electricity:1.2.0`（公开，随 GitHub Release 发布）/ `dezhi-electricity:1.2.0-private`（私有，内置本机配置）/ `dezhi-electricity:1.1.0-private`（旧私有镜像，仅回滚用） |
+| 镜像 | `dezhi-electricity:1.2.1`（公开，GitHub Release）/ `dezhi-electricity:1.2.1-private`（私有，内置本机配置）/ `dezhi-electricity:1.2.0`、`1.2.0-private`、`1.1.0-private`（旧镜像，仅回滚用） |
 | Docker | Docker Desktop 4.102.0 / Engine 29.10.1，linux/amd64（2026-12-08 实测） |
 | 数据 | SQLite `.state/readings.db`（readings / alerts / meta） |
 | 配置 | `config.yaml` + `.env` + 环境变量；后两者优先级更高 |
@@ -27,7 +27,8 @@
 ## 1. 项目概述与用途
 
 本项目查询微信小程序「德智用电」中**本人账号有权访问的单个宿舍房间**的剩余电费，
-并提供余额监控、两级阈值告警、短时高耗检测、今日花费、每日趋势和 QQ 邮箱通知。
+并提供余额监控、三级阈值告警（10 元日志 / 5 元邮件 / 3 元高频）、动态轮询、
+短时高耗检测、今日花费、每日趋势、每日/每周汇总和 QQ 邮箱通知。
 
 核心约束：
 
@@ -130,8 +131,8 @@ python cli.py balance --room YOUR_ROOM_CODE
 .\scripts\build-private-image.ps1 -IncludeToken
 ```
 
-- 公开镜像：`dezhi-electricity:1.2.0`，来源 `Dockerfile`；
-- 私有镜像：`dezhi-electricity:1.2.0-private`，来源 `Dockerfile.private`；
+- 公开镜像：`dezhi-electricity:1.2.1`，来源 `Dockerfile`；
+- 私有镜像：`dezhi-electricity:1.2.1-private`，来源 `Dockerfile.private`；
 - 产物在 `dist/`（gitignore）：两个 tar、`.sha256`、`IMAGE-MANIFEST.md`；
 - 跨机安装：`docker load -i ...` 后按 `docs/09` 运行。
 
@@ -435,9 +436,11 @@ cli.py
 
 - `window(store, room_code, start, end)`：包装 `store.window_usage`，按 75% 覆盖率
   判定 `sufficient`；
-- `build_daily_summary(...)`：最近 24h、前 24h、近 7 天日均与可用天/小时；
+- `build_daily_summary(...)`：最近 24h、前 24h、近 7 天日均（JSON 保留）与
+  可用小时（天数）；邮件正文只展示最近/前 24h 与可用时长；
 - `build_weekly_summary(...)`：滚动 7 天 vs 前 7 天、环比、每日平均；
-- `estimate_runtime(balance, avg_daily)`：返回 `(days, hours)`；
+- `estimate_runtime(balance, avg_daily)`：返回 `(days, hours)`，两者由同一
+  未舍入比值换算；`format_runtime(...)` 统一输出 `16.8 小时（0.7 天）`；
 - `daily_due / weekly_due / due_summaries / next_summary_wake / mark_sent`：
   22:00 调度、按天 / ISO 周去重；
 - `repeat_context(...)`：3 元提醒邮件需要的 60 分钟窗口与可用时间。
@@ -517,7 +520,7 @@ meta(
 | 每日趋势 | `deviceElectricTrending(MONTH)` | 平台按日 |
 | 日均消耗 | 窗口内首尾读数差 / 天数 | `readings` 表 |
 | 窗口消费 | 相邻读数只累加余额下降部分 | `store.window_usage()` |
-| 日报 | 最近 24h、前 24h、近 7 天日均、可用天/小时 | 本地读数，22:00 |
+| 日报 | 最近 24h、前 24h、可用小时（天数）；JSON 另含近 7 天日均 | 本地读数，22:00 |
 | 周报 | 滚动 7 天 vs 前 7 天、环比、每日平均 | 本地读数，周日 22:00 |
 
 `hourly_rate` 的边界：
@@ -575,8 +578,8 @@ python scripts/acceptance.py
 python scripts/acceptance.py --online
 ```
 
-- 单测：146 个，覆盖解析、告警、3 元高频、日报/周报、静默、邮件、统计、
-  429、熔断、迁移、清理；
+- 单测：147 个，覆盖解析、告警、3 元高频、日报/周报、静默、邮件、统计、
+  可用时长边界、429、熔断、迁移、清理；
 - `acceptance.py` 离线：30 PASS / 0 FAIL / 6 SKIP；
 - `acceptance.py --online`：34 PASS / 0 FAIL / 2 SKIP（需 token；P1-2 需要配置房间编码）；
 - `P0-4` 为人工比对项，`P4-6` 为 24h 观察项；
@@ -592,33 +595,43 @@ python scripts/acceptance.py --online
 
 | 服务 | 镜像:标签 | 构建来源 | 产物 | 大小 |
 |---|---|---|---|---|
-| dezhi | `dezhi-electricity:1.1.0` | `Dockerfile` | `dist/dezhi-electricity-1.1.0.tar` | 54,642,688 B |
-| dezhi | `dezhi-electricity:1.1.0-private` | `Dockerfile.private` | `dist/dezhi-electricity-1.1.0-private.tar` | 54,494,208 B |
+| dezhi | `dezhi-electricity:1.2.1` | `Dockerfile` | `dist/dezhi-electricity-1.2.1.tar` | 54,690,304 B |
+| dezhi | `dezhi-electricity:1.2.1-private` | `Dockerfile.private` | `dist/dezhi-electricity-1.2.1-private.tar` | 54,510,080 B |
 
 - 两个镜像均为 `linux/amd64`、运行用户 `dezhi`（UID 1000）、入口 `python cli.py`、
   默认 `watch --interval 3600`；
 - `docker save` 产物为 OCI 归档（顶层 `index.json` + `blobs/`），目标机建议 Docker 25+；
   本机用 Docker 29.10.1 验证过 `docker load`；
+- 镜像 ID：
+  - 公开：`sha256:c6bcade896f432f45bd09eefc253d43a31886d861f456c9cd97137b3ed37c022`
+  - 私有：`sha256:39578f55134f13f2f30578aa10fd4642c0dc3038c58e43f0c1605f727a6e8d30`
 - SHA256：
-  - 公开：`ea31bcb3306e1bd210cedbcd49fda5e45e0402d683d29f82691f954f1479e182`
-  - 私有：`b6757f8ebcd0f0af9feda5214a17c2470e3a5482e5e2b797e7896ba7d25e2d49`
+  - 公开：`9e74ae1ddf5f2409b1508b0f1f82ca3c0cf93054fb56e5f0c62480770277c18c`
+  - 私有：`8b7f91146298869af19c3a38127bbb3b236a86a5f1d249f3e5dbbe73b6f0c3ee`
+- 公开镜像已作为 GitHub Release `v1.2.1` 的资产发布（tar + `.sha256`）；
+  旧 `1.2.0` / `1.2.0-private` / `1.1.0-private` 镜像仅保留在本机用于回滚，不再更新；
 - 本机清单：`dist/IMAGE-MANIFEST.md`（含镜像 ID、哈希、构建参数；`dist/` 已 gitignore）；
+- **公开镜像只含代码与 `config.example.yaml`，不含任何真实配置/凭证**；
 - **私有镜像含真实房间、QQ 邮箱授权码、收件人与 token**：仅限本人离线使用，
   严禁 `docker push`、上传 GitHub/Gitee/镜像仓库/公开网盘链接。
 
 ### 12.2 构建
 
 ```powershell
-# 公开镜像：不含本机配置
-.\scripts\build-image.ps1
+# 公开镜像：不含本机配置，默认标签 dezhi-electricity:1.2.1
+.\scripts\build-image.ps1 -Tag dezhi-electricity:1.2.1
 
 # 私有镜像：白名单打入 config.yaml / .env，可选解密 token，自动导出 tar
-.\scripts\build-private-image.ps1 -IncludeToken
+.\scripts\build-private-image.ps1 -Tag dezhi-electricity:1.2.0-private -IncludeToken
 ```
 
 构建参数与依赖：
 
 - 构建机：Docker Desktop 4.102.0 / Engine 29.10.1，Linux 容器模式，`linux/amd64`；
+- **必须用 PowerShell 7（`pwsh`）执行脚本**：Windows PowerShell 5.1 按 ANSI 读取
+  UTF-8 无 BOM 脚本，中文会变乱码并报解析错误；
+- **`docker` 可能不在 PATH**：先执行
+  `$env:PATH = "$env:LOCALAPPDATA\Programs\DockerDesktop\resources\bin;$env:PATH"`；
 - 基础镜像：`python:3.12-slim`
   （digest `sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016`）；
 - 公开镜像：上下文为仓库根目录，`--build-arg` 无，`.dockerignore` 排除本机配置；
@@ -631,14 +644,33 @@ python scripts/acceptance.py --online
 
 ### 12.3 跨机导入与运行
 
+公开镜像（从 GitHub Release 下载，只有代码与示例配置，必须用环境变量注入个人配置）：
+
 ```powershell
-docker load -i .\dist\dezhi-electricity-1.1.0-private.tar
-docker run --rm dezhi-electricity:1.1.0-private doctor
+docker load -i .\dezhi-electricity-1.2.1.tar
+docker run -d --name dezhi-electricity --restart unless-stopped `
+  -e TZ=Asia/Shanghai `
+  -e DEZHI_TOKEN="<抓包 token>" `
+  -e DEZHI_ROOM_CODE="<房间编码>" `
+  -e DEZHI_ROOM_ID="<roomId>" `
+  -e DEZHI_ROOM_TYPE=PROPERTY `
+  -e DEZHI_SMTP_USER="<发件 QQ 邮箱>" `
+  -e DEZHI_SMTP_AUTH_CODE="<QQ 授权码>" `
+  -e DEZHI_MAIL_TO="<收件人>" `
+  -v dezhi-state:/app/.state `
+  dezhi-electricity:1.2.1
+```
+
+私有镜像（内置本机配置）：
+
+```powershell
+docker load -i .\dist\dezhi-electricity-1.2.1-private.tar
+docker run --rm dezhi-electricity:1.2.1-private doctor
 
 docker run -d --name dezhi-electricity --restart unless-stopped `
   -e TZ=Asia/Shanghai `
   -v dezhi-state:/app/.state `
-  dezhi-electricity:1.1.0-private
+  dezhi-electricity:1.2.1-private
 
 docker logs -f --tail 100 dezhi-electricity
 ```
@@ -649,7 +681,8 @@ docker logs -f --tail 100 dezhi-electricity
 - token 过期（`AuthError [103]`）时：`docker rm -f dezhi-electricity`，
   重新 `docker run` 并加 `-e DEZHI_TOKEN=...`，或重新构建私有镜像；
 - `.state` 必须挂载命名卷 `dezhi-state`；镜像本身不含 `readings.db`；
-- 详细步骤、哈希校验、备份与排障见 `docs/09-私有镜像打包与导入.md`。
+- 从旧版本升级时复用原卷，按 `docs/09-私有镜像打包与导入.md` 第 7.4 节操作，
+  不要删除 `dezhi-state`。
 
 ---
 
@@ -777,13 +810,27 @@ docker logs -f --tail 100 dezhi-electricity
     30 分钟一次 = 48 次/天；未固定电价时再加 1 次缓存刷新，正好 50 次。
     不要再并发或缩短间隔。
 
-37. **v1.2 已重建私有镜像**  
-    2026-12-08 已重建 `dezhi-electricity:1.2.0-private`（含 `summary` / 3 元高频 / 动态轮询），
-    产物 `dist/dezhi-electricity-1.2.0-private.tar`；旧 `1.1.0-private` 仍是旧代码，仅保留用于回滚。
-    升级时复用命名卷 `dezhi-state`，见 `docs/09` 第 7.4 节。
+37. **私有镜像已更新到 1.2.1**  
+    2026-12-08 已重建 `dezhi-electricity:1.2.1-private`（可用时长小时（天数）展示、
+    日报邮件去掉 7 天日均两行），产物 `dist/dezhi-electricity-1.2.1-private.tar`；
+    旧 `1.2.0-private` / `1.1.0-private` 仅保留用于回滚。升级时复用命名卷
+    `dezhi-state`，见 `docs/09` 第 7.4 节。
 
 38. **YAML 里的 `at` 必须加引号**  
     `at: "22:00"`；裸写 `22:00` 会被 YAML 解析成数字，`_parse_at` 会把它当非法时间忽略。
+
+39. **构建脚本必须用 PowerShell 7**  
+    Windows PowerShell 5.1 按 ANSI 读取 UTF-8 无 BOM 脚本，中文会变乱码并报
+    `Unexpected token`。用 `pwsh -NoProfile -ExecutionPolicy Bypass -File ...` 执行。
+
+40. **`docker` 可能不在 PATH**  
+    Docker Desktop 安装后不一定把 `resources\bin` 加入 PATH。脚本内有回退路径；
+    手动执行前先临时加入 PATH，或使用完整路径
+    `%LOCALAPPDATA%\Programs\DockerDesktop\resources\bin\docker.exe`。
+
+41. **公开镜像不含任何配置**  
+    GitHub Release 里的 `1.2.1` 镜像只有 `config.example.yaml`，直接运行会缺 token/房间；
+    必须用 `-e DEZHI_*` 注入。含个人配置的私有镜像只允许本地保存，绝不发布。
 
 ---
 
@@ -802,6 +849,9 @@ docker logs -f --tail 100 dezhi-electricity
 - 不要在日志中打印完整 token、授权码或邮箱地址。
 - 公开仓库提交前做一次敏感信息扫描：房间编码、roomId、deviceId、地址、邮箱、
   token、本机路径、私有 IP。
+- 发版流程：更新 `__version__` 与 CHANGELOG → 跑全量测试 → 构建公开镜像并
+  `docker save` → 推送 `main` → `gh release create <tag>` 上传 tar 与 `.sha256`；
+  私有镜像绝不进入 Release。
 - 完成任务前建议执行：
 
 ```bash
@@ -856,3 +906,6 @@ python cli.py doctor
 | `docs/10-电费监控增强-实施计划.md` | 3 元提醒、动态轮询、日报/周报的计划与实施结果 |
 | `dist/IMAGE-MANIFEST.md` | 本机镜像清单（镜像 ID、哈希、构建参数；gitignore，不入库） |
 | `CHANGELOG.md` | 版本变更 |
+
+> 公开下载：GitHub Releases
+> <https://github.com/xaing404/dezhi-power-monitor/releases>（公开镜像 tar 与 SHA256）。

@@ -225,14 +225,14 @@ def test_render_alert_contains_balance_metrics():
     }
     rate = HourlyRate(Decimal("0.50"), Decimal("0.50"), 60.0, "ok", AT, AT)
     subject, body, html = render_alert(
-        reading(), cfg, level="critical", rate=rate, days_left=3.2
+        reading(), cfg, level="critical", rate=rate, days_left=3.2, hours_left=76.8
     )
 
     assert "1-101" in subject
     assert "5.00" in subject
     assert "今日已花费" in body
     assert "最近一小时" in body
-    assert "3.2 天" in body
+    assert "76.8 小时（3.2 天）" in body
     assert "<html" not in html and "<table" in html
 
 

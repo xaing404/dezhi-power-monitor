@@ -600,9 +600,9 @@ def p7_2() -> str:
     assert report["prev_usage"]["spend_text"] == "10.00", report["prev_usage"]
     assert report["avg7_text"] == "3.03", report["avg7_text"]
     assert report["days_left"] == 12.8, report["days_left"]
-    assert report["runtime_text"].endswith("小时）"), report["runtime_text"]
+    assert report["runtime_text"] == "307.3 小时（12.8 天）", report["runtime_text"]
     assert before is False and due is True and after is False, (before, due, after)
-    return "24h=1.20，前24h=10.00，日均=3.03，可用=12.8 天；当天只发一次"
+    return "24h=1.20，前24h=10.00，日均=3.03，可用=307.3 小时（12.8 天）；当天只发一次"
 
 
 @check("P7-3", "周报滚动 7 天对比前 7 天")

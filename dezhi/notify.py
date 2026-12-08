@@ -17,6 +17,7 @@ from email.utils import formataddr, formatdate
 from typing import Any
 
 from .errors import NotifyError
+from .summary import format_runtime
 
 log = logging.getLogger("dezhi.notify")
 
@@ -139,6 +140,7 @@ def render_alert(
     level: str,
     rate=None,
     days_left: float | None = None,
+    hours_left: float | None = None,
 ) -> tuple[str, str, str]:
     """余额告警邮件。level: warn（10 元线，仅日志时也用得上）/ critical（5 元线）。"""
     threshold = float(
@@ -162,8 +164,8 @@ def render_alert(
         ))
     if rate is not None and getattr(rate, "rate", None) is not None:
         rows.append(("最近一小时", f"{rate.rate} 元/小时"))
-    if days_left is not None:
-        rows.append(("预计可用", f"{days_left} 天"))
+    if days_left is not None or hours_left is not None:
+        rows.append(("预计可用", format_runtime(reading.amount, days_left, hours_left)))
     rows.append(("时间", reading.fetched_at.strftime("%Y-%m-%d %H:%M:%S")))
 
     body = "\n".join(f"{k}：{v}" for k, v in rows)
@@ -245,11 +247,8 @@ def render_repeat(
         if avg7.get("avg7_kwh_text") is not None:
             text += f"（{avg7['avg7_kwh_text']} kWh/天）"
         rows.append(("近 7 天日均", text))
-    if days_left is not None:
-        runtime = f"{days_left:.1f} 天（{hours_left or 0:.1f} 小时）"
-        if reading.amount is not None and reading.amount <= 0:
-            runtime = "0 天（0 小时，余额已耗尽）"
-        rows.append(("预计可用", runtime))
+    if days_left is not None or hours_left is not None:
+        rows.append(("预计可用", format_runtime(reading.amount, days_left, hours_left)))
     rows.append(("提醒频率", f"每 {interval:.0f} 分钟"))
     rows.append(("时间", reading.fetched_at.strftime("%Y-%m-%d %H:%M:%S")))
 
@@ -269,9 +268,6 @@ def render_daily_summary(report: dict[str, Any]) -> tuple[str, str, str]:
         ("前 24 小时", _usage_text(report.get("prev_usage"))),
         ("较前 24 小时", _delta_text(report.get("delta_prev_text"),
                                       report.get("delta_prev_pct"))),
-        ("近 7 天日均", _daily_avg_text(report, "avg7")),
-        ("较近 7 天日均", _delta_text(report.get("delta_avg7_text"),
-                                      report.get("delta_avg7_pct"))),
         ("预计可用", report.get("runtime_text") or "-"),
         ("统计时间", report.get("at") or "-"),
     ]
@@ -325,7 +321,7 @@ def render_report(report: dict[str, Any], trend_text: str) -> tuple[str, str, st
         ("今日已花费", _fmt(report.get("today_spend"), " 元")),
         ("最近一小时", _fmt((report.get("hourly_rate") or {}).get("rate"), " 元/小时")),
         ("日均消耗", burn_text),
-        ("预计可用", _fmt(report.get("days_left"), " 天")),
+        ("预计可用", report.get("runtime_text") or "-"),
         ("统计时间", _fmt(report.get("at"))),
     ]
     body = "\n".join(f"{k}：{v}" for k, v in rows)

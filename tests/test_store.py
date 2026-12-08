@@ -76,5 +76,7 @@ def test_trend_reports_window_and_days_left(tmp_path):
     out = svc.trend(CODE, days=7)
     assert out["window_days"] == 7
     assert out["days_left"] == 9.0, out
+    assert out["hours_left"] == 216.0, out
+    assert out["runtime_text"] == "216.0 小时（9.0 天）", out
     assert out["samples"] == 3
     assert out["daily_burn_text"] == "1.00", "CLI 需要 2 位小数的可读值"

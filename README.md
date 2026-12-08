@@ -49,7 +49,7 @@
 | 功能 | 说明 |
 |---|---|
 | 三级余额告警 | ≤10 元写 `ALERT`（仅日志）；≤5 元写 `ALERT` + 邮件；≤3 元进入高频提醒 |
-| 3 元高频提醒 | 每 30 分钟一封邮件，含余额、最近 60 分钟用电、预计可用天数/小时；突破静默 |
+| 3 元高频提醒 | 每 30 分钟一封邮件，含余额、最近 60 分钟用电、预计可用小时（天数）；突破静默 |
 | 动态轮询 | 余额正常 60 分钟一次；≤3 元缩短为 30 分钟一次，余额回升后自动恢复 |
 | 告警去重 | 同类别同金额只记一次，判据在 SQLite，重启进程仍生效；3 元档只看 30 分钟间隔 |
 | 最小间隔 | 同类别金额变化也受 `min_interval_hours`（默认 6h）限制（3 元档除外） |
@@ -59,7 +59,7 @@
 | 邮件通知 | QQ 邮箱 SMTP，465 SSL / 587 STARTTLS；授权码认证失败单独提示 |
 | 邮件脱敏 | `doctor`、`watch`、发送日志只显示 `1234***@qq.com`；仅 `notify-test` 显示完整收发地址 |
 | Webhook（可选） | 企业微信、钉钉、Server酱、通用 JSON |
-| 每日汇总 | 每天 22:00 发最近 24 小时用电、余额、可用天/小时、与前 24h 和近 7 天日均对比 |
+| 每日汇总 | 每天 22:00 发最近 24 小时用电、余额、可用小时（天数）、与前 24h 对比 |
 | 每周汇总 | 周日 22:00 发滚动 7 天 vs 前 7 天、环比、每日平均用电、当前余额与可用时间 |
 | 数据不足保护 | 窗口覆盖不足 75% 时明确标注“数据不足”，不把部分数据当完整周期 |
 
@@ -146,7 +146,7 @@ cp .env.example .env                     # Windows: copy .env.example .env
 # 3. 自检
 python cli.py doctor
 
-# 4. 跑测试（应 146 passed）
+# 4. 跑测试（应 147 passed）
 python -m pytest -q
 
 # 5. 查余额（房间已缓存时 1 次请求）
@@ -381,11 +381,11 @@ docker compose logs -f
 ### 公开镜像（GitHub Releases）
 
 仓库的 [Releases](https://github.com/xaing404/dezhi-power-monitor/releases) 提供
-`dezhi-electricity-1.2.0.tar` 与对应 `.sha256`，镜像内只有示例配置（`config.example.yaml`），
+`dezhi-electricity-1.2.1.tar` 与对应 `.sha256`，镜像内只有示例配置（`config.example.yaml`），
 **不含** 任何真实房间、token 或邮箱凭证，通过环境变量注入：
 
 ```powershell
-docker load -i .\dezhi-electricity-1.2.0.tar
+docker load -i .\dezhi-electricity-1.2.1.tar
 
 docker run -d --name dezhi-electricity --restart unless-stopped `
   -e TZ=Asia/Shanghai `
@@ -397,7 +397,7 @@ docker run -d --name dezhi-electricity --restart unless-stopped `
   -e DEZHI_SMTP_AUTH_CODE="<QQ 授权码>" `
   -e DEZHI_MAIL_TO="<收件人>" `
   -v dezhi-state:/app/.state `
-  dezhi-electricity:1.2.0
+  dezhi-electricity:1.2.1
 ```
 
 下载后请先用 `.sha256` 校验完整性，再执行 `docker load`。
@@ -410,8 +410,8 @@ docker run -d --name dezhi-electricity --restart unless-stopped `
 .\scripts\build-private-image.ps1 -IncludeToken
 ```
 
-产物为 `dist/dezhi-electricity-1.2.0-private.tar` 与 `.sha256`。当前最新私有镜像为
-`dezhi-electricity:1.2.0-private`（含 v1.2 的 3 元高频提醒、动态轮询与日报/周报）；
+产物为 `dist/dezhi-electricity-1.2.1-private.tar` 与 `.sha256`。当前最新私有镜像为
+`dezhi-electricity:1.2.1-private`（包含可用时长小时（天数）展示与日报邮件修订）；
 目标机升级时复用原命名卷 `dezhi-state`，按「停容器 → 备份 → `docker load` →
 删旧容器 → 同卷启动新容器」执行，完整命令见
 [docs/09-私有镜像打包与导入.md](docs/09-私有镜像打包与导入.md) 第 7.4 节。
@@ -434,7 +434,7 @@ docker run -d --name dezhi-electricity --restart unless-stopped `
 ## 10. 测试与验收
 
 ```bash
-python -m pytest -q                      # 146 passed
+python -m pytest -q                      # 147 passed
 python scripts/acceptance.py             # 离线验收 30 PASS / 0 FAIL / 6 SKIP
 python scripts/acceptance.py --online    # 含真实接口（需要 token）
 ```
@@ -471,6 +471,6 @@ Docker 静态校验。
 - **扣费非线性**：短时间内余额可能跳变，阈值需留缓冲；
 - **单房间**：当前以单个房间为主，多房间接口已预留；
 - **Docker 已验证可构建**：2026-12-08 在 Docker Desktop 4.102.0 / linux-amd64 完成
-  公开镜像与私有镜像构建；私有镜像已更新到 `1.2.0-private`（含 v1.2 功能），
+  公开镜像与私有镜像构建；私有镜像已更新到 `1.2.1-private`（含 v1.2 功能与修订），
   镜像 tar 属本地产物，不入库；
 - **仅限本人使用**：不得用于代充、套现或对外提供查询服务。

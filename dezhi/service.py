@@ -13,7 +13,7 @@ from .models import BalanceReading, Room
 from .notify import EmailNotifier
 from .stats import build_report, fetch_unit_price
 from .store import ReadingStore
-from .summary import build_summary
+from .summary import build_summary, estimate_runtime, format_runtime
 
 log = logging.getLogger("dezhi")
 
@@ -112,14 +112,20 @@ class DezhiService:
         burn = self.store.daily_burn(room_code, days=days)
         last = self.store.last(room_code)
         days_left = None
+        hours_left = None
+        runtime_text = "-"
         if burn and burn > 0 and last and last.get("amount"):
             from decimal import Decimal
-            days_left = float(Decimal(last["amount"]) / burn)
+            balance = Decimal(last["amount"])
+            days_left, hours_left = estimate_runtime(balance, burn)
+            runtime_text = format_runtime(balance, days_left, hours_left)
         return {
             "last": last,
             "window_days": days,
             "daily_burn": str(burn) if burn is not None else None,
             "daily_burn_text": f"{float(burn):.2f}" if burn is not None else None,
-            "days_left": round(days_left, 1) if days_left is not None else None,
+            "days_left": days_left,
+            "hours_left": hours_left,
+            "runtime_text": runtime_text,
             "samples": len(self.store.history(room_code, limit=500)),
         }

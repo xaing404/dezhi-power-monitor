@@ -283,6 +283,8 @@ def test_build_report_assembles_all_sections(store):
     assert report["hourly_rate"]["rate"] == "0.50"
     assert report["daily_burn"] is not None
     assert report["days_left"] == 30.0
+    assert report["hours_left"] == 720.0
+    assert report["runtime_text"] == "720.0 小时（30.0 天）"
     assert report["window_days"] == 7
     assert len(report["trend"]) == 2
     assert report["room"]["room_code"] == CODE

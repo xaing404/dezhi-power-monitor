@@ -90,6 +90,7 @@ def deliver_email(
     reading,
     rate=None,
     days_left: float | None = None,
+    hours_left: float | None = None,
     context: dict[str, Any] | None = None,
 ) -> None:
     """按决策发邮件；未配置或发送失败只记日志，不打断主流程。"""
@@ -106,7 +107,8 @@ def deliver_email(
             subject, body, html = render_repeat(reading, cfg, **(context or {}))
         else:
             subject, body, html = render_alert(
-                reading, cfg, level="critical", rate=rate, days_left=days_left
+                reading, cfg, level="critical", rate=rate,
+                days_left=days_left, hours_left=hours_left,
             )
         notifier.send(subject, body, html)
     except NotifyError as exc:
@@ -121,6 +123,7 @@ def emit_alerts(
     reading=None,
     rate=None,
     days_left: float | None = None,
+    hours_left: float | None = None,
     context: dict[str, Any] | None = None,
 ) -> None:
     """把策略决策落到本地日志，并按需发邮件 / webhook。
@@ -141,7 +144,8 @@ def emit_alerts(
             push(cfg, decision.message())
             if reading is not None:
                 deliver_email(cfg, decision, notifier, reading, rate=rate,
-                              days_left=days_left, context=context)
+                              days_left=days_left, hours_left=hours_left,
+                              context=context)
         elif decision.status == "deferred":
             print(decision.line())
         elif decision.status == "cancelled":
@@ -178,14 +182,17 @@ def check_reading(
     return decisions, rate
 
 
-def days_left_for(svc: DezhiService, reading, days: int = 7) -> float | None:
+def runtime_for(
+    svc: DezhiService, reading, days: int = 7
+) -> tuple[float | None, float | None]:
+    """按最近 days 天日均消费估算可用时长，返回 ``(天数, 小时数)``。"""
     room_code = reading.room.room_code if reading.room else ""
     if not room_code or reading.amount is None:
-        return None
+        return None, None
     burn = svc.store.daily_burn(room_code, days=days, now=reading.fetched_at)
     if not burn or burn <= 0:
-        return None
-    return round(float(reading.amount / burn), 1)
+        return None, None
+    return summary_mod.estimate_runtime(reading.amount, burn)
 
 
 def _token_age_hours(cached: dict[str, Any]) -> float | None:
@@ -315,10 +322,11 @@ def cmd_balance(args: argparse.Namespace) -> int:
         summary_mod.repeat_context(svc.store, reading, unit_price=reading.unit_price)
         if repeat_sent else None
     )
+    days_left, hours_left = runtime_for(svc, reading)
     emit_alerts(
         cfg, decisions,
         notifier=svc.notifier, reading=reading, rate=rate,
-        days_left=days_left_for(svc, reading), context=context,
+        days_left=days_left, hours_left=hours_left, context=context,
     )
     return 0
 
@@ -356,7 +364,7 @@ def cmd_report(args: argparse.Namespace) -> int:
     burn_text = f"{float(burn):.2f}" if burn is not None else "-"
     print(f"日均消耗      {burn_text} 元/天"
           f"（近 {report.get('window_days')} 天）")
-    print(f"预计可用      {report.get('days_left') if report.get('days_left') is not None else '-'} 天")
+    print(f"预计可用      {report.get('runtime_text') or '-'}")
     print()
     print(format_trend(report.get("trend") or []))
     return 0
@@ -577,9 +585,10 @@ def cmd_watch(args: argparse.Namespace) -> int:
                 )
                 if repeat_sent else None
             )
+            days_left, hours_left = runtime_for(svc, reading)
             emit_alerts(
                 cfg, decisions, notifier=notifier, reading=reading, rate=rate,
-                days_left=days_left_for(svc, reading), context=context,
+                days_left=days_left, hours_left=hours_left, context=context,
             )
             _maybe_summaries(svc, cfg, reading)
         except DezhiError as exc:

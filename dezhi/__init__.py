@@ -33,9 +33,10 @@ from .summary import (
     build_summary,
     build_weekly_summary,
     estimate_runtime,
+    format_runtime,
 )
 
-__version__ = "1.2.0"
+__version__ = "1.2.1"
 
 __all__ = [
     "DezhiService",
@@ -58,6 +59,7 @@ __all__ = [
     "build_daily_summary",
     "build_weekly_summary",
     "estimate_runtime",
+    "format_runtime",
     "load_config",
     "load_dotenv",
     "redact",

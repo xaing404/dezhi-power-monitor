@@ -116,23 +116,36 @@ def estimate_runtime(
     balance: Decimal | None,
     avg_daily: Decimal | None,
 ) -> tuple[float | None, float | None]:
-    """按日均消费估算可用天数与小时数。"""
+    """按日均消费估算可用时长，返回 ``(天数, 小时数)``。
+
+    换算关系：小时 = 余额 / 日均消费 × 24；天数 = 余额 / 日均消费。
+    两个字段都从同一个未舍入的比值换算后再各自保留 1 位小数，
+    避免先舍入天数再乘 24 造成误差放大或二次舍入不一致。
+    余额 ≤0 视为已耗尽；日均缺失或 ≤0 时无法估算。
+    """
     if balance is None or avg_daily is None:
         return None, None
     if balance <= 0:
         return 0.0, 0.0
     if avg_daily <= 0:
         return None, None
-    days = float(balance / avg_daily)
-    return round(days, 1), round(days * 24.0, 1)
+    raw_days = float(balance / avg_daily)
+    return round(raw_days, 1), round(raw_days * 24.0, 1)
 
 
-def _runtime_text(balance: Decimal | None, days: float | None, hours: float | None) -> str:
+def format_runtime(
+    balance: Decimal | None,
+    days: float | None,
+    hours: float | None,
+) -> str:
+    """统一展示可用时长，小时在前、天数在后：``16.8 小时（0.7 天）``。"""
     if balance is not None and balance <= 0:
-        return "0 天（0 小时，余额已耗尽）"
+        return "0 小时（0 天，余额已耗尽）"
     if days is None or hours is None:
         return "-"
-    return f"{days:.1f} 天（{hours:.1f} 小时）"
+    if hours <= 0:
+        return "不足 0.1 小时（0.0 天）"
+    return f"{hours:.1f} 小时（{days:.1f} 天）"
 
 
 def _delta(current: Decimal | None, previous: Decimal | None) -> Decimal | None:
@@ -200,7 +213,7 @@ def build_daily_summary(
         "delta_avg7_pct": _delta_pct(delta_avg7, avg7),
         "days_left": days_left,
         "hours_left": hours_left,
-        "runtime_text": _runtime_text(balance, days_left, hours_left),
+        "runtime_text": format_runtime(balance, days_left, hours_left),
     }
 
 
@@ -251,7 +264,7 @@ def build_weekly_summary(
         "daily_avg_kwh_text": _fmt2(avg_kwh),
         "days_left": days_left,
         "hours_left": hours_left,
-        "runtime_text": _runtime_text(balance, days_left, hours_left),
+        "runtime_text": format_runtime(balance, days_left, hours_left),
     }
 
 
