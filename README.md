@@ -378,6 +378,30 @@ docker compose logs -f
 - 容器内固定 `TZ=Asia/Shanghai`；
 - Windows 的 DPAPI token 不能跨系统使用，容器内请用 `.env` 的 `DEZHI_TOKEN`。
 
+### 公开镜像（GitHub Releases）
+
+仓库的 [Releases](https://github.com/xaing404/dezhi-power-monitor/releases) 提供
+`dezhi-electricity-1.2.0.tar` 与对应 `.sha256`，镜像内只有示例配置（`config.example.yaml`），
+**不含** 任何真实房间、token 或邮箱凭证，通过环境变量注入：
+
+```powershell
+docker load -i .\dezhi-electricity-1.2.0.tar
+
+docker run -d --name dezhi-electricity --restart unless-stopped `
+  -e TZ=Asia/Shanghai `
+  -e DEZHI_TOKEN="<抓包 token>" `
+  -e DEZHI_ROOM_CODE="<房间编码>" `
+  -e DEZHI_ROOM_ID="<roomId>" `
+  -e DEZHI_ROOM_TYPE=PROPERTY `
+  -e DEZHI_SMTP_USER="<发件 QQ 邮箱>" `
+  -e DEZHI_SMTP_AUTH_CODE="<QQ 授权码>" `
+  -e DEZHI_MAIL_TO="<收件人>" `
+  -v dezhi-state:/app/.state `
+  dezhi-electricity:1.2.0
+```
+
+下载后请先用 `.sha256` 校验完整性，再执行 `docker load`。
+
 ### 私有镜像（内置本机配置）
 
 需要把当前 `config.yaml` / `.env` 一起打进镜像、导出成离线 tar 时：

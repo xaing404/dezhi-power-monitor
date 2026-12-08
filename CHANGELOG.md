@@ -5,10 +5,18 @@
 
 ---
 
-## [Unreleased] - 2026-12-08
+## [1.2.0] - 2026-12-08
 
 电费监控增强：3 元高频提醒、动态轮询、每日 22:00 日报、周日周报。
-版本号暂保持 `1.1.0`，Docker 镜像未重建。
+版本号升级到 `1.2.0`，公开镜像与私有镜像同步重建。
+
+### Docker
+
+- 公开镜像 `dezhi-electricity:1.2.0`（仅含示例配置，不含任何凭证），
+  导出 `dist/dezhi-electricity-1.2.0.tar` + SHA256，随 GitHub Release 发布；
+- 私有镜像 `dezhi-electricity:1.2.0-private`（内置 v1.2 代码与当前配置/token），
+  导出 `dist/dezhi-electricity-1.2.0-private.tar` + SHA256；
+  旧 `1.1.0-private` 保留用于回滚，升级步骤见 `docs/09` 第 7.4 节。
 
 ### 新增
 
@@ -39,12 +47,6 @@
 - 正常轮询保持 60 分钟；余额 ≤3 元时缩短为 30 分钟（下限 1800 秒）。
 - 日报从 09:00 改为 22:00，并改为统计最近 24 小时本地读数，不再额外请求平台趋势。
 - 日报/周报通过把下一次轮询提前到目标时刻触发，常规请求数不增加。
-
-### Docker
-
-- 重建私有镜像 `dezhi-electricity:1.2.0-private`（内置 v1.2 代码与当前配置/token），
-  导出 `dist/dezhi-electricity-1.2.0-private.tar` + SHA256；
-  旧 `1.1.0-private` 保留用于回滚，升级步骤见 `docs/09` 第 7.4 节。
 
 ---
 

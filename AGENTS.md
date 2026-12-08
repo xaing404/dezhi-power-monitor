@@ -12,10 +12,10 @@
 | 项目 | 德智用电小程序宿舍电费余额监控与告警 |
 | 入口 | `cli.py` |
 | Python | 3.10+（本机验证 3.13） |
-| 版本 | `dezhi.__version__ = "1.1.0"`（v1.2 功能包未发版，CHANGELOG 记 Unreleased） |
+| 版本 | `dezhi.__version__ = "1.2.0"`（2026-12-08 发版，CHANGELOG 记 `[1.2.0]`） |
 | 测试 | `pytest -q` → **146 passed** |
 | 验收 | `python scripts/acceptance.py` → 离线 30 PASS / 0 FAIL / 6 SKIP |
-| 镜像 | `dezhi-electricity:1.1.0`（公开）/ `dezhi-electricity:1.2.0-private`（私有，含 v1.2 功能，内置本机配置）/ `dezhi-electricity:1.1.0-private`（旧私有镜像，仅回滚用） |
+| 镜像 | `dezhi-electricity:1.2.0`（公开，随 GitHub Release 发布）/ `dezhi-electricity:1.2.0-private`（私有，内置本机配置）/ `dezhi-electricity:1.1.0-private`（旧私有镜像，仅回滚用） |
 | Docker | Docker Desktop 4.102.0 / Engine 29.10.1，linux/amd64（2026-12-08 实测） |
 | 数据 | SQLite `.state/readings.db`（readings / alerts / meta） |
 | 配置 | `config.yaml` + `.env` + 环境变量；后两者优先级更高 |
@@ -130,8 +130,8 @@ python cli.py balance --room YOUR_ROOM_CODE
 .\scripts\build-private-image.ps1 -IncludeToken
 ```
 
-- 公开镜像：`dezhi-electricity:1.1.0`，来源 `Dockerfile`；
-- 私有镜像：`dezhi-electricity:1.1.0-private`，来源 `Dockerfile.private`；
+- 公开镜像：`dezhi-electricity:1.2.0`，来源 `Dockerfile`；
+- 私有镜像：`dezhi-electricity:1.2.0-private`，来源 `Dockerfile.private`；
 - 产物在 `dist/`（gitignore）：两个 tar、`.sha256`、`IMAGE-MANIFEST.md`；
 - 跨机安装：`docker load -i ...` 后按 `docs/09` 运行。
 
