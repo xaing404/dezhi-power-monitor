@@ -21,6 +21,8 @@ capture.curl.sh
 *.har
 unpacked/
 .recon/
+# 界面截图可能包含真实房号 / 余额，不入库
+.screenshots/
 
 # Python
 __pycache__/
@@ -42,6 +44,10 @@ recon/certs/
 *.key
 *.csr
 *.srl
+*.pem
+*.p12
+*.pfx
+*.crt
 
 # 私有镜像构建上下文与导出产物（含明文配置，绝不入库、绝不上传）
 dist/

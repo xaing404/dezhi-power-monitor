@@ -120,17 +120,16 @@ def test_spike_disabled_returns_none(store):
 
 
 # ------------------------------------------------------------------ 冷却
-def test_spike_cooldown_suppresses_repeat(store):
+def test_spike_no_cooldown_sends_every_time(store):
+    """已取消冷却：每次超阈值都发，不再受 cooldown_hours 约束。"""
     policy = AlertPolicy(make_cfg(cooldown=2.0), store)
 
     first = policy.check_spike(reading(when=at(10)), hourly("4.50", when=at(10)))
     second = policy.check_spike(reading(when=at(11)), hourly("4.50", when=at(11)))
 
     assert first is not None and first.status == "sent"
-    assert second is not None
-    assert second.status == "suppressed"
-    assert second.reason == "cooldown"
-    assert len(store.alerts(CODE, kind=KIND_SPIKE)) == 1
+    assert second is not None and second.status == "sent"
+    assert len(store.alerts(CODE, kind=KIND_SPIKE)) == 2
 
 
 def test_spike_alerts_again_after_cooldown(store):
@@ -141,6 +140,14 @@ def test_spike_alerts_again_after_cooldown(store):
 
     assert later is not None and later.status == "sent"
     assert len(store.alerts(CODE, kind=KIND_SPIKE)) == 2
+
+
+def test_legacy_cooldown_key_is_ignored(store):
+    """配置里残留 cooldown_hours 也会被忽略，不再拦截发送。"""
+    policy = AlertPolicy(make_cfg(cooldown=999.0), store)
+    policy.check_spike(reading(when=at(10)), hourly("4.50", when=at(10)))
+    second = policy.check_spike(reading(when=at(10, 5)), hourly("4.50", when=at(10, 5)))
+    assert second is not None and second.status == "sent"
 
 
 # ------------------------------------------------------------------ 静默

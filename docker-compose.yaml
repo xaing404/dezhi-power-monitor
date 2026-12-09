@@ -1,7 +1,8 @@
 services:
   dezhi:
-    build: .
-    image: dezhi-electricity:1.2.2
+    # 私有镜像内置本机 config.yaml / .env；不要在 compose 里 build 公开 Dockerfile，
+    # 否则会得到一个没有房间配置的容器。
+    image: dezhi-electricity:1.5.0-private
     container_name: dezhi-electricity
     restart: unless-stopped
     env_file:
@@ -9,8 +10,12 @@ services:
     environment:
       TZ: Asia/Shanghai
     volumes:
-      - ./.state:/app/.state
-      # 想用完整 config.yaml（阈值/静默/房间/统计）时取消下一行注释；
-      # 仅靠 .env 也能跑，config.py 会用内置默认值 + 环境变量覆盖。
-      # - ./config.yaml:/app/config.yaml:ro
+      # 命名卷与 docker run 部署保持一致；不要改成 ./.state，
+      # 那是宿主机另一份历史库，切过去会看起来像「数据丢了」。
+      - dezhi-state:/app/.state
     command: ["watch", "--interval", "3600"]
+
+volumes:
+  # 已存在的命名卷，compose 不得创建同名新卷覆盖它
+  dezhi-state:
+    external: true

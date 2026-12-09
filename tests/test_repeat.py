@@ -73,7 +73,7 @@ def test_repeat_triggers_at_threshold(store):
     rows = store.alerts(CODE, kind=KIND_REPEAT)
     assert len(rows) == 1
     detail = json.loads(rows[0]["detail"])
-    assert detail["interval_minutes"] == 30.0
+    assert detail["unlimited"] is True
 
 
 def test_above_repeat_threshold_falls_back_to_critical(store):
@@ -85,7 +85,8 @@ def test_above_repeat_threshold_falls_back_to_critical(store):
     assert store.alerts(CODE, kind=KIND_REPEAT) == []
 
 
-def test_repeat_is_immediate_then_waits_30_minutes(store):
+def test_repeat_sends_on_every_reading(store):
+    """已取消 30 分钟间隔：每条命中阈值的读数都发。"""
     policy = AlertPolicy(make_cfg(), store)
 
     first = policy.process(reading("2.90", at(10, 0)))[0]
@@ -93,29 +94,27 @@ def test_repeat_is_immediate_then_waits_30_minutes(store):
     due = policy.process(reading("2.70", at(10, 30)))[0]
 
     assert first.status == "sent"
-    assert early.status == "suppressed"
-    assert early.reason == "repeat_interval"
+    assert early.status == "sent"
     assert due.status == "sent"
-    assert len(store.alerts(CODE, kind=KIND_REPEAT, status="sent")) == 2
+    assert len(store.alerts(CODE, kind=KIND_REPEAT, status="sent")) == 3
 
 
-def test_repeat_ignores_amount_change_inside_interval(store):
+def test_repeat_ignores_amount_change_is_no_longer_blocked(store):
     policy = AlertPolicy(make_cfg(), store)
     policy.process(reading("2.90", at(10, 0)))
 
     decision = policy.process(reading("1.20", at(10, 10)))[0]
-    assert decision.status == "suppressed"
-    assert decision.reason == "repeat_interval"
-    assert len(store.alerts(CODE, kind=KIND_REPEAT)) == 1
+    assert decision.status == "sent"
+    assert len(store.alerts(CODE, kind=KIND_REPEAT)) == 2
 
 
 def test_repeat_survives_restart(store):
+    """重启后同样不再受上次发送时间约束。"""
     AlertPolicy(make_cfg(), store).process(reading("2.90", at(10, 0)))
 
     restarted = AlertPolicy(make_cfg(), store).process(reading("2.90", at(10, 10)))[0]
-    assert restarted.status == "suppressed"
-    assert restarted.reason == "repeat_interval"
-    assert len(store.alerts(CODE, kind=KIND_REPEAT)) == 1
+    assert restarted.status == "sent"
+    assert len(store.alerts(CODE, kind=KIND_REPEAT)) == 2
 
 
 # ------------------------------------------------------------------ 静默
@@ -157,7 +156,7 @@ def test_repeat_stops_after_recovery(store):
 
     recovered = policy.process(reading("5.50", at(10, 30)))[0]
 
-    # 已回到 3 元以上：不再重复提醒，但 10 元档仅日志预警仍按原规则生效
+    # 已回到 3 元以上：不再走高频档，10 元档仅日志预警仍按原规则生效
     assert recovered.status == "sent"
     assert recovered.kind == KIND_LOW
     assert recovered.email is False

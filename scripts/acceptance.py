@@ -242,16 +242,16 @@ def p1_4() -> str:
     return "端点/阈值均被 YAML 覆盖，默认值保留"
 
 
-@check("P1-5", "域名只在 config.py 出现，业务模块无硬编码")
+@check("P1-5", "网关主机只在 config.py 出现，业务模块无硬编码")
 def p1_5() -> str:
     hits: list[str] = []
     for path in sorted((ROOT / "dezhi").glob("*.py")):
         text = path.read_text(encoding="utf-8", errors="ignore")
-        if "delixi-electric" in text and path.name != "config.py":
+        if "example-electric.com" in text and path.name != "config.py":
             hits.append(path.name)
-    assert not hits, f"以下模块硬编码了域名：{hits}"
-    assert "delixi-electric" in (ROOT / "dezhi" / "config.py").read_text(encoding="utf-8")
-    return "仅 config.py 命中"
+    assert not hits, f"以下模块硬编码了网关主机：{hits}"
+    assert "example-electric.com" in (ROOT / "dezhi" / "config.py").read_text(encoding="utf-8")
+    return "仅 config.py 命中（占位主机，真实主机由 config.yaml 覆盖）"
 
 
 # --------------------------------------------------------------- P2 解析固化
@@ -372,7 +372,7 @@ def p3_7() -> str:
     return masked
 
 
-@check("P3-8", "Token 失效提醒按 6 小时去重，恢复后可重发")
+@check("P3-8", "Token 失效提醒无发送上限，每次失效立即发送")
 def p3_8() -> str:
     from cli import AUTH_FAILURE_KEY, clear_auth_failure_flag, notify_auth_failure
     from dezhi.errors import AuthError
@@ -394,6 +394,7 @@ def p3_8() -> str:
     with tempfile.TemporaryDirectory() as tmp:
         store = temp_store(Path(tmp))
         cfg = json.loads(json.dumps(DEFAULTS))
+        # 残留的 min_interval_hours 必须被忽略
         cfg["alert"]["auth_failure"] = {"enabled": True, "min_interval_hours": 6}
         cfg["alert"]["webhook"] = ""
         svc = Svc(store)
@@ -402,14 +403,15 @@ def p3_8() -> str:
 
         first = notify_auth_failure(svc, cfg, notifier, exc, now=dt(2026, 12, 7, 12))
         second = notify_auth_failure(svc, cfg, notifier, exc, now=dt(2026, 12, 7, 13))
-        assert "已发送" in first and "已发送过" in second
-        assert len(notifier.sent) == 1, "6 小时内应去重"
+        assert "已发送" in first, first
+        assert "已发送" in second, second
+        assert len(notifier.sent) == 2, "已取消节流：1 小时后仍应再次发送"
 
         clear_auth_failure_flag(store)
         notify_auth_failure(svc, cfg, notifier, exc, now=dt(2026, 12, 7, 13, 30))
-        assert len(notifier.sent) == 2, "恢复后应能立即重发"
+        assert len(notifier.sent) == 3, "每次失效都应发送"
         assert store.meta_get(AUTH_FAILURE_KEY)
-    return "首封已发，1 小时内去重，恢复后可重发"
+    return "三次失效各发一封，无任何数量拦截；meta 仅留痕"
 
 
 # --------------------------------------------------------------- P4 调度告警
@@ -426,7 +428,7 @@ def p4_1() -> str:
     return line
 
 
-@check("P4-2", "同一余额连续查询 + 重启进程只记 1 次")
+@check("P4-2", "同一余额连续查询 + 重启进程均正常发送（无去重上限）")
 def p4_2() -> str:
     with tempfile.TemporaryDirectory() as tmp:
         db = Path(tmp) / "acceptance.db"
@@ -435,13 +437,13 @@ def p4_2() -> str:
         second = AlertPolicy(local_cfg(), ReadingStore(db)).process(reading("9.50", at(22, 30)))
         rows = ReadingStore(db).alerts(ROOM)
     assert first[0].status == "sent", first[0]
-    assert second[0].status == "suppressed", second[0]
-    assert second[0].reason == "same_amount", second[0]
-    assert len(rows) == 1, f"应只有 1 条记录，实际 {len(rows)}"
-    return "首次 sent，重启后 suppressed(same_amount)，库内 1 条"
+    assert second[0].status == "sent", second[0]
+    assert second[0].reason == "below_threshold", second[0]
+    assert len(rows) == 2, f"每次命中都应记录，实际 {len(rows)}"
+    return "首次 sent，重启后仍 sent(below_threshold)，库内 2 条"
 
 
-@check("P4-3", "静默期挂起，次日 07:00 后补记 1 次")
+@check("P4-3", "静默期挂起，次日 07:00 后补记并照常发送")
 def p4_3() -> str:
     with tempfile.TemporaryDirectory() as tmp:
         db = Path(tmp) / "acceptance.db"
@@ -454,11 +456,14 @@ def p4_3() -> str:
         total = store.alerts(ROOM)
     assert night.status == "deferred", night
     assert night.line().startswith("DEFER "), night.line()
-    assert len(sent) == 1, f"补记条数应为 1，实际 {len(sent)}"
-    assert sent[0].reason == "deferred_flushed", sent[0]
+    # 已取消去重：补记挂起项 + 本次读数各发一条
+    assert len(sent) == 2, f"应补记并照常发送共 2 条，实际 {len(sent)}"
+    reasons = {d.reason for d in sent}
+    assert "deferred_flushed" in reasons, reasons
+    assert "below_threshold" in reasons, reasons
     assert pending is None, "补记后不应再有挂起项"
-    assert len(total) == 1, f"应复用挂起记录，实际 {len(total)} 条"
-    return "夜间 DEFER，07:05 ALERT(deferred_flushed)，库内 1 条"
+    assert len(total) == 2, f"应为挂起复用 1 条 + 新增 1 条，实际 {len(total)} 条"
+    return "夜间 DEFER，07:05 补记 ALERT(deferred_flushed) + 本次 ALERT，库内 2 条"
 
 
 @check("P4-5", "90 天前数据被清理，近期与挂起项保留")
@@ -584,13 +589,14 @@ def ac_12() -> str:
 
 
 # ------------------------------------------------- P7 v1.2 监控增强（离线）
-@check("P7-1", "余额 ≤3 元每 30 分钟提醒，回升后停止")
+@check("P7-1", "余额 ≤3 元每次命中即提醒，回升后停止")
 def p7_1() -> str:
     cfg = local_cfg(
         mail_threshold=5.0,
         repeat={
             "enabled": True,
             "threshold": 3.0,
+            # 残留的 interval_minutes 必须被忽略
             "interval_minutes": 30,
             "ignore_quiet_hours": True,
         },
@@ -604,14 +610,15 @@ def p7_1() -> str:
         recovered = policy.process(reading("5.50", at(11, 0)))[0]
         rows = store.alerts(ROOM, kind=KIND_REPEAT)
     assert first.status == "sent" and first.kind == KIND_REPEAT, first
-    assert early.status == "suppressed" and early.reason == "repeat_interval", early
+    # 已取消 30 分钟间隔：10 分钟后同样发送
+    assert early.status == "sent" and early.kind == KIND_REPEAT, early
     assert due.status == "sent", due
     assert recovered.kind != KIND_REPEAT, recovered
-    assert len(rows) == 2, f"应记录 2 条 repeat，实际 {len(rows)}"
-    return "首次 sent，10 分钟后 suppressed，30 分钟后 sent，回升后退出"
+    assert len(rows) == 3, f"每次命中都应记录，实际 {len(rows)}"
+    return "三次命中各发一封（无间隔上限），回升后退出高频档"
 
 
-@check("P7-2", "日报 22:00 字段齐全且按天去重")
+@check("P7-2", "日报 22:00 字段齐全且不再按天去重")
 def p7_2() -> str:
     from datetime import datetime, timedelta, timezone
 
@@ -641,8 +648,9 @@ def p7_2() -> str:
     assert report["avg7_text"] == "3.03", report["avg7_text"]
     assert report["days_left"] == 12.8, report["days_left"]
     assert report["runtime_text"] == "307.3 小时（12.8 天）", report["runtime_text"]
-    assert before is False and due is True and after is False, (before, due, after)
-    return "24h=1.20，前24h=10.00，日均=3.03，可用=307.3 小时（12.8 天）；当天只发一次"
+    # 已取消按天去重：mark_sent 后仍然 due
+    assert before is False and due is True and after is True, (before, due, after)
+    return "24h=1.20，前24h=10.00，日均=3.03，可用=307.3 小时（12.8 天）；到点后每次轮询都发"
 
 
 @check("P7-3", "周报滚动 7 天对比前 7 天")

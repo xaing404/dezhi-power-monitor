@@ -110,34 +110,35 @@ def test_missing_room_does_not_alert(store):
     assert store.alerts(CODE) == []
 
 
-# ------------------------------------------------------- P4-2 持久化去重
-def test_same_amount_dedup_survives_restart(store):
+# ------------------------------------------------------- P4-2 无发送上限
+def test_same_amount_sends_every_time(store):
+    """已取消同金额去重：每次命中阈值都发，跨进程重启也一样。"""
     first = AlertPolicy(make_cfg(), store).process(reading("9.50", at(10)))
     assert first[0].status == "sent"
 
     # 模拟进程重启：新实例、同一个 SQLite 文件
     second = AlertPolicy(make_cfg(), store).process(reading("9.50", at(22, 30)))
-    assert second[0].status == "suppressed"
-    assert second[0].reason == "same_amount"
-    assert len(store.alerts(CODE)) == 1, "同一余额只能记一次，重启也不能重复"
+    assert second[0].status == "sent"
+    assert len(store.alerts(CODE, status="sent")) == 2
 
 
-def test_three_runs_same_amount_only_one_alert(store):
+def test_three_runs_same_amount_all_alert(store):
     policy = AlertPolicy(make_cfg(), store)
     statuses = [policy.process(reading("9.50", at(h)))[0].status
                 for h in (9, 10, 11)]
-    assert statuses == ["sent", "suppressed", "suppressed"]
-    assert len(store.alerts(CODE)) == 1
+    assert statuses == ["sent", "sent", "sent"]
+    assert len(store.alerts(CODE)) == 3
 
 
-def test_amount_change_within_min_interval_suppressed(store):
+def test_amount_change_within_min_interval_still_alerts(store):
+    """已取消最小间隔：金额变化立即发，不再受 min_interval_hours 约束。"""
     policy = AlertPolicy(make_cfg(), store)
     policy.process(reading("9.50", at(10)))
 
     decision = policy.process(reading("9.20", at(13)))[0]
-    assert decision.status == "suppressed"
-    assert decision.reason == "min_interval"
-    assert len(store.alerts(CODE, status="sent")) == 1
+    assert decision.status == "sent"
+    assert decision.reason == "below_threshold"
+    assert len(store.alerts(CODE, status="sent")) == 2
 
 
 def test_amount_change_after_min_interval_alerts(store):
@@ -150,8 +151,9 @@ def test_amount_change_after_min_interval_alerts(store):
     assert len(store.alerts(CODE, status="sent")) == 2
 
 
-def test_min_interval_zero_allows_every_change(store):
-    policy = AlertPolicy(make_cfg(min_interval_hours=0), store)
+def test_legacy_min_interval_key_is_ignored(store):
+    """配置里残留 min_interval_hours 也会被忽略，不再拦截发送。"""
+    policy = AlertPolicy(make_cfg(min_interval_hours=999), store)
     policy.process(reading("9.50", at(10)))
     decision = policy.process(reading("9.20", at(11)))[0]
     assert decision.status == "sent"
@@ -172,19 +174,21 @@ def test_quiet_hours_defers_instead_of_alert(store):
     assert rows[0]["sent_at"] is None
 
 
-def test_deferred_flushed_once_after_quiet_hours(store):
+def test_deferred_flushed_after_quiet_hours(store):
+    """静默结束后：补记挂起项 + 本次读数各发一条（已无去重，不会互相拦截）。"""
     policy = AlertPolicy(make_cfg(), store)
     policy.process(reading("9.50", at(23, 30)))
 
     decisions = policy.process(reading("9.50", at(7, 5, day=8)))
     sent = [d for d in decisions if d.status == "sent"]
-    assert len(sent) == 1, "静默结束后只补记一次"
-    assert sent[0].reason == "deferred_flushed"
-    assert sent[0].line().startswith("ALERT ")
+    assert len(sent) == 2
+    reasons = {d.reason for d in sent}
+    assert "deferred_flushed" in reasons
+    assert "below_threshold" in reasons
+    assert all(d.line().startswith("ALERT ") for d in sent)
 
     assert store.pending_alert(CODE) is None
-    assert len(store.alerts(CODE, status="sent")) == 1
-    assert len(store.alerts(CODE)) == 1, "补记应复用挂起记录，不新增一条"
+    assert len(store.alerts(CODE, status="sent")) == 2
 
 
 def test_quiet_hours_does_not_duplicate_pending(store):

@@ -22,7 +22,9 @@ import yaml
 DEFAULTS: dict[str, Any] = {
     "gateway": {
         # C 端与 B 端同一主机，路径前缀不同：/api/applet/** 与 /api/web/**
-        "base_url": "https://dm.delixi-electric.com",
+        # 占位主机：开源仓库不内置真实网关，请在 config.yaml 的
+        # gateway.base_url 或环境变量 DEZHI_BASE_URL 填入你自己的主机根（不带 /api）
+        "base_url": "https://dm.example-electric.com",
         "timeout": 10,
         "verify_tls": True,
         "min_interval": 0.4,
@@ -46,6 +48,8 @@ DEFAULTS: dict[str, Any] = {
         "id": "",                        # roomId
         "type": "",                      # roomType，如 PROPERTY / DORM
         "name": "",                      # 展示名，如 YOUR_ROOM_NAME
+        # 电表编号：走快路径时接口不会返回，只能由配置提供（邮件「电表」字段用）
+        "device_id": "",
     },
     "endpoints": {
         "room_list": "api/applet/user/bill/overview",
@@ -98,15 +102,16 @@ DEFAULTS: dict[str, Any] = {
         "webhook_kind": "generic",       # generic | wecom | dingtalk | serverchan
         "quiet_hours": "23:00-07:00",    # 空字符串表示不设静默
         "defer_in_quiet": True,          # 静默期命中则顺延到结束时刻补记一次
-        "min_interval_hours": 6,         # 同一级别两次告警的最小间隔
+        # 注意：邮件发送的速率 / 数量上限已全部取消。
+        # min_interval_hours、auth_failure.min_interval_hours、
+        # repeat.interval_minutes、spike.cooldown_hours、
+        # levels.repeat_interval_minutes 均已移除；配置里即使残留这些键也会被忽略。
         "auth_failure": {
             "enabled": True,             # token 失效（103）时发提醒
-            "min_interval_hours": 6,     # 同一失效状态两次提醒的最小间隔
         },
         "repeat": {
             "enabled": True,
             "threshold": 3.0,            # 余额 ≤ 此值进入高频提醒
-            "interval_minutes": 30,      # 重复邮件间隔
             "ignore_quiet_hours": True,  # 停电风险优先，默认突破静默
         },
         "spike": {
@@ -115,8 +120,20 @@ DEFAULTS: dict[str, Any] = {
             "window_minutes": 60,        # 目标窗口：最近一小时
             "min_gap_minutes": 20,       # 间隔太短，噪声大
             "max_gap_minutes": 90,       # 间隔太长，数据过期
-            "cooldown_hours": 2,         # 两次高耗告警的最小间隔
             "ignore_quiet_hours": True,  # 安全告警，默认突破静默
+        },
+        # 四级余额预警（默认关闭：老配置不加这一段，行为与升级前完全一致；
+        # config.example.yaml 与仓库自带 config.yaml 已开启）
+        "levels": {
+            "enabled": False,
+            "low": 3.0,                  # 1 级：低余额提醒
+            "urgent": 1.0,               # 2 级：紧急提醒
+            "blackout": 0.3,             # 3 级：即将断电
+            "exhausted": 0.0,            # 4 级：余额耗尽
+            "recovery_threshold": 5.0,   # 高于此值才发恢复通知，防止阈值抖动
+            "recovery_enabled": True,
+            "ignore_quiet_hours": True,    # 停电风险优先，默认突破静默
+            "stale_after_minutes": 180,    # 相邻读数超过此时长视为过期，不做预测
         },
     },
     "notify": {
@@ -132,6 +149,8 @@ DEFAULTS: dict[str, Any] = {
             "recipients": [],            # 收件人列表
             "subject_prefix": "[德智用电]",
             "timeout": 15,
+            "max_retries": 2,            # 网络类失败重试次数（认证失败不重试）
+            "retry_delay_seconds": 1.0,  # 退避基数：第 n 次重试等待 n 倍
         },
     },
     "stats": {
@@ -139,6 +158,12 @@ DEFAULTS: dict[str, Any] = {
         "unit_price": None,              # 固定电价（元/kWh）；为空则调用接口并缓存
         "trend_days": 7,                 # report 默认展示天数
         "unit_price_ttl_hours": 24,      # 电价缓存时长（仅未固定电价时生效）
+        "charts": {
+            "enabled": True,             # 邮件内嵌 PNG 图表（需要 matplotlib）
+            "width": 7.2,                # 英寸，150dpi 下约 1080px，手机端清晰
+            "height": 2.9,
+            "dpi": 150,
+        },
         "daily_summary": {
             "enabled": True,
             "at": "22:00",

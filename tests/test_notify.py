@@ -248,3 +248,64 @@ def test_render_spike_contains_rate_and_window():
     assert "4.50 元/小时" in subject
     assert "窗口花费" in body
     assert "4.50 元 / 60 分钟" in body
+
+
+# ------------------------------------------------------------------ docs/14 P1-3
+def test_repeat_email_single_caliber(tmp_path):
+    """P1-3：同一封邮件里两个数字对不上。
+
+    真实日均 4.00 元/天、余额 20 元、126h 覆盖：
+    修复前：邮件的「近 7 天日均」走 ÷固定7（3.00），而 5 元告警邮件的「预计可用」
+            走 daily_burn（口径 A）→ 同一轮两套口径，读者反推 20÷3.00×24=160 小时
+            与邮件显示的 120 小时差 40 小时。
+    修复后：日均按实际覆盖天数（4.00），且同一轮告警邮件的「预计可用」与
+            repeat_context 同源；日均 × 预计可用天数 == 余额（误差 ≤ 10%）。
+    """
+    from cli import unify_runtime_caliber
+    from dezhi import summary as summary_mod
+    from dezhi.notify import render_repeat
+    from dezhi.store import ReadingStore
+
+    code = "CALIBER00001"
+    now = datetime(2026, 12, 8, 22, 0, tzinfo=LOCAL)
+    store = ReadingStore(tmp_path / "caliber.db")
+
+    def _save(amount, when):
+        store.save(BalanceReading(
+            amount=Decimal(str(amount)),
+            unit="CNY",
+            room=Room(room_code=code, name="1-101"),
+            fetched_at=when,
+        ))
+
+    # 126h 覆盖、spend = 21.00 → 真实日均 4.00 元/天
+    _save("100.00", now - timedelta(hours=126))
+    _save("79.00", now)
+
+    reading = BalanceReading(
+        amount=Decimal("20.00"),
+        unit="CNY",
+        room=Room(room_code=code, name="1-101"),
+        fetched_at=now,
+    )
+    cfg = {"stats": {"timezone": "Asia/Shanghai", "runtime": {"mode": "shadow"}},
+           "alert": {"repeat": {"threshold": 3.0, "interval_minutes": 30}}}
+    context = summary_mod.repeat_context(store, reading, now=now, cfg=cfg)
+
+    avg7 = float(context["avg7"]["avg7"])
+    assert avg7 == pytest.approx(4.00, abs=0.05)          # 修复前 3.00
+    assert context["days_left"] is not None
+    # 邮件自洽：日均 × 天数 == 余额（误差 ≤ 10%）
+    assert avg7 * context["days_left"] == pytest.approx(20.0, rel=0.10)
+
+    # 同一轮告警邮件必须与 repeat_context 同源，不能再走 daily_burn（口径 A）
+    fallback = (4.0, 96.0)
+    assert unify_runtime_caliber(context, fallback) == (
+        context["days_left"], context["hours_left"],
+    )
+    # context 给不出数时保留旧口径，不得让邮件完全没有「预计可用」
+    assert unify_runtime_caliber(None, fallback) == fallback
+    assert unify_runtime_caliber({"days_left": None, "hours_left": None}, fallback) == fallback
+
+    _subject, body, _html = render_repeat(reading, cfg, **context)
+    assert f"{context['hours_left']:.1f} 小时" in body

@@ -165,9 +165,58 @@ class ReadingStore:
             ).fetchall()
         return [dict(r) for r in rows]
 
+    def readings_between(
+        self,
+        room_code: str,
+        start: datetime,
+        end: datetime,
+        *,
+        limit: int = 50000,
+    ) -> list[dict[str, Any]]:
+        """按时间升序取窗口内读数，``_ts`` 已解析为 datetime。
+
+        供 runtime 画像使用：``history(limit=2000)`` 在高频采样（如 1 分钟一次）
+        时会把 7 天窗口截断到前几小时，这里直接按时间范围查询，默认上限 5 万条。
+        """
+        if end <= start:
+            raise ValueError("end 必须晚于 start")
+        with self._conn() as conn:
+            rows = conn.execute(
+                """SELECT room_code, room_name, amount, unit, status, endpoint,
+                          source_path, fetched_at
+                   FROM readings
+                   WHERE room_code=? AND fetched_at>=? AND fetched_at<=?
+                   ORDER BY fetched_at ASC LIMIT ?""",
+                (room_code, _iso(start), _iso(end), int(limit)),
+            ).fetchall()
+        out: list[dict[str, Any]] = []
+        for row in rows:
+            item = dict(row)
+            item["_ts"] = parse_ts(item.get("fetched_at"))
+            out.append(item)
+        return out
+
     def last(self, room_code: str) -> dict[str, Any] | None:
         rows = self.history(room_code, limit=1)
         return rows[0] if rows else None
+
+    def previous(self, room_code: str, before: datetime) -> dict[str, Any] | None:
+        """严格早于 ``before`` 的最近一条**有效**读数（amount 非空）。
+
+        用于「上一次余额 / 本次余额变化」：当前读数通常已经落库，
+        按 ``fetched_at`` 回退一条即可，不能简单取 ``history[1]``——
+        同一秒可能有重复写入（INSERT OR REPLACE 只保留一条，但跨房间/重试仍可能乱序）。
+        """
+        if not room_code:
+            return None
+        with self._conn() as conn:
+            row = conn.execute(
+                """SELECT * FROM readings
+                   WHERE room_code=? AND fetched_at<? AND amount IS NOT NULL AND amount!=''
+                   ORDER BY fetched_at DESC, id DESC LIMIT 1""",
+                (room_code, _iso(before)),
+            ).fetchone()
+        return dict(row) if row else None
 
     def daily_burn(
         self,
@@ -219,8 +268,14 @@ class ReadingStore:
         充值造成的余额上升不会被当成负消费；若两次读数之间「先充值后消费」，
         该区间会被低估，这是本地稀疏采样的固有限制。
 
-        返回 ``{"spend", "samples", "coverage_hours", "first_at", "last_at"}``；
-        有效读数少于 2 条时 ``spend`` 为 None。
+        返回 ``{"spend", "samples", "coverage_hours", "max_gap_minutes",
+        "first_at", "last_at", "prev_at"}``；有效读数少于 2 条时 ``spend`` 为 None。
+
+        ``coverage_hours`` 是「窗口内首尾有效读数的时间跨度」，不是窗口被填满的比例：
+        窗口边界到首尾读数之间的空档、窗口内部的断档都不会被计入。
+        ``max_gap_minutes`` 是窗口内最大相邻间隔，用于识别采集断档。
+        ``prev_at`` 是窗口起点之前最近一条读数的时间，用于在窗口内读数不足时
+        说明「上一条读数离现在多久」，把「采集断档」和「覆盖率不够」区分开。
         """
         if end <= start:
             raise ValueError("end 必须晚于 start")
@@ -231,11 +286,19 @@ class ReadingStore:
                    ORDER BY fetched_at ASC""",
                 (room_code, _iso(start), _iso(end)),
             ).fetchall()
+            prev_row = conn.execute(
+                """SELECT fetched_at FROM readings
+                   WHERE room_code=? AND fetched_at<?
+                   ORDER BY fetched_at DESC LIMIT 1""",
+                (room_code, _iso(start)),
+            ).fetchone()
+        prev_at = parse_ts(prev_row["fetched_at"]) if prev_row else None
 
         spend = Decimal("0")
         samples = 0
         first_at: datetime | None = None
         last_at: datetime | None = None
+        max_gap_minutes = 0.0
         prev: tuple[Decimal, datetime] | None = None
         for row in rows:
             try:
@@ -245,8 +308,12 @@ class ReadingStore:
             stamp = parse_ts(row["fetched_at"])
             if stamp is None:
                 continue
-            if prev is not None and prev[0] > amount:
-                spend += prev[0] - amount
+            if prev is not None:
+                gap = (stamp - prev[1]).total_seconds() / 60.0
+                if gap > max_gap_minutes:
+                    max_gap_minutes = gap
+                if prev[0] > amount:
+                    spend += prev[0] - amount
             prev = (amount, stamp)
             samples += 1
             if first_at is None:
@@ -258,16 +325,20 @@ class ReadingStore:
                 "spend": None,
                 "samples": samples,
                 "coverage_hours": 0.0,
+                "max_gap_minutes": round(max_gap_minutes, 1) if samples else None,
                 "first_at": first_at,
                 "last_at": last_at,
+                "prev_at": prev_at,
             }
         coverage = (last_at - first_at).total_seconds() / 3600.0
         return {
             "spend": spend,
             "samples": samples,
             "coverage_hours": round(coverage, 3),
+            "max_gap_minutes": round(max_gap_minutes, 1),
             "first_at": first_at,
             "last_at": last_at,
+            "prev_at": prev_at,
         }
 
     # ------------------------------------------------------------------ 告警

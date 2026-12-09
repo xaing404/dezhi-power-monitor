@@ -5,6 +5,292 @@
 
 ---
 
+## [1.5.0] - 2026-12-10
+
+**移除邮件发送的全部速率 / 数量上限**：系统不再对发送数量做任何拦截或报错，
+每次命中阈值都发一封。版本号 1.4.0 → 1.5.0（行为变更，按语义化版本走次版本）。
+
+### 移除（7 处拦截点）
+
+| 位置 | 原拦截逻辑 |
+|---|---|
+| `dezhi/alert.py` `_evaluate_balance` | 同金额去重 `same_amount` + `min_interval_hours`（6h） |
+| `dezhi/alert.py` `_evaluate_repeat` | `repeat.interval_minutes`（30min）→ `repeat_interval` |
+| `dezhi/alert.py` `check_spike` | `spike.cooldown_hours`（2h）→ `cooldown` |
+| `dezhi/alert.py` `_process_levels` | 同级 `same_level` + 降级 `level_downgrade` 抑制 |
+| `cli.py` `notify_auth_failure` | `auth_failure.min_interval_hours`（6h）节流 |
+| `dezhi/summary.py` `daily_due` | 按天去重 `DAILY_KEY` |
+| `dezhi/summary.py` `weekly_due` | 按 ISO 周去重 `WEEKLY_KEY` |
+
+### 变更
+
+- 配置项删除：`alert.min_interval_hours`、`alert.auth_failure.min_interval_hours`、
+  `alert.repeat.interval_minutes`、`alert.spike.cooldown_hours`、
+  `alert.levels.repeat_interval_minutes`（`config.py` DEFAULTS、`levels.py`、
+  `config.yaml`、`config.example.yaml` 同步清理）。
+- `LevelConfig` 去掉 `repeat_interval_minutes` 字段，`load_level_config` 不再校验它——
+  **残留旧键静默忽略，不再抛 `ConfigError`**，老配置可直接启动。
+- 四级预警 reason 细分：`level_upgrade` / `level_repeat` / `level_downgrade`，
+  状态仍落 `meta` 表（供恢复判定），但不再抑制任何发送。
+- 日报 / 周报到点后**每次轮询都发**（原为每天 / 每周一封）；
+  `mark_sent` 仍写 `meta` 留痕，但不再参与拦截。
+- 清理死代码：`alert.py` 的 `_parse_dt()` 与 `timedelta` 导入已无引用。
+
+### 保留（不属于速率 / 数量上限）
+
+阈值判定（10/5/3 元 + 四级阈值）、静默时段 `quiet_hours` + `defer_in_quiet` 挂起补记、
+`enabled` 开关、SMTP 失败重试、恢复通知状态机、`watch.*` 轮询间隔、
+网关 HTTP 限流（`client.RateLimiter`，与邮件无关）。
+
+### 验证
+
+- `pytest -q` → **272 passed**（原 270 + 2 个「残留配置键被忽略」回归用例）；
+- `python scripts/acceptance.py` → **31 PASS / 0 FAIL / 6 SKIP**；
+- `python cli.py doctor` 新增 `rate_limit : 已取消` 行；
+- 端到端：四级同等级连查 5 次、3 元档间隔 1 分钟连查 3 次、旧两级同金额连查 3 次，
+  全部 `sent`；
+- 镜像 `dezhi-electricity:1.5.0-private` 已构建并切换，卷内数据 50 → 51 条读数、
+  `integrity_check=ok`，`verify-upgrade.py` 8 PASS / 0 FAIL。
+
+### 注意
+
+静默期结束后现在会发 **2 封**（补记挂起项 + 本次读数），此前靠同金额去重拦掉第二封。
+若需恢复汇总「每天一封」，把 `daily_due` / `weekly_due` 的去重加回即可。
+
+---
+
+## [1.4.0] - 2026-12-09
+
+把工作区中已完成但**尚未进入任何镜像**的一轮功能（4 个新模块、3 项新配置）同步进镜像，
+版本号 1.3.3 → 1.4.0（新增能力，按语义化版本走次版本）。
+
+> 背景：1.3.3-private 镜像构建于 15:09，而 `levels.py`(16:00) / `charts.py`(16:04) /
+> `digest.py`(16:16) 与 `requirements.txt`(16:04，新增 tzdata + matplotlib) 均在其后产生。
+> 旧镜像缺 3 个模块与 matplotlib，且内置 `config.yaml` 无 `alert.levels` / `stats.charts` /
+> `stats.runtime`，四级预警实际未启用；`cli.py` 已硬依赖新模块，旧镜像跑新代码会 ImportError。
+
+### 新增
+
+- `dezhi/levels.py`：四级余额预警（低余额 3.00 / 紧急 1.00 / 即将断电 0.30 / 耗尽 0.00），
+  同级只发一次、升级立即发、回到 `recovery_threshold` 以上才发恢复通知；状态落 `meta` 表
+  （`alert:level:<room>`），**无 schema 变更**，老库直接兼容。
+- `dezhi/charts.py`：邮件内嵌 PNG 图表；缺 matplotlib 或 CJK 字体时自动降级为英文标签 / 纯文字。
+- `dezhi/digest.py`：告警邮件的汇总数据块（变化量 / 今日花费 / 均值 / 窗口用量 / 可用时长）。
+- `dezhi/runtime.py`：可用时长优化估算（已在 1.3.x 以 shadow 引入，本次随镜像正式打包）。
+- `scripts/verify-upgrade.py`：新增 `C2b` 版本断言（原先 C2 只打印不断言，旧代码也能 PASS）
+  与 `C8` 新增能力检查（模块齐全 / matplotlib / 配置键）。
+
+### 变更
+
+- `requirements.txt`：新增 `tzdata>=2024.1`（zoneinfo）与 `matplotlib>=3.8`（邮件图表）。
+- `Dockerfile` / `Dockerfile.private`：安装 `fonts-noto-cjk`，避免图表中文标签出现豆腐块。
+- `config.yaml`（本机）：补 `room.device_id`（留空，邮件「电表」显示「-」）、`stats.charts`、
+  `stats.runtime.mode: shadow`（与 1.3.x 口径一致，未切换展示）。
+- `docker-compose.yaml`：镜像标签 `1.3.3-private` → `1.4.0-private`；`dezhi-state` 保持
+  `external: true`，compose 不会新建同名卷覆盖历史数据。
+- `scripts/build-private-image.ps1` / `build-image.ps1`：默认标签同步至 1.4.0。
+
+### 数据安全
+
+升级仅替换容器与镜像层，**历史数据全部在外部命名卷 `dezhi-state`（`/app/.state`）**，
+不随镜像重建而变化。本次升级前已做：`VACUUM INTO` 在线快照 →
+`dist/backup-2026-12-09-pre-1.4.0/readings.db`，并导出 `pre-state.json` 基线
+（36 条读数 sha256 `7510b647…`、22 条 alerts sha256 `3949a4a9…`、integrity ok）。
+
+### 验证
+
+- `python -m pytest -q` → **270 passed**。
+- 升级后 `python scripts/verify-upgrade.py --baseline dist/backup-2026-12-09-pre-1.4.0/pre-state.json`
+  → 见本次交付记录。
+
+---
+
+## [1.3.3] - 2026-12-09
+
+修复 3 元提醒邮件「预计可用」整行消失（线上 2026-12-09 14:48 实测：余额 1.79 元，
+邮件正文只有房间 / 余额 / 阈值 / 最近 65 分钟 / 时间 5 行）。版本号 1.3.2 → 1.3.3，
+`stats.runtime.mode` 仍为 `shadow`，**未切换展示口径**。
+
+### 修复
+
+- `dezhi/notify.py`：
+  - `render_repeat()` 新增第 2 优先级分支：旧口径（近 7 天日均）给不出数、但
+    `runtime.hours_p50` 已算出时，用新算法补位并在「估算依据」标注「备用估算」。
+    shadow 模式在旧口径有值时仍按旧格式展示，观感不变。
+  - `render_repeat()` / `render_alert()`：两条链路都算不出时不再静默删行，
+    改为输出「数据不足（近 7 天仅覆盖 X.X 天，需 ≥Y.Y 天；读数继续积累后自动恢复）」。
+  - 抽出 `_estimate_rows()`，on 模式与备用估算共用同一套 P50 / 保守值 / 截断（≥）渲染。
+- `dezhi/summary.py`：`repeat_context()` 返回新增 `avg_window`
+  （`coverage_hours` / `required_hours` / `samples` / `sufficient` / `window_days`），
+  供邮件说明「差多少覆盖」。
+- `cli.py`：`deliver_email()` 调 `render_repeat()` 时把 `unify_runtime_caliber()`
+  的兜底 `days_left/hours_left` 合并进 payload（context 的非空值优先），
+  修复「CLI 算出了兜底值却没传进模板」的断链。
+
+### 根因
+
+三条链路同时失效：① 7 天窗口要求 75% 覆盖（126h），部署仅 24.1h → `avg7=None`；
+② 默认 `shadow`，新算法算出 26.27h 但按约定不上屏；③ 模板两个分支都不命中 → 整行不追加。
+
+- `scripts/build-private-image.ps1`：新增 `Invoke-Native` 包装。Windows PowerShell 5.1 在
+  `$ErrorActionPreference="Stop"` 下会把 docker 写到 stderr 的第一行进度当成
+  `NativeCommandError` 抛出，脚本中断但镜像仍在后台构建完（本次实测踩到）；
+  包装内局部把 EAP 调回 `Continue`，统一按退出码判成败。
+- `scripts/verify-upgrade.py`（新增）：升级后只读自检，C1 容器/镜像、C2 版本、
+  C3 卷挂载、C4 `integrity_check`、C5 与 `pre-state.json` 基线比对历史读数与 alerts 哈希、
+  C6 读数新鲜度、C7 邮件「预计可用」冒烟；存在 FAIL 时退出码 1。
+
+### 验证
+
+- `python -m pytest -q` → **200 passed**（新增 `tests/test_email_runtime_field.py` 6 项，
+  覆盖 D1–D4 四条链路，含冷启动端到端复现）。
+- `python scripts/acceptance.py` → 离线 31 PASS / 0 FAIL / 6 SKIP。
+- 镜像：`dezhi-electricity:1.3.3-private` 构建（54,725,120 B，
+  SHA256 `b1d836d4…`）并切换为当前运行；升级前 `VACUUM INTO` 快照 +
+  `pre-state.json` 基线，升级后 `verify-upgrade.py` → **7 PASS / 0 FAIL**，
+  历史 33 条读数与 20 条 alerts 哈希逐字节一致。
+
+---
+
+## [1.3.2] - 2026-12-09
+
+修复「预计可用时长」的 3 个 P0 与 6 个 P1/P2 缺陷（docs/14），版本号 1.3.1 → 1.3.2。
+本版本仍为 `stats.runtime.mode: shadow`，**未上线**新口径；3 元邮件展示的仍是旧口径。
+
+### 修复
+
+- `dezhi/runtime.py`：
+  - **P0-1** 移除 `min_rate` 上抬：`rate <= min_rate → continue` 改为 `rate <= 0`。
+    低耗房间不再出现「时间推进、余额不扣」的免费小时（实测 +48.5% 高估的根因）；
+  - **P0-2** `_intervals` 保留 `delta == 0` 的零消费区间并计入 `_daily_profile` 覆盖率。
+    `amount` 只有 2 位小数，0.01 元 = 持续 1 小时的 18.2 W 负载，待机房间不再永久 fallback；
+  - **P0-3** `_time_to_empty` 触达 `max_horizon_days` 时返回上限值并置 `truncated=True`，
+    不再静默返回 `None` 让调用方回退到偏差最大的旧口径；
+  - **P1-1** `r_recent` 改为比率估计量 `Σdelta/Σgap`，纳入零消费区间、排除充值；
+    逐区间速率中位数只保留用于异常检测与置信度；
+  - **P1-6** `scale` 分母改为「历史画像在同一近期窗口上的平均速率」（`_profile_window_rate`），
+    不再用当前单小时画像速率与 6 小时均值错配；
+  - **P1-5** 新增 `_bucket_shares()` / `_daily_totals()`，日归属按 `(自然日, 小时)` 桶分摊，
+    跨午夜区间不再整段记到结束日；
+  - **P2-1** `sigma == 0` 且近期样本 ≥3 时置信度封顶 `medium` 并记 note（0.01 元量化导致
+    区间速率全同，不是数据质量好）。
+- `dezhi/summary.py`：
+  - **P1-2** `_avg_per_day()` 分母改为 `coverage_hours / 24`，不再固定 ÷7。
+    126h 覆盖、真实 4.00 元/天时，日均从 3.00 修正为 4.00（可用时长高估 33.3% → 0）。
+- `cli.py`：
+  - **P1-3** 新增 `unify_runtime_caliber()`，`cmd_balance` / `cmd_watch` 的「预计可用」
+    优先复用 `repeat_context()` 的同源结果；context 给不出数时回退 `runtime_for()`，
+    不再让同一轮邮件出现两套日均口径。
+
+### 验证
+
+- `python -m pytest -q` → **194 passed**（新增 9 项缺陷回归，每项均验证过修复前失败）。
+- `python scripts/eval_runtime_estimators.py --json .state/eval_after.json`：
+  `C · runtime.py 现实现` 与 `C'' · 修复版` 在 8 个场景全部追平（MAPE 差 ≤ 0.2pp）：
+  diurnal 61.6% → 8.5%、lowpower 20.0% → 5.5%、lag 不可用 → 15.4%（可用率 100%）。
+- 邮件自洽：126h 覆盖、余额 20 元 → 4.00 元/天 × 5.0 天 = 20.00（误差 0%）。
+
+### 已知限制
+
+- **P2-5 未修**：`max_gap_minutes=180` 仍使稀疏采样（真实库中位 4 分钟、最大 23 小时）
+  的 C 口径不可用，这是上线阻塞项。候选方案实测见 `.state/p25_experiment.py`：
+  `max_gap=360` 时 sparse 可用率 100%、MAPE 2.9%，建议配合「C 不可用降级 A」兜底。
+- P2-2（单位校验下沉 SQL）、P2-3（`status` 过滤）未做。
+- `config.yaml` 未显式写 `stats.runtime` / `stats.timezone`，未配置等价 `shadow`。
+
+---
+
+## [1.3.1] - 2026-12-09
+
+修复「最近 60 分钟」窗口长期误判「数据不足（实际覆盖 0.0 小时）」。版本号 1.3.0 → 1.3.1。
+
+### 修复
+
+- `dezhi/store.py::window_usage()`：
+  - `samples < 2` 时不再只返回硬编码的 `coverage_hours=0.0`，同时保留 `first_at`/`last_at`
+    并新增 `prev_at`（窗口起点之前最近一条读数），让上层能区分「采集断档」与「覆盖率不够」；
+  - 新增 `max_gap_minutes`（窗口内最大相邻间隔），用于识别窗口内部断档。
+- `dezhi/summary.py`：
+  - `WindowUsage` 新增 `max_gap_minutes` / `required_hours` / `prev_gap_minutes`，
+    `as_dict()` 输出 `window_minutes`；
+  - `window()` 新增 `min_samples=2` 与 `min_span_hours` 参数：门槛降为
+    `min(窗口 × 75%, min_span_hours)`，且必须 `samples >= 2`。**不传 `min_span_hours` 时行为不变**，
+    日报 / 周报口径不受影响；
+  - 新增 `sample_interval_minutes()`：实测采样间隔取**下四分位**（断档只制造大间隔，
+    中位数会被污染，样本少时还会退化成均值）；
+  - `repeat_context()` 窗口自适应为 `max(60, 2 × 实测间隔 + 5 分钟)`，按一个采样周期判定充分；
+    实测间隔上限 `max(4 × 计划间隔, 240 分钟)`；5 分钟容差用于吸收轮询时间戳漂移
+    （实测每次 +2~4 秒，会把 t-2×间隔 的读数挤出窗口）；数据不足时打 INFO 日志。
+- `dezhi/notify.py`：
+  - `_usage_text()` 区分三种情况，不再把「窗口内没有第二条读数」说成「覆盖 0 小时」：
+    `读数不足（窗口内仅 N 条；上一条读数在 X 前，采集断档 / 刚好落在窗口外）`、
+    `仅覆盖 X 小时 / 目标 Y 小时`、完整值；
+  - `render_repeat()` 行键从写死的「最近 60 分钟」改为动态 `最近 {window_minutes} 分钟`。
+- `dezhi/cli.py::cmd_watch()`：新增 `_last_known_amount()`，查询失败时用库里最后一条读数的余额
+  决定快慢档，不再因 `reading is None` 退化成 normal（60 分钟）——原逻辑会把一次网络抖动
+  造成的断档直接翻倍。
+
+### 根因
+
+30 分钟轮询 + 固定 60 分钟窗口 + 75% 覆盖率门槛自相矛盾：`coverage = last_at - first_at`
+在 30 分钟轮询下最大只有 0.5 小时，永远达不到 0.75 小时。线上实测 15 个历史窗口
+`sufficient` **全部为 False**，该指标自上线起从未成功过。
+
+### 测试
+
+- 新增 `tests/test_window_coverage.py`（11 例）：30 分钟轮询判充分、1 条读数必须判不足、
+  `prev_gap` 断档证据、`max_gap` 内部断档、下四分位抗断档、窗口自适应、断档文案、
+  部分覆盖文案、动态窗口标签。
+- 全量 `pytest -q` → 185 passed；`scripts/acceptance.py` → 31 PASS / 0 FAIL / 6 SKIP。
+- 真实库复算：充分 **0/15 → 14/16**，剩余 2 例为真实采集断档（3.5 小时 / 2.5 小时）。
+
+---
+
+## [1.3.0] - 2026-12-09
+
+3 元告警「预计可用时长」优化算法落地（docs/12 Phase 1，默认 shadow 模式）。版本号 1.2.2 → 1.3.0。
+
+### 新增
+
+- `dezhi/runtime.py`：优化估算模块。近期 6h 加权中位速率 + 近 7 天逐日消费中位数
+  `D_hist` + 24 小时消费画像 `p_hour`（按配置时区归桶、3h 环形平滑）+ 收缩融合
+  `scale = w×(r_recent/r_hist_now)+(1-w)` + 按小时时间积分求 `T` + P75 消费情景保守值 `T_cons`；
+  异常值只按物理上限（默认 50 元/h）过滤，MAD 仅用于置信度；
+  数据不足逐级降级 blend → hist → recent → fallback；
+  非货币单位（如 kWh）读数整体拒绝。
+- `dezhi/store.py`：`readings_between()` 按时间范围取读数（解决 `history(limit=2000)`
+  在 1 分钟级采样下截断 7 天窗口的问题）。
+- `summary.repeat_context()` 新增 `cfg` 参数：按 `stats.runtime.mode` 三态工作——
+  `off` 不计算；`shadow`（默认）计算并记 INFO 日志对比、邮件仍展示旧口径；
+  `on` 邮件切到新算法 P50，新算法 fallback 时自动回退旧结果。
+- `notify.render_repeat()`：`mode=on` 时展示「约 X 小时（Y 天），保守 Z 小时」+ 估算依据。
+- 配置：`stats.runtime.*`（mode/recent_hours/history_days/...，全部有默认值，可零配置启用）。
+- `doctor` 新增 `runtime:` 自检行（mode/窗口/收缩/上下界/物理上限）。
+- `scripts/backtest_runtime.py`：新旧口径滚动回测（MAE/MAPE/bias + 耗尽子集的
+  T_p50 MAPE 与保守覆盖率），只读本地库。
+- `tests/test_runtime.py`：docs/12 §11 RT-01~RT-12、RT-14~RT-17 共 23 项
+  （RT-13 工作日/周末画像属 Phase 2）。
+
+### 修复
+
+- `DezhiService.trend()` 新增 `now` 注入参数并传入 `daily_burn`；
+  `test_trend_reports_window_and_days_left` 原先依赖真实墙钟，fixture 日期一过即失败
+  （时间炸弹），现已注入固定时钟。
+- 依赖：新增 `tzdata>=2024.1`——Windows/容器无系统 IANA 时区库时
+  `stats.timezone`（默认 Asia/Shanghai）解析失败会静默回退进程时区。
+
+### 兼容性
+
+- 3 元 repeat 触发逻辑、`days_left`/`hours_left` JSON 字段、旧邮件格式全部不变；
+  `estimate_runtime()` 保留供 report/trend 使用；
+  未配置 `stats.runtime` 时等价于 `mode: shadow`（只多一条 INFO 日志与一次本地计算）。
+
+### 测试与验收
+
+- 测试 151 → 174 passed（新增 23 项 runtime 回归 + 1 项 trend 时钟修复）。
+
+---
+
 ## [1.2.2] - 2026-12-08
 
 Token 失效主动提醒。版本号 1.2.1 → 1.2.2。
@@ -259,6 +545,6 @@ P0–P3 完成：端点锁定、配置驱动、解析固化、健壮性加固。
 
 ### 关键结论
 
-- 网关 `https://dm.delixi-electric.com`，C 端前缀 `/api/applet/**`
+- 网关 `https://dm.example-electric.com`，C 端前缀 `/api/applet/**`
 - 余额字段 `chargeTypeDetail.balance`，编码字段 `communicationCode`
 - C 端无密码登录（短信 + `wx.login` code），token 只能抓包获得且无法自动续期

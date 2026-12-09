@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+from datetime import datetime
 from typing import Any
 
 from .auth import Authenticator
@@ -107,9 +108,12 @@ class DezhiService:
         reading = self.balance(room_code=room_code)
         return build_summary(kind, self.store, reading)
 
-    def trend(self, room_code: str, days: int = 7) -> dict[str, Any]:
-        """余额趋势：日均消耗按最近 days 天估算，可用天数 = 最新余额 / 日均。"""
-        burn = self.store.daily_burn(room_code, days=days)
+    def trend(self, room_code: str, days: int = 7, now: datetime | None = None) -> dict[str, Any]:
+        """余额趋势：日均消耗按最近 days 天估算，可用天数 = 最新余额 / 日均。
+
+        ``now`` 用于测试注入固定时钟；不传时用当前时间。
+        """
+        burn = self.store.daily_burn(room_code, days=days, now=now)
         last = self.store.last(room_code)
         days_left = None
         hours_left = None

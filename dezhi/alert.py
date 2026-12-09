@@ -1,27 +1,29 @@
-"""告警策略：余额阈值（两级）+ 短时高耗 + 去重 + 静默顺延。
+"""告警策略：余额阈值（两级）+ 短时高耗 + 静默顺延。
 
 判定分两条独立链路：
 
 **余额**（`process`）
     * 预警线 `alert.threshold`（默认 10 元）→ 写 ALERT，仅日志；
     * 告警线 `alert.mail_threshold`（默认 5 元）→ 写 ALERT + 发邮件；
-    * 两级各自去重，10 元预警不会挡住 5 元告警；
-    * 同一金额只记一次（判据落 SQLite，重启仍生效）；
-    * 静默时段挂起为 `deferred`，结束后首次运行补记；夜里充值则撤销。
+    * **不做任何速率 / 数量限制**：每次读数命中阈值就记一条、发一封，
+      不看上次发了什么、金额变没变、隔了多久。
 
 **低余额高频提醒**（`process` 内前置分支）
     * 余额 ≤ `alert.repeat.threshold`（默认 3 元）时接管余额判定；
-    * 每 `interval_minutes`（默认 30 分钟）发一封邮件，不看金额是否变化；
+    * **每次读数都发一封邮件**，不再有最小间隔；
     * 默认**突破静默**，余额回升到阈值以上后恢复原两级；
     * 接管期间不再单独触发 10 元 / 5 元档，避免同一读数连发多封。
 
 **短时高耗**（`check_spike`）
     * 最近窗口（默认 1 小时）费用速率 > `alert.spike.threshold`（默认 4 元/小时）；
     * 默认**不受静默限制**——高耗可能是电器异常，属于安全告警；
-    * 冷却 `cooldown_hours`，避免连续刷屏。
+    * **无冷却**，每次判定超阈值都发。
 
 本模块只产出决策，不直接发邮件。日志行由 :meth:`AlertDecision.line` 生成，
 CLI 负责输出与投递（邮件在 `dezhi/notify.py`）。
+
+静默时段（`alert.quiet_hours`）属于**时间窗口策略**，不是发送速率 / 数量上限，
+本次改动完整保留：命中静默期仍按 `defer_in_quiet` 挂起或丢弃。
 
 状态含义：
 
@@ -32,7 +34,7 @@ ok          余额正常或未取到金额，无需告警
 sent        已发送（含静默期补记），应输出一行 ``ALERT``
 deferred    静默期命中，已挂起，输出一行 ``DEFER``
 cancelled   挂起后余额恢复，撤销，不输出 ALERT
-suppressed  命中阈值但被去重 / 最小间隔 / 冷却 / 静默丢弃拦下
+suppressed  仅剩静默时段这一种拦截原因
 ==========  ==========================================================
 """
 
@@ -40,12 +42,13 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass
-from datetime import datetime, time as dtime, timedelta
+from datetime import datetime, time as dtime
 from decimal import Decimal, InvalidOperation
 from typing import Any, Callable
 
 from .models import BalanceReading
 from .store import ReadingStore
+from . import levels as levels_mod
 
 log = logging.getLogger("dezhi.alert")
 
@@ -88,18 +91,6 @@ def parse_quiet_hours(spec: str | None) -> tuple[dtime, dtime] | None:
         return None
 
 
-def _parse_dt(value: Any) -> datetime | None:
-    if isinstance(value, datetime):
-        return value if value.tzinfo else value.astimezone()
-    if isinstance(value, str) and value:
-        try:
-            parsed = datetime.fromisoformat(value)
-        except ValueError:
-            return None
-        return parsed if parsed.tzinfo else parsed.astimezone()
-    return None
-
-
 @dataclass(frozen=True)
 class AlertDecision:
     """一次告警判定的结果，自带可打印的日志行。"""
@@ -115,6 +106,7 @@ class AlertDecision:
     kind: str = KIND_LOW
     email: bool = False
     detail: dict[str, Any] | None = None
+    level: int | None = None          # 四级预警等级（1–4），旧的两级告警为 None
 
     @property
     def notify(self) -> bool:
@@ -125,6 +117,7 @@ class AlertDecision:
         """结构化日志行，字段顺序固定，便于 grep / 验收脚本解析。"""
         verb = _VERBS.get(self.status, "SKIP")
         stamp = self.at.isoformat(timespec="seconds") if self.at else "-"
+        level_part = f" level={self.level}" if self.level is not None else ""
         if self.kind == KIND_SPIKE:
             rate = f"{self.amount:.2f}" if self.amount is not None else "-"
             gap = "-"
@@ -137,7 +130,7 @@ class AlertDecision:
             )
         amount = f"{self.amount:.2f}" if self.amount is not None else "-"
         return (
-            f"{verb} kind={self.kind} room={self.room_name or '-'} "
+            f"{verb} kind={self.kind}{level_part} room={self.room_name or '-'} "
             f"code={self.room_code or '-'} amount={amount} threshold={self.threshold:.2f} "
             f"reason={self.reason} at={stamp}"
         )
@@ -153,6 +146,12 @@ class AlertDecision:
                 f"{rate} 元/小时，超过阈值 {self.threshold:.2f} 元/小时"
             )
         amount = f"{self.amount:.2f}" if self.amount is not None else "-"
+        if self.kind == levels_mod.KIND_RECOVERED:
+            return f"【德智用电】{name} 电费已充值，余额恢复至 {amount} 元"
+        if self.level:
+            spec = levels_mod.LEVEL_BY_NUMBER.get(int(self.level))
+            title = spec.title if spec else f"电费余额预警（{self.level} 级）"
+            return f"【德智用电】{name} {title}：当前余额 {amount} 元"
         if self.kind == KIND_REPEAT:
             return (
                 f"【德智用电】{name} 余额 {amount} 元，已低于 "
@@ -172,6 +171,7 @@ class AlertDecision:
             "room_name": self.room_name,
             "at": self.at.isoformat(timespec="seconds") if self.at else None,
             "alert_id": self.alert_id,
+            "level": self.level,
             "detail": self.detail or {},
         }
 
@@ -194,17 +194,19 @@ class AlertPolicy:
         self.mail_threshold = float(section.get("mail_threshold", 5.0))
         self.quiet = parse_quiet_hours(str(section.get("quiet_hours", "") or ""))
         self.defer_in_quiet = bool(section.get("defer_in_quiet", True))
-        self.min_interval_hours = float(section.get("min_interval_hours", 6) or 0)
+        # 邮件发送已取消全部速率 / 数量上限：不再读取 min_interval_hours、
+        # repeat.interval_minutes、spike.cooldown_hours —— 配置里即使还留着这些键
+        # 也会被忽略，不会再拦截任何一次发送。
         repeat = section.get("repeat", {}) or {}
         self.repeat_enabled = bool(repeat.get("enabled", False))
         self.repeat_threshold = float(repeat.get("threshold", 3.0))
-        self.repeat_interval = float(repeat.get("interval_minutes", 30) or 0)
         self.repeat_ignore_quiet = bool(repeat.get("ignore_quiet_hours", True))
         spike = section.get("spike", {}) or {}
         self.spike_enabled = bool(spike.get("enabled", False))
         self.spike_threshold = float(spike.get("threshold", 4.0))
-        self.spike_cooldown = float(spike.get("cooldown_hours", 2) or 0)
         self.spike_ignore_quiet = bool(spike.get("ignore_quiet_hours", True))
+        # 四级预警配置（关系非法时直接抛 ConfigError，启动即失败，不带病运行）
+        self.levels = levels_mod.load_level_config(section)
 
     # ------------------------------------------------------------- 时间判定
     def in_quiet_hours(self, moment: datetime) -> bool:
@@ -226,6 +228,12 @@ class AlertPolicy:
         room = reading.room
         room_code = (room.room_code if room else "") or ""
         room_name = (room.name if room else "") or ""
+
+        # 四级预警开启时接管余额链路；旧的 10/5/3 元三级逻辑保留在 else 分支，
+        # 老配置（没有 alert.levels 段）行为完全不变。
+        if self.levels.enabled:
+            return self._process_levels(reading, at, room_code, room_name)
+
         decisions: list[AlertDecision] = []
 
         # ≤3 元时由高频提醒接管，原两级挂起项直接作废，避免补发旧提醒
@@ -284,15 +292,8 @@ class AlertPolicy:
             return AlertDecision(status="suppressed", reason="quiet_hours",
                                  amount=amount, **base)
 
-        # 只看时间间隔：金额变化不重置，也不受 min_interval_hours 约束
-        last = self.store.last_sent_alert(room_code, KIND_REPEAT)
-        if last and self.repeat_interval > 0:
-            sent_at = _parse_dt(last.get("sent_at")) or _parse_dt(last.get("created_at"))
-            if sent_at is not None and at - sent_at < timedelta(minutes=self.repeat_interval):
-                return AlertDecision(status="suppressed", reason="repeat_interval",
-                                     amount=amount, **base)
-
-        detail = {"interval_minutes": self.repeat_interval}
+        # 无速率上限：每条命中阈值的读数都发一封，不再查询上次发送时间
+        detail = {"unlimited": True}
         alert_id = self.store.add_alert(
             room_code, amount, status="sent", reason="repeat_low",
             kind=KIND_REPEAT, detail=detail, created_at=at, sent_at=at,
@@ -380,18 +381,7 @@ class AlertPolicy:
                                  amount=amount, **base)
 
         base["threshold"] = limit
-        # 去重：同一级别、同一金额只记一次，跨进程重启依然生效
-        last = self.store.last_sent_alert(room_code, kind)
-        if last and self._same_amount(last.get("amount"), amount):
-            return AlertDecision(status="suppressed", reason="same_amount",
-                                 amount=amount, kind=kind, **base)
-
-        # 最小间隔：金额变了也不许刷屏（按级别独立计算）
-        if last and self.min_interval_hours > 0:
-            sent_at = _parse_dt(last.get("sent_at")) or _parse_dt(last.get("created_at"))
-            if sent_at is not None and at - sent_at < timedelta(hours=self.min_interval_hours):
-                return AlertDecision(status="suppressed", reason="min_interval",
-                                     amount=amount, kind=kind, **base)
+        # 无去重、无最小间隔：金额变没变、隔了多久都不影响本次发送
 
         # 静默时段：挂起或直接丢弃
         if self.in_quiet_hours(at):
@@ -419,6 +409,142 @@ class AlertPolicy:
                              kind=kind, email=(kind == KIND_CRITICAL),
                              alert_id=alert_id, **base)
 
+    # ------------------------------------------------------------- 四级预警
+    def _process_levels(
+        self,
+        reading: BalanceReading,
+        at: datetime,
+        room_code: str,
+        room_name: str,
+    ) -> list[AlertDecision]:
+        """四级余额预警：命中即发，恢复单独通知。
+
+        状态机（``last`` = 该房间已通知等级，None 表示从未通知，0 表示已发过恢复）：
+
+        ==============  ==================  ================================
+        当前 vs last    动作                原因
+        ==============  ==================  ================================
+        无命中 / last 空  ok                  从未告警，或已恢复正常
+        无命中 / last>0  holding_level       回升但未到恢复线，保持原等级
+        无命中 / 到恢复线 sent(recovered)     充值确认，重置状态
+        命中任意等级      sent(level_N)       **无同级 / 降级抑制，无重复间隔**
+        ==============  ==================  ================================
+
+        已取消的发送上限：同级不再抑制、降级不再抑制、``repeat_interval_minutes``
+        不再参与判定。命中哪个等级就发哪个等级，状态仍照常落库，供恢复判定使用。
+        """
+        conf = self.levels
+        amount = reading.amount
+        base = dict(room_code=room_code, room_name=room_name, at=at)
+
+        if amount is None:
+            return [AlertDecision(status="ok", reason="no_amount", amount=None, **base)]
+        if not room_code:
+            return [AlertDecision(status="ok", reason="no_room", amount=amount, **base)]
+
+        hit = conf.hit(amount)
+        last = levels_mod.notified_level(self.store, room_code)
+
+        if hit is None:
+            return [self._evaluate_recovery(amount, last, at, room_code, room_name)]
+
+        threshold = conf.threshold_of(hit.level)
+        level_base = dict(
+            amount=amount, kind=hit.kind, level=hit.level, threshold=float(threshold), **base
+        )
+
+        if self.in_quiet_hours(at) and not conf.ignore_quiet_hours:
+            return [AlertDecision(status="suppressed", reason="quiet_hours", **level_base)]
+
+        if last is not None and last > 0 and hit.level > last:
+            reason = "level_upgrade"
+        elif last is not None and last > 0 and hit.level == last:
+            reason = "level_repeat"
+        elif last is not None and last > 0:
+            reason = "level_downgrade"
+        else:
+            reason = f"level_{hit.level}"
+        return [self._send_level(
+            amount, hit, threshold, at, room_code, room_name, reason=reason, previous=last,
+        )]
+
+    def _send_level(
+        self,
+        amount,
+        hit: levels_mod.LevelSpec,
+        threshold,
+        at: datetime,
+        room_code: str,
+        room_name: str,
+        *,
+        reason: str,
+        previous: int | None,
+    ) -> AlertDecision:
+        detail = {
+            "level": hit.level,
+            "level_key": hit.key,
+            "level_name": hit.name,
+            "threshold": str(threshold),
+            "previous_level": previous,
+            "escalated": bool(previous and previous > 0 and hit.level > previous),
+        }
+        alert_id = self.store.add_alert(
+            room_code, amount, status="sent", reason=reason,
+            kind=hit.kind, detail=detail, created_at=at, sent_at=at,
+        )
+        levels_mod.set_notified_level(self.store, room_code, hit.level, now=at)
+        return AlertDecision(
+            status="sent", reason=reason, amount=amount, threshold=float(threshold),
+            room_code=room_code, room_name=room_name, at=at, alert_id=alert_id,
+            kind=hit.kind, email=True, detail=detail, level=hit.level,
+        )
+
+    def _evaluate_recovery(
+        self,
+        amount,
+        last: int | None,
+        at: datetime,
+        room_code: str,
+        room_name: str,
+    ) -> AlertDecision:
+        """余额回到 1 级阈值以上后的收尾：确认充值 / 保持状态 / 静默重置。"""
+        conf = self.levels
+        base = dict(room_code=room_code, room_name=room_name, at=at, amount=amount)
+
+        if last is None or last == 0:
+            return AlertDecision(status="ok", reason="above_threshold", **base)
+
+        # 回升但没到恢复线（如 0.8 → 1.5）：保持原等级，既不降级也不重发
+        if amount < conf.recovery_threshold:
+            return AlertDecision(
+                status="ok", reason="holding_level",
+                kind=levels_mod.kind_for(last), level=last,
+                threshold=float(conf.threshold_of(last)), **base,
+            )
+
+        if self.in_quiet_hours(at) and not conf.ignore_quiet_hours:
+            return AlertDecision(status="suppressed", reason="quiet_hours", **base)
+
+        detail = {
+            "previous_level": last,
+            "recovery_threshold": str(conf.recovery_threshold),
+        }
+        if not conf.recovery_enabled:
+            # 关掉恢复通知也要重置状态，否则充值后永久哑火
+            levels_mod.set_notified_level(self.store, room_code, 0, now=at)
+            return AlertDecision(status="ok", reason="recovered_silent", detail=detail, **base)
+
+        alert_id = self.store.add_alert(
+            room_code, amount, status="sent", reason="recharged",
+            kind=levels_mod.KIND_RECOVERED, detail=detail, created_at=at, sent_at=at,
+        )
+        levels_mod.set_notified_level(self.store, room_code, 0, now=at)
+        return AlertDecision(
+            status="sent", reason="recharged", threshold=float(conf.recovery_threshold),
+            room_code=room_code, room_name=room_name, at=at, alert_id=alert_id,
+            kind=levels_mod.KIND_RECOVERED, email=True, detail=detail, level=0,
+        )
+
     # ------------------------------------------------------------- 短时高耗
     def check_spike(self, reading: BalanceReading, rate) -> AlertDecision | None:
         """最近窗口的费用速率超过阈值时告警。rate 为 stats.HourlyRate。"""
@@ -439,13 +565,7 @@ class AlertPolicy:
             return AlertDecision(status="suppressed", reason="quiet_hours",
                                  amount=rate.rate, **base)
 
-        last = self.store.last_sent_alert(room_code, KIND_SPIKE)
-        if last and self.spike_cooldown > 0:
-            sent_at = _parse_dt(last.get("sent_at")) or _parse_dt(last.get("created_at"))
-            if sent_at is not None and at - sent_at < timedelta(hours=self.spike_cooldown):
-                return AlertDecision(status="suppressed", reason="cooldown",
-                                     amount=rate.rate, **base)
-
+        # 无冷却：每次超阈值都发，不再查询上次发送时间
         alert_id = self.store.add_alert(
             room_code, rate.rate, status="sent", reason="hourly_spike",
             kind=KIND_SPIKE, detail=rate.as_dict(), created_at=at, sent_at=at,

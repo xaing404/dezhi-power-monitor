@@ -26,22 +26,28 @@ from typing import Any
 
 import requests
 
-from dezhi import AlertDecision, AlertPolicy, DezhiService, EmailNotifier, load_config
+from dezhi import AlertDecision, AlertPolicy, DezhiService, EmailNotifier, load_config, to_decimal
+from dezhi import levels as levels_mod
 from dezhi import summary as summary_mod
 from dezhi.alert import KIND_REPEAT, KIND_SPIKE
 from dezhi.client import dump, redact
-from dezhi.errors import AuthError, DezhiError, NotifyError
+from dezhi.digest import build_digest
+from dezhi.errors import AuthError, ConfigError, DezhiError, NotifyError
+from dezhi.models import BalanceReading, Room
 from dezhi.notify import (
     render_alert,
     render_auth_failure,
     render_daily_summary,
+    render_level_alert,
     render_repeat,
     render_report,
     render_spike,
     render_weekly_summary,
 )
+from dezhi import runtime as runtime_mod
 from dezhi.probe import PRESETS, probe_many, summarize
 from dezhi.stats import build_report, format_trend, hourly_rate
+from dezhi.store import parse_ts
 
 LOG_FORMAT = "%(asctime)s %(levelname)-7s %(name)s | %(message)s"
 
@@ -86,6 +92,42 @@ def push(cfg: dict[str, Any], text: str) -> None:
         logging.warning("webhook failed: %s", exc)
 
 
+def _send_level_email(
+    cfg: dict[str, Any],
+    decision: AlertDecision,
+    notifier: EmailNotifier,
+    reading,
+    store,
+) -> bool:
+    """四级预警邮件：统计 + 图表 + 卡片模板；任何增强步骤失败都退回文字邮件。"""
+    level = None
+    threshold = None
+    if decision.level:
+        level = levels_mod.LEVEL_BY_NUMBER.get(int(decision.level))
+        if level is not None:
+            threshold = levels_mod.load_level_config(cfg.get("alert")).threshold_of(level.level)
+    elif decision.kind == levels_mod.KIND_RECOVERED:
+        threshold = levels_mod.load_level_config(cfg.get("alert")).recovery_threshold
+
+    try:
+        digest = build_digest(
+            cfg, store, reading, level=level, threshold=threshold,
+            now=reading.fetched_at,
+        )
+        subject, body, html, images = render_level_alert(reading, cfg, decision, digest)
+        notifier.send(subject, body, html, images=images)
+        return True
+    except NotifyError:
+        raise
+    except Exception as exc:  # noqa: BLE001 - 统计/绘图异常不能阻断预警
+        logging.error("预警增强内容生成失败，退回纯文字邮件：%s", exc)
+        subject, body, html = render_alert(
+            reading, cfg, level="critical", days_left=None, hours_left=None,
+        )
+        notifier.send(subject, body, html)
+        return True
+
+
 def deliver_email(
     cfg: dict[str, Any],
     decision: AlertDecision,
@@ -95,6 +137,7 @@ def deliver_email(
     days_left: float | None = None,
     hours_left: float | None = None,
     context: dict[str, Any] | None = None,
+    store=None,
 ) -> None:
     """按决策发邮件；未配置或发送失败只记日志，不打断主流程。"""
     if not decision.email:
@@ -104,18 +147,37 @@ def deliver_email(
         logging.warning("邮件未发送：%s", why)
         return
     try:
-        if decision.kind == KIND_SPIKE and rate is not None:
+        if decision.level is not None or decision.kind == levels_mod.KIND_RECOVERED:
+            if store is None:
+                raise RuntimeError("缺少 store，无法生成统计与图表")
+            _send_level_email(cfg, decision, notifier, reading, store)
+        elif decision.kind == KIND_SPIKE and rate is not None:
             subject, body, html = render_spike(reading, cfg, rate)
+            notifier.send(subject, body, html)
         elif decision.kind == KIND_REPEAT:
-            subject, body, html = render_repeat(reading, cfg, **(context or {}))
+            # context 自带 days_left/hours_left 时以它为准（与邮件里的日均同源）；
+            # context 给不出数（None）时用 unify_runtime_caliber 的兜底值补位，
+            # 不能让模板收不到 —— 那会让「预计可用」整行消失。
+            payload: dict[str, Any] = dict(context or {})
+            if payload.get("days_left") is None:
+                payload["days_left"] = days_left
+            if payload.get("hours_left") is None:
+                payload["hours_left"] = hours_left
+            subject, body, html = render_repeat(reading, cfg, **payload)
+            notifier.send(subject, body, html)
         else:
             subject, body, html = render_alert(
                 reading, cfg, level="critical", rate=rate,
                 days_left=days_left, hours_left=hours_left,
             )
-        notifier.send(subject, body, html)
+            notifier.send(subject, body, html)
     except NotifyError as exc:
         logging.error("邮件发送失败：%s", exc)
+        if store is not None and decision.alert_id:
+            store.meta_set(
+                f"alert:last_error:{decision.alert_id}",
+                f"{datetime.now().astimezone():%Y-%m-%dT%H:%M:%S} {exc}",
+            )
 
 
 def emit_alerts(
@@ -128,6 +190,7 @@ def emit_alerts(
     days_left: float | None = None,
     hours_left: float | None = None,
     context: dict[str, Any] | None = None,
+    store=None,
 ) -> None:
     """把策略决策落到本地日志，并按需发邮件 / webhook。
 
@@ -140,15 +203,15 @@ def emit_alerts(
             print("\n⚠ " + decision.message())
             print(decision.line())
             logging.info(
-                "告警已记录 id=%s kind=%s code=%s amount=%s reason=%s",
-                decision.alert_id, decision.kind, decision.room_code,
+                "告警已记录 id=%s kind=%s level=%s code=%s amount=%s reason=%s",
+                decision.alert_id, decision.kind, decision.level, decision.room_code,
                 decision.amount, decision.reason,
             )
             push(cfg, decision.message())
             if reading is not None:
                 deliver_email(cfg, decision, notifier, reading, rate=rate,
                               days_left=days_left, hours_left=hours_left,
-                              context=context)
+                              context=context, store=store)
         elif decision.status == "deferred":
             print(decision.line())
         elif decision.status == "cancelled":
@@ -168,7 +231,11 @@ def notify_auth_failure(
     *,
     now: datetime | None = None,
 ) -> str:
-    """Token 失效提醒：邮件 + webhook，按 alert.auth_failure 配置去重。
+    """Token 失效提醒：邮件 + webhook。
+
+    已取消发送上限：每次 token 失效都立即发一封，不再按
+    ``alert.auth_failure.min_interval_hours`` 节流。``AUTH_FAILURE_KEY``
+    仍会写入，仅作为「最近一次提醒时间」的留痕，不再参与拦截。
 
     返回可直接打印的一行中文状态，便于 watch 日志排查。
     """
@@ -177,16 +244,6 @@ def notify_auth_failure(
         return "Token 失效提醒已关闭（alert.auth_failure.enabled=false）"
 
     now = now or datetime.now().astimezone()
-    interval = max(0.0, float(conf.get("min_interval_hours", 6) or 0))
-    last_raw = svc.store.meta_get(AUTH_FAILURE_KEY)
-    try:
-        last_at = float(last_raw) if last_raw else None
-    except (TypeError, ValueError):
-        last_at = None
-    if last_at is not None and interval > 0:
-        elapsed = (now.timestamp() - last_at) / 3600.0
-        if elapsed < interval:
-            return f"Token 失效提醒已发送过，约 {interval - elapsed:.1f} 小时后再次提醒"
 
     ready, why = notifier.readiness()
     email_sent = False
@@ -261,6 +318,28 @@ def runtime_for(
     return summary_mod.estimate_runtime(reading.amount, burn)
 
 
+def unify_runtime_caliber(
+    context: dict | None,
+    fallback: tuple[float | None, float | None],
+) -> tuple[float | None, float | None]:
+    """同一轮告警里统一「预计可用」口径（docs/14 §P1-3）。
+
+    ``repeat_context()`` 的 ``days_left/hours_left`` 与同一封邮件的日均同源
+    （都来自 ``window_usage``），而 ``runtime_for()`` 走 ``daily_burn`` 净额斜率
+    （口径 A）。同一轮里两套口径会让读者反推出矛盾的可用时长 ——
+    实测 126h 覆盖、真实 4.00 元/天、余额 20 元时，日均行 3.00 × 5.0 天 = 15.0 ≠ 20.0。
+
+    优先用 ``context``（与日均同源）；``context`` 缺失或给不出数时保留旧口径，
+    不得让邮件完全没有「预计可用」。
+    """
+    if context:
+        days = context.get("days_left")
+        hours = context.get("hours_left")
+        if days is not None or hours is not None:
+            return days, hours
+    return fallback
+
+
 def _token_age_hours(cached: dict[str, Any]) -> float | None:
     try:
         return max(0.0, (time.time() - float(cached.get("saved_at", 0))) / 3600.0)
@@ -304,15 +383,22 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     print(f"mail_threshold: {alert_cfg.get('mail_threshold')} 元（告警，发邮件）")
     print(f"quiet_hours  : {alert_cfg.get('quiet_hours') or '(不静默)'}")
     print(f"defer        : {alert_cfg.get('defer_in_quiet')}")
-    print(f"min_interval : {alert_cfg.get('min_interval_hours')}h")
+    print("rate_limit   : 已取消（邮件发送数量不受任何上限约束）")
     print(f"spike        : {'on' if spike.get('enabled') else 'off'} "
           f"{spike.get('threshold')} 元/小时，窗口 {spike.get('window_minutes')} 分钟，"
           f"静默{'不生效' if spike.get('ignore_quiet_hours') else '生效'}")
     repeat = alert_cfg.get("repeat", {}) or {}
     print(f"repeat       : {'on' if repeat.get('enabled', True) else 'off'} "
-          f"{float(repeat.get('threshold', 3.0)):.2f} 元 / "
-          f"{float(repeat.get('interval_minutes', 30) or 30):.0f} 分钟，"
+          f"{float(repeat.get('threshold', 3.0)):.2f} 元 / 每次命中即发，"
           f"静默{'不生效' if repeat.get('ignore_quiet_hours', True) else '生效'}")
+    try:
+        lv = levels_mod.load_level_config(alert_cfg)
+        print(f"levels       : {'on' if lv.enabled else 'off'} "
+              f"1级≤{lv.threshold_of(1)} 2级≤{lv.threshold_of(2)} "
+              f"3级≤{lv.threshold_of(3)} 4级≤{lv.threshold_of(4)} 元；"
+              f"恢复线 {lv.recovery_threshold} 元；命中即发（无同级抑制）")
+    except ConfigError as exc:
+        print(f"levels       : 配置非法 - {exc}")
     watch_cfg = cfg.get("watch", {}) or {}
     print(f"watch        : 正常 {watch_cfg.get('interval_minutes', 60)} 分钟，"
           f"低余额 {watch_cfg.get('low_interval_minutes', 30)} 分钟")
@@ -326,9 +412,13 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     except (TypeError, ValueError):
         weekday = "-"
     print(f"daily        : {'on' if daily.get('enabled') else 'off'} "
-          f"{daily.get('at') or '-'}（按天去重）")
+          f"{daily.get('at') or '-'}（到点后每次轮询都发）")
     print(f"weekly       : {'on' if weekly.get('enabled') else 'off'} "
-          f"周{weekday} {weekly.get('at') or '-'}（按 ISO 周去重）")
+          f"周{weekday} {weekly.get('at') or '-'}（到点后每次轮询都发）")
+    rt = runtime_mod.settings(cfg)
+    print(f"runtime      : mode={rt['mode']} recent={rt['recent_hours']:.0f}h "
+          f"history={rt['history_days']:.0f}d k={rt['shrink_k']:.0f} "
+          f"scale=[{rt['scale_min']},{rt['scale_max']}] max_rate={rt['max_rate']:.0f}元/h")
     print()
     print("== 通知通道 ==")
     notifier = svc.notifier
@@ -385,14 +475,19 @@ def cmd_balance(args: argparse.Namespace) -> int:
     decisions, rate = check_reading(svc, cfg, policy, reading)
     repeat_sent = any(d.kind == KIND_REPEAT and d.status == "sent" for d in decisions)
     context = (
-        summary_mod.repeat_context(svc.store, reading, unit_price=reading.unit_price)
+        summary_mod.repeat_context(
+            svc.store, reading, unit_price=reading.unit_price, cfg=cfg,
+        )
         if repeat_sent else None
     )
-    days_left, hours_left = runtime_for(svc, reading)
+    days_left, hours_left = unify_runtime_caliber(
+        context, runtime_for(svc, reading),
+    )
     emit_alerts(
         cfg, decisions,
         notifier=svc.notifier, reading=reading, rate=rate,
         days_left=days_left, hours_left=hours_left, context=context,
+        store=svc.store,
     )
     return 0
 
@@ -480,6 +575,10 @@ def cmd_notify_test(args: argparse.Namespace) -> int:
     # 测试邮件是唯一显示完整收发地址的地方，方便确认新增收件人
     print(f"发件账号    : {notifier.username}")
     print(f"收件人      : {', '.join(notifier.recipients)}")
+
+    if getattr(args, "chart", False):
+        return _notify_test_chart(cfg, notifier)
+
     subject = "邮件通道自检"
     body = (
         "这是一封测试邮件，收到即说明 SMTP 配置正确。\n\n"
@@ -493,6 +592,49 @@ def cmd_notify_test(args: argparse.Namespace) -> int:
         print(f"发送失败    : {exc}")
         return 1
     print("已发送      : 请检查收件箱（含垃圾邮件）")
+    return 0
+
+
+def _notify_test_chart(cfg: dict[str, Any], notifier: EmailNotifier) -> int:
+    """用库里最后一条读数渲染一封 1 级预警示例，验证模板与图表（不查询网关）。"""
+    svc = DezhiService(cfg)
+    room_code = cfg["room"].get("code") or ""
+    row = svc.store.last(room_code) if room_code else None
+    if not row or row.get("amount") in (None, ""):
+        print("无可用读数    : 先跑一次 balance，或用 --room 指定有数据的房间")
+        return 2
+
+    amount = to_decimal(row.get("amount"))
+    room = Room(
+        room_code=row.get("room_code") or room_code,
+        name=row.get("room_name") or cfg["room"].get("name"),
+        device_id=cfg["room"].get("device_id"),
+    )
+    price = to_decimal(cfg.get("stats", {}).get("unit_price"))
+    reading = BalanceReading(
+        amount=amount,
+        room=room,
+        fetched_at=parse_ts(row.get("fetched_at")) or datetime.now().astimezone(),
+        unit_price=price,
+    )
+    spec = levels_mod.LEVEL_BY_NUMBER[1]
+    decision = AlertDecision(
+        status="sent", reason="notify_test", amount=amount,
+        threshold=3.0, room_code=room.room_code or "",
+        room_name=room.name or "", at=reading.fetched_at,
+        kind=spec.kind, email=True, level=spec.level,
+    )
+    digest = build_digest(cfg, svc.store, reading, level=spec,
+                          threshold=to_decimal(3.0), now=reading.fetched_at)
+    subject, body, html, images = render_level_alert(reading, cfg, decision, digest)
+    print(f"图表        : {len(images)} 张"
+          + (f"（失败：{digest.get('chart_error')}）" if digest.get("chart_error") else ""))
+    try:
+        notifier.send(subject, body, html, images=images)
+    except NotifyError as exc:
+        print(f"发送失败    : {exc}")
+        return 1
+    print("已发送      : 示例预警邮件（1 级），请检查排版与图表")
     return 0
 
 
@@ -597,6 +739,19 @@ def _maybe_summaries(svc: DezhiService, cfg: dict[str, Any], reading) -> None:
             logging.warning("%s 汇总发送失败：%s", kind, exc)
 
 
+def _last_known_amount(store, room_code: str) -> float | None:
+    """库里最后一条读数的余额；查询失败时用它决定下一轮轮询间隔。"""
+    if not room_code:
+        return None
+    row = store.last(room_code)
+    if not row:
+        return None
+    try:
+        return float(row.get("amount"))
+    except (TypeError, ValueError):
+        return None
+
+
 def cmd_watch(args: argparse.Namespace) -> int:
     cfg = load_config(args.config)
     if args.threshold is not None:
@@ -625,13 +780,22 @@ def cmd_watch(args: argparse.Namespace) -> int:
     low = min(low, normal)          # 正常间隔更短时，不退化成更慢
     repeat = cfg["alert"].get("repeat", {}) or {}
     repeat_threshold = float(repeat.get("threshold", 3.0))
+    # 四级预警开启时，低余额档位以 1 级阈值为准，轮询加速才跟得上
+    if policy.levels.enabled:
+        repeat_threshold = float(policy.levels.threshold_of(1))
     room_code = args.room or cfg["room"].get("code") or ""
     print(
         f"开始监控 room={room_code or '-'} interval={normal}s low={low}s "
         f"warn={policy.threshold} mail={policy.mail_threshold} "
-        f"spike={policy.spike_threshold}/h repeat={repeat_threshold:.2f}元/"
-        f"{float(repeat.get('interval_minutes', 30) or 30):.0f}m "
-        f"quiet={cfg['alert'].get('quiet_hours') or 'off'} db={svc.store.path}"
+        f"spike={policy.spike_threshold}/h "
+        + (
+            f"levels=on(≤{policy.levels.threshold_of(1)}/"
+            f"{policy.levels.threshold_of(2)}/{policy.levels.threshold_of(3)}/"
+            f"{policy.levels.threshold_of(4)}) "
+            if policy.levels.enabled else
+            f"repeat={repeat_threshold:.2f}元/每次命中即发 "
+        )
+        + f"quiet={cfg['alert'].get('quiet_hours') or 'off'} db={svc.store.path}"
     )
     ready, why = notifier.readiness()
     print(f"邮件通道：{'就绪' if ready else '未就绪 - ' + why}  {notifier.mask()}")
@@ -648,14 +812,17 @@ def cmd_watch(args: argparse.Namespace) -> int:
             )
             context = (
                 summary_mod.repeat_context(
-                    svc.store, reading, unit_price=reading.unit_price
+                    svc.store, reading, unit_price=reading.unit_price, cfg=cfg,
                 )
                 if repeat_sent else None
             )
-            days_left, hours_left = runtime_for(svc, reading)
+            days_left, hours_left = unify_runtime_caliber(
+                context, runtime_for(svc, reading),
+            )
             emit_alerts(
                 cfg, decisions, notifier=notifier, reading=reading, rate=rate,
                 days_left=days_left, hours_left=hours_left, context=context,
+                store=svc.store,
             )
             _maybe_summaries(svc, cfg, reading)
         except AuthError as exc:
@@ -668,8 +835,12 @@ def cmd_watch(args: argparse.Namespace) -> int:
             return 0
 
         interval = normal
-        if (reading is not None and reading.amount is not None
-                and float(reading.amount) <= repeat_threshold):
+        # 查询失败时 reading 为 None：沿用库里最后一条读数的余额判断快慢档，
+        # 不能因为一次网络抖动就退化成 normal（60 分钟），那会把断档直接翻倍。
+        amount = reading.amount if reading is not None else _last_known_amount(
+            svc.store, room_code
+        )
+        if amount is not None and float(amount) <= repeat_threshold:
             interval = low
         now = reading.fetched_at if reading is not None else datetime.now().astimezone()
         wake = summary_mod.next_summary_wake(cfg, now)
@@ -735,9 +906,10 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--days", type=int, default=90, help="保留天数，默认 90")
     sp.set_defaults(func=cmd_maintenance)
 
-    sub.add_parser("notify-test", help="发一封测试邮件验证 SMTP").set_defaults(
-        func=cmd_notify_test
-    )
+    sp = sub.add_parser("notify-test", help="发一封测试邮件验证 SMTP")
+    sp.add_argument("--chart", action="store_true",
+                    help="用库里最后一条读数渲染四级预警示例（含两张图表）")
+    sp.set_defaults(func=cmd_notify_test)
 
     sp = sub.add_parser("probe", help="探测候选端点")
     sp.add_argument("--file", help="额外候选路径清单（每行一个）")

@@ -1,6 +1,10 @@
 # 核心依赖
 requests>=2.31
 PyYAML>=6.0
+tzdata>=2024.1  # zoneinfo 时区库：Windows/容器无系统 IANA 库时必须（stats.timezone）
+
+# 邮件图表（可选）：缺失时邮件自动降级为纯文字，不影响余额预警
+matplotlib>=3.8
 
 # 可选：解包 PC 微信小程序包（recon/wxapkg_unpack.py）
 pycryptodome>=3.20

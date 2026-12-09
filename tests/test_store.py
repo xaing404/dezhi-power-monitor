@@ -73,7 +73,7 @@ def test_trend_reports_window_and_days_left(tmp_path):
     svc.store.save(reading("15.00", NOW - timedelta(days=6)))
     svc.store.save(reading("9.00", NOW))
 
-    out = svc.trend(CODE, days=7)
+    out = svc.trend(CODE, days=7, now=NOW)
     assert out["window_days"] == 7
     assert out["days_left"] == 9.0, out
     assert out["hours_left"] == 216.0, out

@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
     构建「内置本机配置」的私有 Docker 镜像，并导出为可离线分发的 tar。
 
@@ -30,7 +30,7 @@
     .\scripts\build-private-image.ps1 -Platform linux/arm64 -PipIndexUrl https://pypi.tuna.tsinghua.edu.cn/simple
 #>
 param(
-    [string]$Tag = "dezhi-electricity:1.2.2-private",
+    [string]$Tag = "dezhi-electricity:1.5.0-private",
     [string]$OutputDir = "dist",
     [string]$Platform = "",
     [string]$PipIndexUrl = "",
@@ -47,6 +47,28 @@ function Write-Utf8NoBom {
     param([string]$Path, [string[]]$Lines)
     $utf8 = New-Object System.Text.UTF8Encoding($false)
     [System.IO.File]::WriteAllLines($Path, $Lines, $utf8)
+}
+
+# docker 把进度写到 stderr；Windows PowerShell 5.1 在 $ErrorActionPreference="Stop" 下
+# 会把第一行 stderr 当 NativeCommandError 抛出，脚本直接中断（镜像其实还在后台构建完）。
+# 统一走这个包装：局部把 EAP 调回 Continue，只按 $LASTEXITCODE 判成败。
+function Invoke-Native {
+    param([string]$FilePath, [string[]]$Arguments, [switch]$Capture)
+    $previous = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        if ($Capture) {
+            $output = & $FilePath @Arguments 2>&1
+            return [pscustomobject]@{
+                Code   = $LASTEXITCODE
+                Output = (($output | Out-String) -replace "`r`n", "`n").Trim()
+            }
+        }
+        & $FilePath @Arguments 2>&1 | ForEach-Object { Write-Host $_ }
+        return [pscustomobject]@{ Code = $LASTEXITCODE; Output = "" }
+    } finally {
+        $ErrorActionPreference = $previous
+    }
 }
 
 # ---------------------------------------------------------------- 1. 静态校验
@@ -85,11 +107,16 @@ Copy-Item -LiteralPath "Dockerfile.private" -Destination (Join-Path $staging "Do
 Copy-Item -LiteralPath "dezhi" -Destination $staging -Recurse
 
 $stagedPkg = Join-Path $staging "dezhi"
-Get-ChildItem -LiteralPath $stagedPkg -Recurse -Force -Directory -Filter "__pycache__" -ErrorAction SilentlyContinue |
-    Remove-Item -Recurse -Force
-Get-ChildItem -LiteralPath $stagedPkg -Recurse -Force -File -ErrorAction SilentlyContinue |
-    Where-Object { $_.Extension -eq ".pyc" } |
-    Remove-Item -Force
+# PowerShell 5.1 下 DirectoryInfo 管道直连 Remove-Item 可能绑定失败，用显式路径循环
+$pycacheDirs = @(Get-ChildItem -LiteralPath $stagedPkg -Recurse -Force -Directory -Filter "__pycache__" -ErrorAction SilentlyContinue)
+foreach ($d in $pycacheDirs) {
+    Remove-Item -LiteralPath $d.FullName -Recurse -Force -ErrorAction SilentlyContinue
+}
+$pycFiles = @(Get-ChildItem -LiteralPath $stagedPkg -Recurse -Force -File -ErrorAction SilentlyContinue |
+    Where-Object { $_.Extension -eq ".pyc" })
+foreach ($f in $pycFiles) {
+    Remove-Item -LiteralPath $f.FullName -Force -ErrorAction SilentlyContinue
+}
 Write-Host "[2/6] 构建上下文已生成：$staging（白名单：cli.py / dezhi/ / requirements.txt / config.yaml / .env）"
 
 # ---------------------------------------------------------------- 3. 可选内置 token
@@ -129,8 +156,14 @@ print(token)
 '@
             Write-Utf8NoBom -Path $helper -Lines ($code -split "`r?`n")
             try {
-                $token = (& $pythonExe $helper 2>$null | Select-Object -First 1)
-                if ($token) { $token = $token.Trim() }
+                # 必须走 Invoke-Native：PowerShell 5.1 在 $ErrorActionPreference="Stop" 下
+                # 会把 python 写到 stderr 的任意一行当 NativeCommandError 抛出，
+                # 于是「DPAPI 解不出 → sys.exit(3)」这种正常分支也会中断整个构建。
+                $res = Invoke-Native $pythonExe @($helper) -Capture
+                if ($res.Code -eq 0) {
+                    $token = ($res.Output -split "`n" | Select-Object -First 1)
+                    if ($token) { $token = $token.Trim() }
+                }
             } finally {
                 Remove-Item -LiteralPath $helper -Force -ErrorAction SilentlyContinue
             }
@@ -169,17 +202,17 @@ if ($NoCache) { $buildArgs += "--no-cache" }
 $buildArgs += $staging
 
 Write-Host "[4/6] docker $($buildArgs -join ' ')"
-& $docker @buildArgs
-if ($LASTEXITCODE -ne 0) {
-    throw "docker build 失败（exit $LASTEXITCODE）。构建上下文保留在 $staging 供排查。"
+$build = Invoke-Native $docker $buildArgs
+if ($build.Code -ne 0) {
+    throw "docker build 失败（exit $($build.Code)）。构建上下文保留在 $staging 供排查。"
 }
 
 # 启动自检：只跑 --help，不访问网络、不落库。
 # 交叉架构（如 amd64 机器构建 arm64 镜像）可能因缺少模拟器失败，故只告警不阻断导出。
-$smokeOutput = & $docker run --rm $Tag --help 2>&1
-if ($LASTEXITCODE -ne 0) {
-    Write-Warning "[5/6] 启动自检未通过（exit $LASTEXITCODE），常见原因是目标架构与当前机器不一致："
-    Write-Warning ($smokeOutput | Out-String).Trim()
+$smoke = Invoke-Native $docker @("run", "--rm", $Tag, "--help") -Capture
+if ($smoke.Code -ne 0) {
+    Write-Warning "[5/6] 启动自检未通过（exit $($smoke.Code)），常见原因是目标架构与当前机器不一致："
+    Write-Warning $smoke.Output
 } else {
     Write-Host "[5/6] 启动自检通过：docker run --rm $Tag --help"
 }
@@ -189,8 +222,8 @@ $tarName = (($Tag -replace '[:/\\]', '-') + ".tar")
 $tarPath = Join-Path $outputPath $tarName
 if (Test-Path -LiteralPath $tarPath) { Remove-Item -LiteralPath $tarPath -Force }
 Write-Host "[6/6] docker save -o $tarPath $Tag"
-& $docker save -o $tarPath $Tag
-if ($LASTEXITCODE -ne 0) { throw "docker save 失败（exit $LASTEXITCODE）" }
+$save = Invoke-Native $docker @("save", "-o", $tarPath, $Tag)
+if ($save.Code -ne 0) { throw "docker save 失败（exit $($save.Code)）" }
 
 $hash = (Get-FileHash -LiteralPath $tarPath -Algorithm SHA256).Hash.ToLower()
 $hashFile = "$tarPath.sha256"

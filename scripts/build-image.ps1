@@ -1,9 +1,9 @@
-# 构建德智用电监控镜像。本机无 Docker 时不要执行，文件交付即可。
+﻿# 构建德智用电监控镜像。本机无 Docker 时不要执行，文件交付即可。
 #
 #   .\scripts\build-image.ps1
 #   .\scripts\build-image.ps1 -Tag dezhi-electricity:dev -NoCache
 param(
-    [string]$Tag = "dezhi-electricity:1.2.2",
+    [string]$Tag = "dezhi-electricity:1.4.0",
     [switch]$NoCache
 )
 

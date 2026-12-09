@@ -19,9 +19,10 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import date, datetime, time as dtime, timedelta, tzinfo
 from decimal import Decimal, InvalidOperation
 from typing import Any
+from zoneinfo import ZoneInfo
 
 from .balance import to_decimal
 from .store import ReadingStore, parse_ts
@@ -30,6 +31,23 @@ from .summary import estimate_runtime, format_runtime
 log = logging.getLogger("dezhi.stats")
 
 UNIT_PRICE_KEY = "unit_price"
+
+# 单日统计允许的最大相邻读数间隔：超过就视为采集断档，当天不计入「充分」。
+DEFAULT_MAX_GAP_MINUTES = 180.0
+# 历史完整日要求的最低覆盖率（24h × 75% = 18h）
+DAY_COVERAGE_RATIO = 0.75
+# 今日参与日均计算的最低已过时长：不足 8 小时会明显低估日均
+TODAY_MIN_HOURS_FOR_AVG = 8.0
+
+
+def timezone_of(cfg: dict[str, Any] | None) -> tzinfo:
+    """``stats.timezone`` -> tzinfo；非法值退回本机时区，不让统计直接崩掉。"""
+    name = str(((cfg or {}).get("stats", {}) or {}).get("timezone") or "Asia/Shanghai")
+    try:
+        return ZoneInfo(name)
+    except Exception:  # noqa: BLE001 - 时区库缺失时退化为本机时区
+        log.warning("stats.timezone=%r 不可用，退回本机时区", name)
+        return datetime.now().astimezone().tzinfo or ZoneInfo("UTC")
 
 
 @dataclass(frozen=True)
@@ -187,6 +205,174 @@ def hourly_rate(
 
     rate = delta / (Decimal(str(gap_minutes)) / Decimal(60))
     return HourlyRate(rate.quantize(Decimal("0.01")), delta, gap_minutes, "ok", t_prev, t_curr)
+
+
+@dataclass(frozen=True)
+class BalanceChange:
+    """上一次有效余额 → 当前余额的变化。"""
+
+    previous: Decimal | None
+    current: Decimal | None
+    delta: Decimal | None          # 正数 = 充值/增加，负数 = 消耗
+    previous_at: datetime | None
+    status: str                    # ok | no_history | no_current
+
+    @property
+    def recharged(self) -> bool:
+        return self.delta is not None and self.delta > 0
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "previous": str(self.previous) if self.previous is not None else None,
+            "current": str(self.current) if self.current is not None else None,
+            "delta": str(self.delta) if self.delta is not None else None,
+            "previous_at": (
+                self.previous_at.isoformat(timespec="seconds") if self.previous_at else None
+            ),
+            "status": self.status,
+            "recharged": self.recharged,
+        }
+
+
+@dataclass(frozen=True)
+class DayUsage:
+    """一个自然日的用电估算（由余额下降额反推，非电表累计读数）。"""
+
+    day: date
+    spend: Decimal | None
+    kwh: Decimal | None
+    samples: int
+    coverage_hours: float
+    sufficient: bool
+    is_today: bool
+    counts_for_average: bool
+    max_gap_minutes: float | None = None
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "day": self.day.isoformat(),
+            "spend": str(self.spend) if self.spend is not None else None,
+            "kwh": str(self.kwh) if self.kwh is not None else None,
+            "samples": self.samples,
+            "coverage_hours": round(self.coverage_hours, 2),
+            "sufficient": self.sufficient,
+            "is_today": self.is_today,
+            "counts_for_average": self.counts_for_average,
+            "max_gap_minutes": self.max_gap_minutes,
+        }
+
+
+def balance_change(
+    store: ReadingStore,
+    room_code: str,
+    current: Decimal | None,
+    at: datetime | None = None,
+) -> BalanceChange:
+    """当前余额 vs 该房间上一条有效读数。
+
+    余额上升要识别成「充值/增加」，不能一律显示成消耗；没有历史记录时
+    ``status=no_history``，调用方必须显示「暂无历史数据」而不是填 0。
+    """
+    if current is None:
+        return BalanceChange(None, None, None, None, "no_current")
+    if not room_code:
+        return BalanceChange(None, current, None, None, "no_history")
+    moment = at or datetime.now().astimezone()
+    row = store.previous(room_code, moment)
+    if not row:
+        return BalanceChange(None, current, None, None, "no_history")
+    previous = to_decimal(row.get("amount"))
+    if previous is None:
+        return BalanceChange(None, current, None, None, "no_history")
+    delta = (current - previous).quantize(Decimal("0.01"))
+    return BalanceChange(previous, current, delta, parse_ts(row.get("fetched_at")), "ok")
+
+
+def daily_series(
+    store: ReadingStore,
+    room_code: str,
+    *,
+    days: int = 7,
+    now: datetime,
+    unit_price: Decimal | None = None,
+    tz: tzinfo | None = None,
+    max_gap_minutes: float = DEFAULT_MAX_GAP_MINUTES,
+) -> list[DayUsage]:
+    """最近 N 个自然日（含今天）的每日用电与电费。
+
+    口径与 :meth:`ReadingStore.window_usage` 一致：**只累加相邻读数的余额下降额**，
+    充值区间会被低估；单日覆盖率不足 75% 或存在 >3 小时断档时标 ``sufficient=False``，
+    不把「没采到」当成「零消耗」。
+
+    今日窗口是 00:00 → now 的部分窗口，覆盖率按已过时长算；不足 8 小时的数据
+    仍会展示，但不参与日均（否则上午 10 点就把日均拉低一半）。
+    """
+    if days <= 0:
+        raise ValueError("days 必须为正数")
+    if not room_code:
+        return []
+    local_now = now.astimezone(tz) if tz else now
+    today = local_now.date()
+    out: list[DayUsage] = []
+    for offset in range(days - 1, -1, -1):
+        day = today - timedelta(days=offset)
+        start = datetime.combine(day, dtime.min, tzinfo=local_now.tzinfo)
+        end = min(start + timedelta(days=1), local_now)
+        if end <= start:
+            continue
+        window_hours = (end - start).total_seconds() / 3600.0
+        raw = store.window_usage(room_code, start, end)
+        spend = raw.get("spend")
+        samples = int(raw.get("samples") or 0)
+        coverage = float(raw.get("coverage_hours") or 0.0)
+        gap = raw.get("max_gap_minutes")
+        required = window_hours * DAY_COVERAGE_RATIO
+        sufficient = bool(
+            isinstance(spend, Decimal)
+            and samples >= 2
+            and coverage >= required
+            and (gap is None or float(gap) <= max_gap_minutes)
+        )
+        is_today = day == today
+        counts = sufficient and (not is_today or window_hours >= TODAY_MIN_HOURS_FOR_AVG)
+        kwh = None
+        if sufficient and spend is not None and unit_price and unit_price > 0:
+            kwh = (spend / unit_price).quantize(Decimal("0.01"))
+        out.append(DayUsage(
+            day=day,
+            spend=spend if sufficient else None,
+            kwh=kwh,
+            samples=samples,
+            coverage_hours=coverage,
+            sufficient=sufficient,
+            is_today=is_today,
+            counts_for_average=counts,
+            max_gap_minutes=round(float(gap), 1) if gap is not None else None,
+        ))
+    return out
+
+
+def summarize_days(
+    series: list[DayUsage],
+    unit_price: Decimal | None = None,
+) -> dict[str, Any]:
+    """把日序列压成「今日 + 近 N 天日均」，并如实报告有效天数。"""
+    used = [d for d in series if d.counts_for_average and d.spend is not None]
+    avg = None
+    avg_kwh = None
+    if used:
+        avg = (sum(d.spend for d in used) / len(used)).quantize(Decimal("0.01"))
+        if unit_price and unit_price > 0:
+            avg_kwh = (avg / unit_price).quantize(Decimal("0.01"))
+    today = next((d for d in series if d.is_today), None)
+    return {
+        "avg": avg,
+        "avg_kwh": avg_kwh,
+        "valid_days": len(used),
+        "total_days": len(series),
+        "today": today,
+        "today_sufficient": bool(today and today.sufficient),
+    }
 
 
 def build_report(

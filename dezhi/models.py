@@ -17,7 +17,7 @@ class Room:
     room_id: str | None = None
     room_code: str | None = None      # 截图里的「编码」，对应 electricNumber，如 YOUR_ROOM_CODE
     name: str | None = None           # 如 YOUR_ROOM_NAME
-    full_name: str | None = None      # 如 示例大学罗文校区5-8栋...YOUR_ROOM_NAME
+    full_name: str | None = None      # 如 示例大学示例校区5栋...YOUR_ROOM_NAME
     community: str | None = None
     building: str | None = None
     room_type: str | None = None      # 接口必填：roomType

@@ -15,6 +15,11 @@ ARG PIP_INDEX_URL=https://pypi.org/simple
 
 WORKDIR /app
 
+# 图表中文标签需要 CJK 字体；缺失时 charts.py 自动切英文标签，不会出现豆腐块
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends fonts-noto-cjk \
+    && rm -rf /var/lib/apt/lists/*
+
 COPY requirements.txt ./
 RUN pip install --no-cache-dir --index-url "$PIP_INDEX_URL" -r requirements.txt
 

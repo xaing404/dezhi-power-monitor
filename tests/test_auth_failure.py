@@ -61,7 +61,8 @@ def test_render_auth_failure_has_actionable_fields():
     assert "Token" in html
 
 
-def test_notify_sends_once_then_throttles(tmp_path):
+def test_notify_sends_every_time(tmp_path):
+    """已取消 6 小时节流：每次 token 失效都立即发一封。"""
     svc = FakeService(ReadingStore(tmp_path / "readings.db"))
     notifier = FakeNotifier()
     cfg = make_cfg()
@@ -74,13 +75,27 @@ def test_notify_sends_once_then_throttles(tmp_path):
     second = notify_auth_failure(
         svc, cfg, notifier, auth_error(), now=at(12) + timedelta(hours=1)
     )
-    assert "已发送过" in second
-    assert len(notifier.sent) == 1, "6 小时内不应重复发送"
+    assert second.startswith("已发送"), second
+    assert len(notifier.sent) == 2, "1 小时后仍应再次发送"
 
     third = notify_auth_failure(
         svc, cfg, notifier, auth_error(), now=at(12) + timedelta(hours=7)
     )
     assert third.startswith("已发送"), third
+    assert len(notifier.sent) == 3
+
+
+def test_legacy_min_interval_key_is_ignored(tmp_path):
+    """配置里残留 min_interval_hours 也会被忽略，不再拦截发送。"""
+    svc = FakeService(ReadingStore(tmp_path / "readings.db"))
+    notifier = FakeNotifier()
+    cfg = make_cfg(min_interval_hours=999)
+
+    notify_auth_failure(svc, cfg, notifier, auth_error(), now=at(12))
+    again = notify_auth_failure(
+        svc, cfg, notifier, auth_error(), now=at(12) + timedelta(minutes=1)
+    )
+    assert again.startswith("已发送"), again
     assert len(notifier.sent) == 2
 
 

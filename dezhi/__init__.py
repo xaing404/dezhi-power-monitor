@@ -16,16 +16,29 @@ from .errors import (
     ApiError,
     AuthError,
     CircuitOpenError,
+    ConfigError,
     DezhiError,
     EndpointNotFound,
     NotifyError,
     ParamError,
     ParseError,
 )
+from .levels import LEVEL_SPECS, LevelConfig, LevelSpec, load_level_config
 from .models import BalanceReading, Room
 from .notify import EmailNotifier
 from .service import DezhiService
-from .stats import HourlyRate, build_report, fetch_trend, fetch_unit_price, hourly_rate
+from .stats import (
+    BalanceChange,
+    DayUsage,
+    HourlyRate,
+    balance_change,
+    build_report,
+    daily_series,
+    fetch_trend,
+    fetch_unit_price,
+    hourly_rate,
+    summarize_days,
+)
 from .store import ReadingStore
 from .summary import (
     WindowUsage,
@@ -36,7 +49,7 @@ from .summary import (
     format_runtime,
 )
 
-__version__ = "1.2.2"
+__version__ = "1.5.0"
 
 __all__ = [
     "DezhiService",
@@ -54,6 +67,15 @@ __all__ = [
     "fetch_unit_price",
     "fetch_trend",
     "build_report",
+    "BalanceChange",
+    "DayUsage",
+    "balance_change",
+    "daily_series",
+    "summarize_days",
+    "LevelSpec",
+    "LevelConfig",
+    "LEVEL_SPECS",
+    "load_level_config",
     "WindowUsage",
     "build_summary",
     "build_daily_summary",
@@ -73,4 +95,5 @@ __all__ = [
     "ParseError",
     "CircuitOpenError",
     "NotifyError",
+    "ConfigError",
 ]

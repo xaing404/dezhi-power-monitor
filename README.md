@@ -4,9 +4,11 @@
 > 3 元高频提醒、短时高耗检测、每日/每周汇总、QQ 邮箱通知，全部配置化，
 > 可本机运行或 Docker 部署。
 
-> **示例说明**：仓库中的房间编码、roomId、设备 ID、姓名/地址、邮箱、token、本机路径
-> 均已脱敏为占位符（如 `YOUR_ROOM_CODE`）。使用前请替换为你本人账号的真实值，
-> 且不要把 `config.yaml`、`.env`、`.state/` 提交到版本库。
+> **示例说明**：仓库中的房间编码、roomId、设备 ID、姓名/地址、邮箱、token、网关域名、
+> 本机路径均已脱敏为占位符（如 `YOUR_ROOM_CODE`、`dm.example-electric.com`）。
+> 使用前请替换为你本人账号的真实值：`gateway.base_url` 或 `DEZHI_BASE_URL`
+> 必须填你自己平台的网关主机根（不带 `/api`），否则请求会打到占位域名。
+> 不要把 `config.yaml`、`.env`、`.state/` 提交到版本库。
 
 ---
 
@@ -49,12 +51,11 @@
 | 功能 | 说明 |
 |---|---|
 | 三级余额告警 | ≤10 元写 `ALERT`（仅日志）；≤5 元写 `ALERT` + 邮件；≤3 元进入高频提醒 |
-| 3 元高频提醒 | 每 30 分钟一封邮件，含余额、最近 60 分钟用电、预计可用小时（天数）；突破静默 |
+| 3 元高频提醒 | 每次命中即发一封邮件，含余额、最近 60 分钟用电、预计可用小时（天数）；突破静默 |
 | 动态轮询 | 余额正常 60 分钟一次；≤3 元缩短为 30 分钟一次，余额回升后自动恢复 |
-| 告警去重 | 同类别同金额只记一次，判据在 SQLite，重启进程仍生效；3 元档只看 30 分钟间隔 |
-| 最小间隔 | 同类别金额变化也受 `min_interval_hours`（默认 6h）限制（3 元档除外） |
+| 发送上限 | **已全部取消**（1.5.0）：不做同金额去重、不设最小间隔、不设冷却，每次命中阈值都发 |
 | 静默时段 | 默认 23:00–07:00；5 元/10 元档挂起 `DEFER`，次日补记；3 元档夜间照发 |
-| 短时高耗 | 最近 1 小时速率 >4 元/小时触发；冷却 2h；默认突破静默 |
+| 短时高耗 | 最近 1 小时速率 >4 元/小时触发；无冷却；默认突破静默 |
 | 速率保护 | 两条读数间隔 <20 或 >90 分钟返回 `too_close/stale`，不猜 |
 | 邮件通知 | QQ 邮箱 SMTP，465 SSL / 587 STARTTLS；授权码认证失败单独提示 |
 | 邮件脱敏 | `doctor`、`watch`、发送日志只显示 `1234***@qq.com`；仅 `notify-test` 显示完整收发地址 |
@@ -107,7 +108,7 @@ dezhi-power-monitor/
 │   ├── service.py             对外统一入口
 │   ├── config.py              默认配置 + YAML + .env + 环境变量
 │   └── errors.py              异常体系
-├── tests/                     151 个用例，7 份结构 fixture
+├── tests/                     200 个用例，7 份结构 fixture
 ├── docs/                      调研、方案、抓包、验收、运维文档
 └── recon/                     小程序解包、抓包与代理辅助脚本
 ```
@@ -146,7 +147,7 @@ cp .env.example .env                     # Windows: copy .env.example .env
 # 3. 自检
 python cli.py doctor
 
-# 4. 跑测试（应 151 passed）
+# 4. 跑测试（应 200 passed）
 python -m pytest -q
 
 # 5. 查余额（房间已缓存时 1 次请求）
@@ -188,17 +189,17 @@ alert:
   mail_threshold: 5.0          # 告警线：写日志 + 发邮件
   quiet_hours: "23:00-07:00"   # 空字符串 = 不静默
   defer_in_quiet: true         # 静默期挂起，结束后补记
-  min_interval_hours: 6        # 同级别最小告警间隔
+  # 邮件发送的速率 / 数量上限已全部取消（1.5.0）：每次命中阈值都发。
+  # 残留的 min_interval_hours / cooldown_hours / repeat.interval_minutes
+  # / levels.repeat_interval_minutes 会被静默忽略。
   auth_failure:
     enabled: true              # token 失效（103）时发提醒
-    min_interval_hours: 6      # 同一失效状态的提醒间隔
   spike:
     enabled: true
     threshold: 4.0             # 元/小时
     window_minutes: 60
     min_gap_minutes: 20
     max_gap_minutes: 90
-    cooldown_hours: 2
     ignore_quiet_hours: true   # 高耗告警突破静默
 
 notify:
@@ -391,7 +392,7 @@ docker compose logs -f
 `dezhi-electricity-1.2.2.tar` 与对应 `.sha256`，镜像内只有示例配置（`config.example.yaml`），
 **不含** 任何真实房间、token 或邮箱凭证，通过环境变量注入：
 
-> 最新 Release：`v1.2.2`（2026-12-08）
+> 最新 Release：`v1.2.2`（2026-12-08）；本机当前运行 `1.3.3-private`（2026-12-09 15:10 构建并切换）
 > 公开镜像 SHA256：`4e21207df3caf09f14ac465c7f7034f5d0915b61995e63e8f05d198d43b5e817`
 
 ```powershell
@@ -420,8 +421,9 @@ docker run -d --name dezhi-electricity --restart unless-stopped `
 .\scripts\build-private-image.ps1 -IncludeToken
 ```
 
-产物为 `dist/dezhi-electricity-1.2.2-private.tar` 与 `.sha256`。当前最新私有镜像为
-`dezhi-electricity:1.2.2-private`（包含 Token 失效提醒与可用时长展示）；
+产物为 `dist/dezhi-electricity-<版本>-private.tar` 与 `.sha256`（默认标签 `1.3.3-private`）。
+当前运行 `dezhi-electricity:1.3.3-private`（修复 3 元邮件「预计可用」缺字段）；
+`stats.runtime.mode` 仍为 `shadow`。
 目标机升级时复用原命名卷 `dezhi-state`，按「停容器 → 备份 → `docker load` →
 删旧容器 → 同卷启动新容器」执行，完整命令见
 [docs/09-私有镜像打包与导入.md](docs/09-私有镜像打包与导入.md) 第 7.4 节。
@@ -444,7 +446,7 @@ docker run -d --name dezhi-electricity --restart unless-stopped `
 ## 10. 测试与验收
 
 ```bash
-python -m pytest -q                      # 151 passed
+python -m pytest -q                      # 200 passed
 python scripts/acceptance.py             # 离线验收 31 PASS / 0 FAIL / 6 SKIP
 python scripts/acceptance.py --online    # 含真实接口（需要 token）
 ```
@@ -470,6 +472,9 @@ Docker 静态校验。
 | `docs/08-验收报告.md` | 验收结果与冒烟记录 |
 | `docs/09-私有镜像打包与导入.md` | 私有镜像打包、导入、运行、升级与安全红线 |
 | `docs/10-电费监控增强-实施计划.md` | 3 元提醒、动态轮询、日报/周报的实施计划与结果 |
+| `docs/11-计算逻辑审查报告.md` | 计算口径、告警投递与 3 元提醒的风险审查 |
+| `docs/12-3元告警预计可用时长优化建议.md` | 3 元告警预计可用时长的偏差分析与优化算法 |
+| `scripts/backtest_runtime.py` | 预计可用时长新旧口径滚动回测（MAE/MAPE/保守覆盖率） |
 | `CHANGELOG.md` | 版本变更 |
 
 ---
@@ -482,6 +487,6 @@ Docker 静态校验。
 - **扣费非线性**：短时间内余额可能跳变，阈值需留缓冲；
 - **单房间**：当前以单个房间为主，多房间接口已预留；
 - **Docker 已验证可构建**：2026-12-08 在 Docker Desktop 4.102.0 / linux-amd64 完成
-  公开镜像与私有镜像构建；私有镜像已更新到 `1.2.2-private`（含 Token 失效提醒），
-  镜像 tar 属本地产物，不入库；
+  公开镜像与私有镜像构建；私有镜像已更新到 `1.3.0-private`（含 Token 失效提醒
+  与可用时长优化算法，shadow 模式），镜像 tar 属本地产物，不入库；
 - **仅限本人使用**：不得用于代充、套现或对外提供查询服务。

@@ -3,7 +3,9 @@
 # 端点来源：docs/05-端点结论.md（已通过 103 响应验证路径存在）
 # 注意：C 端与 B 端同一主机，前缀不同 —— /api/applet/** 与 /api/web/**
 gateway:
-  base_url: "https://dm.delixi-electric.com"
+  # 占位主机：请替换为你所用平台的真实网关主机根（不带 /api），
+  # 或改用环境变量 DEZHI_BASE_URL 注入。仓库不内置真实域名。
+  base_url: "https://dm.example-electric.com"
   timeout: 10
   verify_tls: true
   min_interval: 0.4        # 两次请求最小间隔（秒），别调太小
@@ -29,6 +31,10 @@ room:
   id: ""                   # roomId，如 YOUR_ROOM_ID
   type: ""                 # roomType，如 PROPERTY
   name: ""                 # 展示名，如 YOUR_ROOM_NAME
+  # 电表编号（deviceId）。填了 room.id + room.type 后余额查询走快路径，不再请求
+  # overview 房间列表，因此 device_id 不会由接口补全——邮件里的「电表」字段靠这里。
+  # 留空则邮件显示「-」。可用 `python cli.py rooms` 查看接口返回的 deviceId。
+  device_id: ""
 
 endpoints:
   room_list: "api/applet/user/bill/overview"
@@ -71,19 +77,20 @@ parse:
 
 alert:
   threshold: 10.0          # 预警线：余额 ≤ 此值写 ALERT，仅日志
-  mail_threshold: 5.0      # 告警线：余额 ≤ 此值写 ALERT + 发邮件（两级独立去重）
+  mail_threshold: 5.0      # 告警线：余额 ≤ 此值写 ALERT + 发邮件
   webhook: ""              # 留空 = 只写本地日志
   webhook_kind: generic    # generic | wecom | dingtalk | serverchan
   quiet_hours: "23:00-07:00"   # 空字符串表示不静默
   defer_in_quiet: true     # 静默期命中则挂起，结束后首次运行补记一次
-  min_interval_hours: 6    # 同一级别两次告警的最小间隔
+  # 邮件发送的速率 / 数量上限已全部取消：每次命中阈值都发，不做去重、
+  # 不设最小间隔、不设冷却。min_interval_hours / auth_failure.min_interval_hours /
+  # repeat.interval_minutes / spike.cooldown_hours / levels.repeat_interval_minutes
+  # 均已移除，配置里残留这些键会被静默忽略。
   auth_failure:
     enabled: true          # token 失效（103）时发提醒邮件 / webhook
-    min_interval_hours: 6  # 同一失效状态两次提醒的最小间隔，恢复后重新计时
   repeat:
     enabled: true          # 余额 ≤ threshold 时进入高频提醒
     threshold: 3.0         # 高频提醒阈值（元）
-    interval_minutes: 30   # 重复邮件间隔（分钟）
     ignore_quiet_hours: true  # 停电风险优先，默认突破静默
   spike:
     enabled: true
@@ -91,8 +98,27 @@ alert:
     window_minutes: 60     # 目标窗口：最近一小时
     min_gap_minutes: 20    # 间隔太短，噪声大，不判
     max_gap_minutes: 90    # 间隔太长，错过巡检，不判
-    cooldown_hours: 2      # 两次高耗告警的最小间隔
     ignore_quiet_hours: true  # 安全告警，默认突破静默
+
+  # ── 四级余额预警（推荐开启）────────────────────────────────
+  # 开启后接管 threshold / mail_threshold / repeat 的「余额」判定：
+  #   1 级 ≤ low      低余额提醒
+  #   2 级 ≤ urgent   紧急提醒
+  #   3 级 ≤ blackout 即将断电
+  #   4 级 ≤ exhausted 余额耗尽
+  # 同一读数只命中最高等级；命中即发（同级 / 降级都不再抑制）；
+  # 充值回到 recovery_threshold 以上才发恢复通知。
+  # 短时高耗 spike 不受影响，仍独立判定。
+  levels:
+    enabled: true
+    low: 3.00
+    urgent: 1.00
+    blackout: 0.30
+    exhausted: 0.00
+    recovery_threshold: 5.00   # 必须 ≥ low，否则会在阈值附近反复发信
+    recovery_enabled: true
+    ignore_quiet_hours: true   # 停电风险优先，夜间照发
+    stale_after_minutes: 180   # 相邻读数超过 3 小时视为过期，不做可用时长预测
 
 notify:
   channels: ["log", "email"]
@@ -107,6 +133,8 @@ notify:
     recipients: []         # 收件人列表，走 .env 的 DEZHI_MAIL_TO（逗号分隔）
     subject_prefix: "[德智用电]"
     timeout: 15
+    max_retries: 2             # 网络类失败重试次数；认证失败不重试
+    retry_delay_seconds: 1.0   # 第 n 次重试等待 n 倍
 
 stats:
   timezone: "Asia/Shanghai"
@@ -114,6 +142,11 @@ stats:
   unit_price: ""
   trend_days: 7            # report 默认展示天数
   unit_price_ttl_hours: 24 # 电价缓存时长（仅未固定电价时生效）
+  charts:
+    enabled: true          # 邮件内嵌 PNG 图表（依赖 matplotlib）
+    width: 7.2             # 英寸；150dpi 下约 1080px，手机端清晰
+    height: 2.9
+    dpi: 150
   daily_summary:
     enabled: true          # 每日汇总邮件
     at: "22:00"            # 每天 22:00 发送最近 24 小时汇总
@@ -121,6 +154,29 @@ stats:
     enabled: true          # 每周汇总邮件
     weekday: 6             # 0=周一 … 6=周日
     at: "22:00"            # 周日 22:00 发送滚动 7 天周报
+  # 3 元告警「预计可用时长」的优化估算（算法与参数依据见 docs/12）
+  # mode: off 不计算 / shadow 只算并记日志、邮件仍显示旧结果（默认，先观察）
+  #       on 邮件展示新算法 P50 + 保守值；新算法数据不足时自动回退旧结果
+  runtime:
+    mode: shadow
+    recent_hours: 6          # 近期速率窗口（小时）
+    history_days: 7          # 历史画像窗口（天）
+    min_gap_minutes: 10      # 有效区间的最小间隔（更近的读数对丢弃）
+    max_gap_minutes: 180     # 有效区间的最大间隔（更长视为断档）
+    min_intervals: 4         # 近期窗口至少这么多个区间才启用近期速率
+    max_rate: 50.0           # 物理上限（元/小时），超过视为异常读数
+    shrink_k: 4              # 近期速率的收缩强度（n_eff/(n_eff+k)）
+    weight_min: 0.2          # 近期权重下限
+    weight_max: 0.9          # 近期权重上限
+    scale_min: 0.2           # 融合系数下限（宁可保守，不把近期零消费当长期停用）
+    scale_max: 10.0          # 融合系数上限（真实高耗不被压回）
+    smoothing_hours: 3       # 小时画像平滑宽度（奇数）
+    min_profile_days: 3      # 至少这么多有效日才启用历史画像
+    min_day_intervals: 4     # 单日至少这么多个区间才算有效日
+    min_day_coverage_hours: 20  # 单日有效区间总时长门槛
+    conservative_quantile: 0.75  # 保守值用的消费分位（P75 情景）
+    max_horizon_days: 30     # 积分上限（天），超过视为“远未耗尽”
+    min_rate: 0.01           # 低于此消费率（元/小时）的小时不计消耗
 
 watch:
   interval_minutes: 60     # 余额正常时的轮询间隔

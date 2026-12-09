@@ -234,14 +234,15 @@ def test_weekly_summary_handles_recharge(store):
 
 
 # ------------------------------------------------------------------ 调度
-def test_daily_due_once_per_day(store):
+def test_daily_due_not_deduped_per_day(store):
+    """已取消「每天只发一封」：到点后每次轮询都 due，mark_sent 只留痕不拦截。"""
     cfg = summary_cfg()
     before = datetime(2026, 12, 8, 21, 59, tzinfo=LOCAL)
     assert daily_due(cfg, before, store) is False
     assert daily_due(cfg, NOW, store) is True
 
     mark_sent("daily", store, NOW)
-    assert daily_due(cfg, NOW, store) is False
+    assert daily_due(cfg, NOW, store) is True
     assert daily_due(cfg, NOW + timedelta(days=1), store) is True
 
 
@@ -249,14 +250,15 @@ def test_daily_due_disabled(store):
     assert daily_due(summary_cfg(daily=False), NOW, store) is False
 
 
-def test_weekly_due_only_on_sunday(store):
+def test_weekly_due_only_on_sunday_not_deduped(store):
+    """已取消「每周只发一封」：周日到点后每次轮询都 due。"""
     cfg = summary_cfg()
     assert weekly_due(cfg, SUNDAY - timedelta(minutes=1), store) is False
     assert weekly_due(cfg, SUNDAY, store) is True
     assert weekly_due(cfg, SUNDAY + timedelta(days=1), store) is False
 
     mark_sent("weekly", store, SUNDAY)
-    assert weekly_due(cfg, SUNDAY, store) is False
+    assert weekly_due(cfg, SUNDAY, store) is True
     assert weekly_due(cfg, SUNDAY + timedelta(days=7), store) is True
 
 
@@ -342,7 +344,10 @@ def test_render_repeat_contains_usage_and_runtime(store):
     assert "2.50" in subject
     assert "最近 60 分钟：0.30 元 / 0.55 kWh" in body
     assert "预计可用：40.4 小时（1.7 天）" in body
-    assert "每 30 分钟" in body
+    # 已按需求移除「近 7 天日均」与「提醒频率」两行
+    assert "近 7 天日均" not in body
+    assert "提醒频率" not in body
+    assert "每 30 分钟" not in body
     assert "<table" in html
 
 
@@ -358,3 +363,27 @@ def test_repeat_context(store):
     assert context["avg7"]["avg7_kwh_text"] == "10.47"
     assert context["days_left"] == 1.7
     assert context["hours_left"] == 40.4
+
+
+# ------------------------------------------------------------------ docs/14 P1-2
+def test_avg_per_day_uses_coverage(store):
+    """P1-2：÷ 固定 7 的覆盖率偏差。
+
+    7 天窗口内只有 126 小时覆盖（正好卡在 75% 门槛），真实日均 4.00 元/天：
+    spend = 21.00 元，覆盖 126h = 5.25 天。
+    修复前：`_avg_per_day` 固定 ÷7 → 实测 avg7=3.00（−25%），可用时长被高估 33.3%。
+    修复后：除以 coverage_hours/24 = 5.25 天 → avg7 应等于 4.00 ± 0.05。
+    """
+    from dezhi.summary import _avg_per_day
+
+    save(store, "100.00", NOW - timedelta(hours=126))
+    save(store, "79.00", NOW)
+
+    usage = window(store, CODE, NOW - timedelta(days=7), NOW)
+    assert usage.sufficient is True
+    assert usage.coverage_hours == pytest.approx(126.0, abs=0.01)
+    assert float(usage.spend) == pytest.approx(21.00, abs=0.01)
+
+    avg = _avg_per_day(usage, 7)
+    assert avg is not None
+    assert float(avg) == pytest.approx(4.00, abs=0.05)

@@ -12,10 +12,10 @@
 | 项目 | 德智用电小程序宿舍电费余额监控与告警 |
 | 入口 | `cli.py` |
 | Python | 3.10+（本机验证 3.13） |
-| 版本 | `dezhi.__version__ = "1.2.2"`（2026-12-08 Token 失效提醒，CHANGELOG 记 `[1.2.2]`） |
-| 测试 | `pytest -q` → **151 passed** |
+| 版本 | `dezhi.__version__ = "1.4.0"`（2026-12-09 同步四级预警/图表/digest 进镜像，CHANGELOG 记 `[1.4.0]`） |
+| 测试 | `pytest -q` → **270 passed** |
 | 验收 | `python scripts/acceptance.py` → 离线 31 PASS / 0 FAIL / 6 SKIP |
-| 镜像 | `dezhi-electricity:1.2.2`（公开，GitHub Release `v1.2.2`）/ `dezhi-electricity:1.2.2-private`（私有，内置本机配置，未发布）/ `1.2.1`、`1.2.1-private`、`1.2.0`、`1.2.0-private`、`1.1.0-private`（旧镜像，仅回滚用） |
+| 镜像 | `dezhi-electricity:1.4.0-private`（私有，内置本机配置，**当前运行**，2026-12-09 16:29 起）/ `dezhi-electricity:1.2.2`（公开，GitHub Release `v1.2.2`，最新公开版）/ `rollback-1.3.3-private`（= `1.3.3-private`，升级前打标，回滚用）、`1.3.2-private`、`1.3.1-private`、`1.3.0-private`、`1.2.2`、`1.2.2-private`、`1.2.1`、`1.2.1-private`、`1.2.0`、`1.2.0-private`、`1.1.0-private`（旧镜像，仅回滚用） |
 | Docker | Docker Desktop 4.102.0 / Engine 29.10.1，linux/amd64（2026-12-08 实测） |
 | 数据 | SQLite `.state/readings.db`（readings / alerts / meta） |
 | 配置 | `config.yaml` + `.env` + 环境变量；后两者优先级更高 |
@@ -121,19 +121,21 @@ python cli.py balance --room YOUR_ROOM_CODE
 
 ### 3.3 Docker
 
-2026-12-08 已在 Docker Desktop 4.102.0 / linux-amd64 实际构建并验证：
+2026-12-09 已在 Docker Desktop 4.102.0 / linux-amd64 实际构建并验证：
 
 ```powershell
-# 公开镜像（不含本机配置）
+# 公开镜像（不含本机配置），默认标签 dezhi-electricity:1.4.0
 .\scripts\build-image.ps1
 
-# 私有镜像（打入 config.yaml / .env，导出 tar）
-.\scripts\build-private-image.ps1 -IncludeToken
+# 私有镜像（打入 config.yaml / .env，导出 tar），默认标签 1.4.0-private
+# 注意：.env 已含 DEZHI_TOKEN 时不要加 -IncludeToken（DPAPI 密文解不出会让构建中断）
+.\scripts\build-private-image.ps1
 ```
 
-- 公开镜像：`dezhi-electricity:1.2.2`，来源 `Dockerfile`；
-- 私有镜像：`dezhi-electricity:1.2.2-private`，来源 `Dockerfile.private`；
-- 产物在 `dist/`（gitignore）：两个 tar、`.sha256`、`IMAGE-MANIFEST.md`；
+- 公开镜像：`dezhi-electricity:1.4.0`，来源 `Dockerfile`（**尚未构建/发布**，最新公开版仍是 `1.2.2`）；
+- 私有镜像：`dezhi-electricity:1.4.0-private`（2026-12-09 16:29 构建并切换，当前运行），
+  来源 `Dockerfile.private`；升级前镜像已打 `rollback-1.3.3-private` 标签用于回滚；
+- 产物在 `dist/`（gitignore）：两个 tar、`.sha256`、`IMAGE-MANIFEST.md`（镜像 ID / 哈希以清单为准）；
 - 跨机安装：`docker load -i ...` 后按 `docs/09` 运行。
 
 ---
@@ -158,7 +160,7 @@ python cli.py balance --room YOUR_ROOM_CODE
 
 | 配置 | 默认 | 说明 |
 |---|---|---|
-| `gateway.base_url` | `https://dm.delixi-electric.com` | 主机根，不带 `/api` |
+| `gateway.base_url` | `https://dm.example-electric.com` | 主机根，不带 `/api` |
 | `gateway.timeout` | `10` | HTTP 超时秒 |
 | `gateway.min_interval` | `0.4` | 两次请求最小间隔 |
 | `gateway.max_retries` | `3` | 网络/5xx 最大重试次数 |
@@ -173,19 +175,15 @@ python cli.py balance --room YOUR_ROOM_CODE
 | `alert.mail_threshold` | `5.0` | 告警线，写日志 + 邮件 |
 | `alert.quiet_hours` | `23:00-07:00` | 空串表示不静默 |
 | `alert.defer_in_quiet` | `true` | 静默期挂起，结束后补记 |
-| `alert.min_interval_hours` | `6` | 同一 `kind` 最小间隔（3 元档除外） |
 | `alert.auth_failure.enabled` | `true` | token 失效（103）时发提醒 |
-| `alert.auth_failure.min_interval_hours` | `6` | 同一失效状态两次提醒的最小间隔 |
 | `alert.repeat.enabled` | `true` | 3 元高频提醒开关 |
 | `alert.repeat.threshold` | `3.0` | 余额 ≤ 此值进入高频提醒 |
-| `alert.repeat.interval_minutes` | `30` | 高频邮件间隔 |
 | `alert.repeat.ignore_quiet_hours` | `true` | 3 元档夜间照发 |
 | `alert.spike.enabled` | `true` | 是否启用短时高耗 |
 | `alert.spike.threshold` | `4.0` | 元/小时，**严格大于**才触发 |
 | `alert.spike.window_minutes` | `60` | 目标窗口（当前实现主要用最近两条读数） |
 | `alert.spike.min_gap_minutes` | `20` | 间隔过短不判 |
 | `alert.spike.max_gap_minutes` | `90` | 间隔过长不判 |
-| `alert.spike.cooldown_hours` | `2` | 高耗告警冷却 |
 | `alert.spike.ignore_quiet_hours` | `true` | 高耗默认突破静默 |
 | `notify.email.enabled` | `true` | 邮件开关 |
 | `notify.email.smtp_host` | `smtp.qq.com` | SMTP 主机 |
@@ -396,7 +394,7 @@ cli.py
 - `AlertDecision` 字段：`status / reason / amount / threshold / kind / email / detail`；
 - `status`：`ok / sent / deferred / cancelled / suppressed`；
 - `kind`：`balance_low / balance_critical / balance_repeat / hourly_spike`；
-- 3 元档只看 `interval_minutes`，不受同金额去重、`min_interval_hours` 与静默约束；
+- 3 元档每次命中即发，不受静默约束（**已无同金额去重与 `min_interval_hours`**）；
 - `line()` 生成固定格式日志行，`message()` 生成中文文案。
 
 ### 7.7 `dezhi/store.py`
@@ -494,13 +492,15 @@ meta(
 | `amount > threshold` | — | 不告警 |
 | `amount <= threshold` | `balance_low` | 写 `ALERT`，仅日志 |
 | `amount <= mail_threshold` | `balance_critical` | 写 `ALERT` + 邮件 |
-| `amount <= repeat.threshold` | `balance_repeat` | 写 `ALERT` + 邮件，每 30 分钟重复 |
+| `amount <= repeat.threshold` | `balance_repeat` | 写 `ALERT` + 邮件，每次命中即发 |
 
-- 两级各自按 `kind` 去重；10 元预警不会挡住 5 元邮件；
-- 同一 `kind` 同一金额只记一次；金额变化还受 `min_interval_hours`；
+- **邮件发送的速率 / 数量上限已全部取消**（1.5.0）：不做同金额去重、不设最小间隔、
+  不设冷却；配置里残留 `min_interval_hours` / `repeat.interval_minutes` /
+  `spike.cooldown_hours` / `levels.repeat_interval_minutes` 会被静默忽略，不再抛错；
+- 每次读数命中阈值就记一条、发一封；10 元预警不会挡住 5 元邮件（按 `kind` 独立）；
 - ≤3 元时由 `balance_repeat` 接管，不再单独触发 5 元/10 元档；
   原两级挂起项标记 `cancelled(reason=superseded_by_repeat)`；
-- 3 元档只看 30 分钟间隔，默认突破静默；回升到 >3 元后恢复原两级；
+- 3 元档默认突破静默；回升到 >3 元后恢复原两级；
 - 静默期余额告警写 `deferred`，结束后首次运行补记；
 - 补记时余额已恢复 → `cancelled(reason=recharged)`；
 - 补记优先 `balance_critical`，其余挂起项 `superseded`。
@@ -508,7 +508,7 @@ meta(
 ### 9.2 短时高耗
 
 - 速率 `rate > threshold`（严格大于）才触发；
-- 冷却 `cooldown_hours`；
+- **无冷却**（原 `cooldown_hours` 已移除），每次超阈值都发；
 - 默认 `ignore_quiet_hours: true`；
 - `rate.usable` 为 false（`too_close / stale / recharge / insufficient_data`）时不告警；
 - 与余额告警按 `kind` 独立，不互相遮挡。
@@ -557,7 +557,7 @@ meta(
 网关：
 
 ```text
-base_url = https://dm.delixi-electric.com    # 主机根，不带 /api
+base_url = https://dm.example-electric.com    # 主机根，不带 /api
 C 端前缀 = /api/applet/**
 B 端前缀 = /api/web/**
 鉴权头 = token: <token>
@@ -591,8 +591,8 @@ python scripts/acceptance.py
 python scripts/acceptance.py --online
 ```
 
-- 单测：147 个，覆盖解析、告警、3 元高频、日报/周报、静默、邮件、统计、
-  可用时长边界、429、熔断、迁移、清理；
+- 单测：200 个，覆盖解析、告警、3 元高频、日报/周报、静默、邮件、统计、
+  可用时长边界（含 docs/14 九项缺陷回归）、邮件字段完整性、429、熔断、迁移、清理；
 - `acceptance.py` 离线：31 PASS / 0 FAIL / 6 SKIP；
 - `acceptance.py --online`：在离线项之外追加 4 项真实接口检查（需 token；P1-2 需要配置房间编码）；
 - `P0-4` 为人工比对项，`P4-6` 为 24h 观察项；
@@ -602,28 +602,26 @@ python scripts/acceptance.py --online
 
 ## 12. Docker
 
-### 12.1 镜像与产物（2026-12-08 实际构建）
+### 12.1 镜像与产物（2026-12-09 实际状态）
 
 项目只有 1 个服务 `dezhi`，有 2 个镜像变体：
 
-| 服务 | 镜像:标签 | 构建来源 | 产物 | 大小 |
+| 服务 | 镜像:标签 | 构建来源 | 状态 | 产物 |
 |---|---|---|---|---|
-| dezhi | `dezhi-electricity:1.2.2` | `Dockerfile` | `dist/dezhi-electricity-1.2.2.tar` | 54,695,424 B |
-| dezhi | `dezhi-electricity:1.2.2-private` | `Dockerfile.private` | `dist/dezhi-electricity-1.2.2-private.tar` | 54,514,176 B |
+| dezhi | `dezhi-electricity:1.3.3-private` | `Dockerfile.private` | **当前运行**（2026-12-09 15:10） | `dist/dezhi-electricity-1.3.3-private.tar` |
+| dezhi | `dezhi-electricity:1.3.2-private` | `Dockerfile.private` | 上一版（回滚用） | `dist/dezhi-electricity-1.3.2-private.tar` |
+| dezhi | `dezhi-electricity:1.2.2` | `Dockerfile` | 最新公开版（Release `v1.2.2`） | `dist/dezhi-electricity-1.2.2.tar` |
+
+> 具体镜像 ID、tar 大小、SHA256 一律以 `dist/IMAGE-MANIFEST.md` 的「最新镜像」节为准，
+> 不要在本文件里抄写哈希——每次构建都会变，抄一次就过期一次。
 
 - 两个镜像均为 `linux/amd64`、运行用户 `dezhi`（UID 1000）、入口 `python cli.py`、
   默认 `watch --interval 3600`；
 - `docker save` 产物为 OCI 归档（顶层 `index.json` + `blobs/`），目标机建议 Docker 25+；
   本机用 Docker 29.10.1 验证过 `docker load`；
-- 镜像 ID：
-  - 公开：`sha256:b8e538542596abe7d4a0592da8dd31fcf7b85d381648c9a821143da9c3f4541f`
-  - 私有：`sha256:cfe344632e7c2e277f069409becfc7f39a697792e0117460e3c5dade1824dfe5`
-- SHA256：
-  - 公开：`4e21207df3caf09f14ac465c7f7034f5d0915b61995e63e8f05d198d43b5e817`
-  - 私有：`2e6e9eede82add52eb814267bceef2962018ea20aa8aac94b4cdb98f31a52ff5`
 - 公开镜像 `1.2.2` 已作为 GitHub Release `v1.2.2` 的资产发布（tar + `.sha256`）；
-- 旧 `1.2.1` / `1.2.1-private` / `1.2.0` / `1.2.0-private` / `1.1.0-private`
-  仅保留在本机用于回滚，不再更新；
+- 旧 `1.3.1-private` / `1.3.0-private` / `1.2.2-private` / `1.2.1` / `1.2.1-private`
+  / `1.2.0` / `1.2.0-private` / `1.1.0-private` 仅保留在本机用于回滚，不再更新；
 - 本机清单：`dist/IMAGE-MANIFEST.md`（含镜像 ID、哈希、构建参数；`dist/` 已 gitignore）；
 - **公开镜像只含代码与 `config.example.yaml`，不含任何真实配置/凭证**；
 - **私有镜像含真实房间、QQ 邮箱授权码、收件人与 token**：仅限本人离线使用，
@@ -632,11 +630,11 @@ python scripts/acceptance.py --online
 ### 12.2 构建
 
 ```powershell
-# 公开镜像：不含本机配置，默认标签 dezhi-electricity:1.2.2
-.\scripts\build-image.ps1 -Tag dezhi-electricity:1.2.2
+# 公开镜像：不含本机配置，默认标签 dezhi-electricity:1.3.3
+.\scripts\build-image.ps1 -Tag dezhi-electricity:1.3.3
 
 # 私有镜像：白名单打入 config.yaml / .env，可选解密 token，自动导出 tar
-.\scripts\build-private-image.ps1 -Tag dezhi-electricity:1.2.2-private -IncludeToken
+.\scripts\build-private-image.ps1 -Tag dezhi-electricity:1.3.3-private -IncludeToken
 ```
 
 构建参数与依赖：
@@ -678,13 +676,14 @@ docker run -d --name dezhi-electricity --restart unless-stopped `
 私有镜像（内置本机配置）：
 
 ```powershell
-docker load -i .\dist\dezhi-electricity-1.2.2-private.tar
-docker run --rm dezhi-electricity:1.2.2-private doctor
+# 版本号换成实际构建的标签：当前运行为 1.3.3-private
+docker load -i .\dist\dezhi-electricity-1.3.3-private.tar
+docker run --rm dezhi-electricity:1.3.3-private doctor
 
 docker run -d --name dezhi-electricity --restart unless-stopped `
   -e TZ=Asia/Shanghai `
   -v dezhi-state:/app/.state `
-  dezhi-electricity:1.2.2-private
+  dezhi-electricity:1.3.3-private
 
 docker logs -f --tail 100 dezhi-electricity
 ```
@@ -824,11 +823,14 @@ docker logs -f --tail 100 dezhi-electricity
     30 分钟一次 = 48 次/天；未固定电价时再加 1 次缓存刷新，正好 50 次。
     不要再并发或缩短间隔。
 
-37. **私有镜像已更新到 1.2.2**  
-    2026-12-08 已重建 `dezhi-electricity:1.2.2-private`（Token 失效提醒与可用时长展示），
-    产物 `dist/dezhi-electricity-1.2.2-private.tar`；
-    旧 `1.2.0-private` / `1.1.0-private` 仅保留用于回滚。升级时复用命名卷
-    `dezhi-state`，见 `docs/09` 第 7.4 节。
+37. **代码与运行镜像已同步到 1.3.3**  
+    2026-12-09 15:10 构建 `dezhi-electricity:1.3.3-private` 并完成切换
+    （`docker rm -f` 旧容器 → `docker compose up -d`，复用命名卷 `dezhi-state`）；
+    升级前对卷内库做 `VACUUM INTO` 快照并导出到
+    `dist/backup-2026-12-09-pre-1.3.3/`（含 `pre-state.json` 基线哈希）。
+    升级后自检：`python scripts/verify-upgrade.py --baseline <pre-state.json>`
+    （C1 容器/C3 卷/C2 版本/C4 integrity/C5 历史哈希/C6 新鲜度/C7 邮件字段）。
+    回滚：把 `docker-compose.yaml` 的 image 改回 `1.3.2-private` 后 `docker compose up -d`。
 
 38. **YAML 里的 `at` 必须加引号**  
     `at: "22:00"`；裸写 `22:00` 会被 YAML 解析成数字，`_parse_at` 会把它当非法时间忽略。
@@ -924,6 +926,9 @@ python cli.py doctor
 | `docs/08-验收报告.md` | 验收与冒烟记录 |
 | `docs/09-私有镜像打包与导入.md` | 内置本机配置的私有镜像打包、导入、运行与验证 |
 | `docs/10-电费监控增强-实施计划.md` | 3 元提醒、动态轮询、日报/周报的计划与实施结果 |
+| `docs/11-计算逻辑审查报告.md` | 计算口径、告警投递与 3 元提醒的风险审查 |
+| `docs/12-3元告警预计可用时长优化建议.md` | 3 元告警预计可用时长的偏差分析与优化算法 |
+| `scripts/backtest_runtime.py` | 预计可用时长新旧口径滚动回测（MAE/MAPE/保守覆盖率） |
 | `dist/IMAGE-MANIFEST.md` | 本机镜像清单（镜像 ID、哈希、构建参数；gitignore，不入库） |
 | `CHANGELOG.md` | 版本变更 |
 
