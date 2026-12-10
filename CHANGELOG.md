@@ -5,6 +5,48 @@
 
 ---
 
+## [1.8.0] - 2026-12-10
+
+**日请求次数与 QQ 邮件发送条数取消全部上限**：轮询频率下限移除，日请求次数不受任何约束。
+版本号 1.7.0 → 1.8.0（能力变更，走次版本）。
+
+### 变更
+
+- **轮询频率下限移除**：`cli.py` 原 `normal = max(300, ...)`（5 分钟）与
+  `low = max(1800, ...)`（30 分钟）两处硬编码改为读新配置 `watch.min_interval_seconds`，
+  **默认 `0` = 不限制**。`--interval` / `--low-interval` 可任意调低。
+- 新增 `watch.min_interval_seconds`（`dezhi/config.py` DEFAULTS、`config.example.yaml`、
+  本机 `config.yaml` 三处同步），作为**一键回滚开关**：设成 300 / 1800 即恢复原下限。
+- `doctor` 新增「频率下限」显示（`无限制` 或具体秒数）；`rate_limit` 行改为
+  「日请求次数与邮件发送条数均不受任何上限约束」。
+- `watch` 启动日志新增 `floor=none|{N}s` 字段。
+- `scripts/acceptance.py` P7-4 新增断言 `min_interval_seconds == 0`。
+- 版本相关默认值同步：`verify-upgrade.py`（`--expect-version` / `--expect-image`）、
+  `build-image.ps1`、`build-private-image.ps1` 全部改为 `1.8.0`。
+
+### 邮件发送（1.5.0 起已无上限，本次复核确认）
+
+- 代码审计确认：`dezhi/alert.py` 中所有 `status="suppressed"` 的 reason **仅有
+  `quiet_hours` 一种**（静默时段，属时间窗口策略，非数量上限）。
+- 1.5.0 已移除 `min_interval_hours`、`repeat.interval_minutes`、`spike.cooldown_hours`、
+  `levels.repeat_interval_minutes`；配置里残留这些键会被静默忽略。
+- 本机 `repeat` / `spike` / `levels` 三档的 `ignore_quiet_hours` 均为 `true`，
+  即低余额、高耗、四级预警**夜间照发**；5 元普通告警静默期挂起后**补记**，邮件不丢。
+- 结论：**QQ 邮件发送条数不受任何上限约束，本次无需改动代码。**
+
+### 风险（明确知悉）
+
+- 高频轮询可能触发平台风控，token 返回 `103` 后**无法自动续期**（C 端只有短信验证码 +
+  `wx.login()`，无密码登录），届时是「查不到」而非「查更多」，需重新抓包。
+- 未填 `room.id` / `room.type` 时每次查询会退回 2 次请求，请求量翻倍。
+- 保留 `min_interval_seconds` 就是为了在风控出现时能立刻降频，无需改代码。
+
+### 运维
+
+- 升级前镜像打 `rollback-1.7.0-private`；数据卷 `dezhi-state`（`external: true`）不动。
+
+---
+
 ## [1.7.0] - 2026-12-10
 
 **轮询频率 60 → 30 分钟**：余额查询从每小时一次改为每 30 分钟一次，结果照常落库

@@ -438,7 +438,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     print(f"mail_threshold: {alert_cfg.get('mail_threshold')} 元（告警，发邮件）")
     print(f"quiet_hours  : {alert_cfg.get('quiet_hours') or '(不静默)'}")
     print(f"defer        : {alert_cfg.get('defer_in_quiet')}")
-    print("rate_limit   : 已取消（邮件发送数量不受任何上限约束）")
+    print("rate_limit   : 已取消（日请求次数与邮件发送条数均不受任何上限约束）")
     print(f"spike        : {'on' if spike.get('enabled') else 'off'} "
           f"{spike.get('threshold')} 元/小时，窗口 {spike.get('window_minutes')} 分钟，"
           f"静默{'不生效' if spike.get('ignore_quiet_hours') else '生效'}")
@@ -455,8 +455,10 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     except ConfigError as exc:
         print(f"levels       : 配置非法 - {exc}")
     watch_cfg = cfg.get("watch", {}) or {}
+    _floor = int(float(watch_cfg.get("min_interval_seconds", 0) or 0))
     print(f"watch        : 正常 {watch_cfg.get('interval_minutes', 30)} 分钟，"
-          f"低余额 {watch_cfg.get('low_interval_minutes', 30)} 分钟")
+          f"低余额 {watch_cfg.get('low_interval_minutes', 30)} 分钟，"
+          f"频率下限 {'无限制' if _floor <= 0 else str(_floor) + ' 秒'}")
     stats_cfg = cfg.get("stats", {}) or {}
     daily = stats_cfg.get("daily_summary", {}) or {}
     weekly = stats_cfg.get("weekly_summary", {}) or {}
@@ -893,11 +895,15 @@ def cmd_watch(args: argparse.Namespace) -> int:
     normal = args.interval if args.interval is not None else int(
         float(watch_cfg.get("interval_minutes", 30) or 30) * 60
     )
-    normal = max(300, int(normal))  # 硬下限 5 分钟，避免高频打第三方接口
     low = args.low_interval if args.low_interval is not None else int(
         float(watch_cfg.get("low_interval_minutes", 30) or 30) * 60
     )
-    low = max(1800, int(low))       # 低余额 30 分钟下限
+    # 频率下限已取消：默认 0 = 不限制，日请求次数不受任何上限约束。
+    # 需要自我保护时在配置里设 watch.min_interval_seconds（如 300 / 1800）即可恢复下限。
+    floor = int(float(watch_cfg.get("min_interval_seconds", 0) or 0))
+    floor = max(0, floor)
+    normal = max(floor, int(normal))
+    low = max(floor, int(low))
     low = min(low, normal)          # 正常间隔更短时，不退化成更慢
     repeat = cfg["alert"].get("repeat", {}) or {}
     repeat_threshold = float(repeat.get("threshold", 3.0))
@@ -907,6 +913,7 @@ def cmd_watch(args: argparse.Namespace) -> int:
     room_code = args.room or cfg["room"].get("code") or ""
     print(
         f"开始监控 room={room_code or '-'} interval={normal}s low={low}s "
+        f"floor={'none' if floor <= 0 else str(floor) + 's'} "
         f"warn={policy.threshold} mail={policy.mail_threshold} "
         f"spike={policy.spike_threshold}/h "
         + (
@@ -1042,9 +1049,9 @@ def build_parser() -> argparse.ArgumentParser:
     sp = sub.add_parser("watch", help="常驻监控 + 阈值/高耗告警")
     sp.add_argument("--room", help="房间编码，缺省读配置")
     sp.add_argument("--interval", type=int, default=None,
-                    help="正常轮询间隔（秒），缺省读 watch.interval_minutes")
+                    help="正常轮询间隔（秒），缺省读 watch.interval_minutes；不设下限")
     sp.add_argument("--low-interval", dest="low_interval", type=int, default=None,
-                    help="低余额轮询间隔（秒），下限 1800，缺省读 watch.low_interval_minutes")
+                    help="低余额轮询间隔（秒），缺省读 watch.low_interval_minutes；不设下限")
     sp.add_argument("--threshold", type=float, default=None, help="预警阈值（元）")
     sp.add_argument("--mail-threshold", dest="mail_threshold", type=float, default=None,
                     help="邮件告警阈值（元）")

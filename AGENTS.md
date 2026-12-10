@@ -12,10 +12,10 @@
 | 项目 | 德智用电小程序宿舍电费余额监控与告警 |
 | 入口 | `cli.py` |
 | Python | 3.10+（本机验证 3.13） |
-| 版本 | `dezhi.__version__ = "1.7.0"`（2026-12-10 轮询频率 60→30 分钟，CHANGELOG 记 `[1.7.0]`） |
+| 版本 | `dezhi.__version__ = "1.8.0"`（2026-12-10 日请求与邮件条数取消全部上限，CHANGELOG 记 `[1.8.0]`） |
 | 测试 | `pytest -q` → **293 passed** |
 | 验收 | `python scripts/acceptance.py` → 离线 31 PASS / 0 FAIL / 6 SKIP |
-| 镜像 | `dezhi-electricity:1.7.0-private`（私有，内置本机配置，**当前运行**）/ `dezhi-electricity:1.2.2`（公开，GitHub Release `v1.2.2`，最新公开版）/ `rollback-1.6.0-private`（= `1.6.0-private`，升级前打标，回滚用）、`1.6.0-private`、`rollback-1.5.0-private`、`1.5.0-private`、`rollback-1.4.0-private`、`1.4.0-private`、`rollback-1.3.3-private`、`1.3.3-private`、`1.3.2-private`、`1.3.1-private`、`1.3.0-private`、`1.2.2`、`1.2.2-private`、`1.2.1`、`1.2.1-private`、`1.2.0`、`1.2.0-private`、`1.1.0-private`（旧镜像，仅回滚用） |
+| 镜像 | `dezhi-electricity:1.8.0-private`（私有，内置本机配置，**当前运行**）/ `dezhi-electricity:1.2.2`（公开，GitHub Release `v1.2.2`，最新公开版）/ `rollback-1.7.0-private`（= `1.7.0-private`，升级前打标，回滚用）、`1.7.0-private`、`rollback-1.6.0-private`、`1.6.0-private`、`rollback-1.5.0-private`、`1.5.0-private`、`rollback-1.4.0-private`、`1.4.0-private`、`rollback-1.3.3-private`、`1.3.3-private`、`1.3.2-private`、`1.3.1-private`、`1.3.0-private`、`1.2.2`、`1.2.2-private`、`1.2.1`、`1.2.1-private`、`1.2.0`、`1.2.0-private`、`1.1.0-private`（旧镜像，仅回滚用） |
 | Docker | Docker Desktop 4.102.0 / Engine 29.10.1，linux/amd64（2026-12-08 实测） |
 | 数据 | SQLite `.state/readings.db`（readings / alerts / meta） |
 | 配置 | `config.yaml` + `.env` + 环境变量；后两者优先级更高 |
@@ -35,7 +35,7 @@
 - C 端小程序只有「短信验证码 + `wx.login()` code」，**没有密码登录**；
   token 只能通过抓包获得，无法自动续期；
 - 只查询本人账号有权限的房间，**不遍历 `roomCode`、不使用他人 token**；
-- 单账号请求频率需遵守 ≥30 分钟一次、每天 ≤50 次；
+- 日请求次数与邮件发送条数**均不受任何上限约束**（1.8.0 起；轮询下限由 `watch.min_interval_seconds` 控制，默认 0 = 不限制）；
 - 不做自动充值、代充、套现、对外查询 API、图形界面。
 
 ---
@@ -133,17 +133,17 @@ python cli.py balance --room YOUR_ROOM_CODE
 2026-12-10 已在 Docker Desktop 4.102.0 / linux-amd64 实际构建并验证：
 
 ```powershell
-# 公开镜像（不含本机配置），默认标签 dezhi-electricity:1.7.0
+# 公开镜像（不含本机配置），默认标签 dezhi-electricity:1.8.0
 .\scripts\build-image.ps1
 
-# 私有镜像（打入 config.yaml / .env，导出 tar），默认标签 1.7.0-private
+# 私有镜像（打入 config.yaml / .env，导出 tar），默认标签 1.8.0-private
 # 注意：.env 已含 DEZHI_TOKEN 时不要加 -IncludeToken（DPAPI 密文解不出会让构建中断）
 .\scripts\build-private-image.ps1
 ```
 
-- 公开镜像：`dezhi-electricity:1.7.0`，来源 `Dockerfile`（**尚未构建/发布**，最新公开版仍是 `1.2.2`）；
-- 私有镜像：`dezhi-electricity:1.7.0-private`（2026-12-10 构建并切换，当前运行），
-  来源 `Dockerfile.private`；升级前镜像已打 `rollback-1.6.0-private` 标签用于回滚；
+- 公开镜像：`dezhi-electricity:1.8.0`，来源 `Dockerfile`（**尚未构建/发布**，最新公开版仍是 `1.2.2`）；
+- 私有镜像：`dezhi-electricity:1.8.0-private`（2026-12-10 构建并切换，当前运行），
+  来源 `Dockerfile.private`；升级前镜像已打 `rollback-1.7.0-private` 标签用于回滚；
 - 产物在 `dist/`（gitignore）：两个 tar、`.sha256`、`IMAGE-MANIFEST.md`（镜像 ID / 哈希以清单为准）；
 - 跨机安装：`docker load -i ...` 后按 `docs/09` 运行。
 
@@ -209,8 +209,9 @@ python cli.py balance --room YOUR_ROOM_CODE
 | `stats.weekly_summary.enabled` | `true` | 每周汇总开关 |
 | `stats.weekly_summary.weekday` | `6` | 0=周一 … 6=周日 |
 | `stats.weekly_summary.at` | `22:00` | 周报发送时间 |
-| `watch.interval_minutes` | `30` | 余额正常时的轮询间隔（48 次/天） |
-| `watch.low_interval_minutes` | `30` | ≤3 元时的轮询间隔（与正常档同值，不再额外加速） |
+| `watch.interval_minutes` | `30` | 余额正常时的轮询间隔 |
+| `watch.low_interval_minutes` | `30` | ≤3 元时的轮询间隔（与正常档同值） |
+| `watch.min_interval_seconds` | `0` | 频率下限（秒）；**0 = 不限制**，设正值恢复保护 |
 | `storage.sqlite` | `.state/readings.db` | SQLite 路径 |
 | `storage.failed_dir` | `.state/failed` | 解析失败落盘目录 |
 
@@ -628,8 +629,8 @@ python scripts/acceptance.py --online
 
 | 服务 | 镜像:标签 | 构建来源 | 状态 | 产物 |
 |---|---|---|---|---|
-| dezhi | `dezhi-electricity:1.7.0-private` | `Dockerfile.private` | **当前运行**（2026-12-10） | `dist/dezhi-electricity-1.7.0-private.tar` |
-| dezhi | `dezhi-electricity:1.6.0-private` | `Dockerfile.private` | 上一版（回滚用，已打 `rollback-1.6.0-private`） | `dist/dezhi-electricity-1.6.0-private.tar` |
+| dezhi | `dezhi-electricity:1.8.0-private` | `Dockerfile.private` | **当前运行**（2026-12-10） | `dist/dezhi-electricity-1.8.0-private.tar` |
+| dezhi | `dezhi-electricity:1.7.0-private` | `Dockerfile.private` | 上一版（回滚用，已打 `rollback-1.7.0-private`） | `dist/dezhi-electricity-1.7.0-private.tar` |
 | dezhi | `dezhi-electricity:1.2.2` | `Dockerfile` | 最新公开版（Release `v1.2.2`） | `dist/dezhi-electricity-1.2.2.tar` |
 
 > 具体镜像 ID、tar 大小、SHA256 一律以 `dist/IMAGE-MANIFEST.md` 的「最新镜像」节为准，
@@ -650,12 +651,12 @@ python scripts/acceptance.py --online
 ### 12.2 构建
 
 ```powershell
-# 公开镜像：不含本机配置，默认标签 dezhi-electricity:1.7.0
-.\scripts\build-image.ps1 -Tag dezhi-electricity:1.7.0
+# 公开镜像：不含本机配置，默认标签 dezhi-electricity:1.8.0
+.\scripts\build-image.ps1 -Tag dezhi-electricity:1.8.0
 
 # 私有镜像：白名单打入 config.yaml / .env，可选解密 token，自动导出 tar
 # .env 已含 DEZHI_TOKEN 时不要加 -IncludeToken（DPAPI 密文解不出会让构建中断）
-.\scripts\build-private-image.ps1 -Tag dezhi-electricity:1.7.0-private
+.\scripts\build-private-image.ps1 -Tag dezhi-electricity:1.8.0-private
 ```
 
 构建参数与依赖：
@@ -709,8 +710,8 @@ docker run -d --name dezhi-electricity --restart unless-stopped `
 docker logs -f --tail 100 dezhi-electricity
 ```
 
-- `watch` 启动后会立即查询一次，随后每 30 分钟一次；启动后不要马上重复
-  `balance` / `report`，避免浪费请求（48 次/天已贴近 ≤50 次上限）；
+- `watch` 启动后会立即查询一次，随后每 30 分钟一次（默认值，可通过 `--interval` 任意调低，
+  1.8.0 起不设下限）；
 - `doctor` 的「本地 token」显示 `(无缓存)` 属正常：token 来自镜像内 `.env` 或 `-e`；
 - token 过期（`AuthError [103]`）时：`docker rm -f dezhi-electricity`，
   重新 `docker run` 并加 `-e DEZHI_TOKEN=...`，或重新构建私有镜像；
@@ -796,9 +797,10 @@ docker logs -f --tail 100 dezhi-electricity
 23. **`today_spend` 可能为 `None`**  
     `today_kwh` 或 `unit_price` 任一缺失就返回 `None`；不要当成 0 元。
 
-24. **请求预算**  
-    房间 id/type 缓存后 `balance` 1 请求；每 30 分钟一次 = 48 请求/天，已贴近 ≤50 次上限。
-    未缓存会变 2 请求（则超预算）；`probe` 是 7 请求；不要并发、不要缩短间隔。
+24. **请求次数无上限**（1.8.0）  
+    房间 id/type 缓存后 `balance` 1 请求；轮询间隔由 `watch.interval_minutes` / `--interval`
+    决定，**不设下限**（`watch.min_interval_seconds` 默认 0）。日请求次数不受任何约束。
+    未缓存会变 2 请求；`probe` 是 7 请求；不要并发。
 
 25. **`watch` 最短 300 秒**  
     `--interval` 有 300 秒硬下限；不要用 `watch` 和外部调度叠加。
@@ -830,8 +832,8 @@ docker logs -f --tail 100 dezhi-electricity
     原两级挂起项会被标记 `cancelled(reason=superseded_by_repeat)`，不要当成异常。
 
 33. **日报/周报依赖 `watch` 常驻**  
-    只用 WorkBuddy 定时跑 `balance` 不会发送日报/周报；轮询间隔现为固定 30 分钟（1.7.0 起
-    正常档与低余额档同值）；需要完整 v1.2 行为时改用 `watch`，不要与外部定时叠加。
+    只用 WorkBuddy 定时跑 `balance` 不会发送日报/周报；轮询间隔默认 30 分钟且不设下限
+    （1.8.0 起 `watch.min_interval_seconds=0`）；需要完整行为时改用 `watch`，不要与外部定时叠加。
 
 34. **汇总覆盖率门槛 75%**  
     日报 24h 需覆盖 ≥18h，周报 7d 需覆盖 ≥126h；不足时邮件写“数据不足”，
@@ -840,9 +842,11 @@ docker logs -f --tail 100 dezhi-electricity
 35. **`summary` 手动命令会新增读数**  
     紧接着跑 `report` 可能显示 `too_close`，属预期；`--send` 不写自动调度去重键。
 
-36. **轮询已贴住请求上限**  
-    自 1.7.0 起正常档与低余额档都是 30 分钟一次 = 48 次/天；未固定电价时再加 1 次缓存刷新，
-    正好 50 次。**低余额档不再有额外加速空间**，不要再并发或缩短间隔。
+36. **频率下限已取消**（1.8.0）  
+    原 `max(300, normal)` / `max(1800, low)` 硬下限已移除，改为读 `watch.min_interval_seconds`
+    （默认 0 = 无限制）。**日请求次数与 QQ 邮件发送条数均不受任何上限约束**。
+    代价：高频轮询可能触发平台风控（token 返回 103），届时是「查不到」而非「查更多」。
+    需要自我保护时把 `min_interval_seconds` 设成 300 / 1800 即可恢复。
 
 37. **代码与运行镜像已同步到 1.3.3**  
     2026-12-09 15:10 构建 `dezhi-electricity:1.3.3-private` 并完成切换
@@ -886,7 +890,7 @@ docker logs -f --tail 100 dezhi-electricity
 - 不要提交：`config.yaml`、`.env`、`.state/`、`dist/`、`*.tar`、`unpacked/`、`.recon/`、
   `recon/certs/`、`recon_report.*`、`candidates.txt`、抓包/证书文件。
 - 私有镜像 tar 只允许本地保存；严禁 `docker push`、上传 GitHub/Gitee/镜像仓库/公开网盘。
-- 不要提高请求频率；单账号 ≥30 分钟一次、日请求 ≤50 次。
+- 请求频率与邮件条数无上限（1.8.0）；需要自我保护时用 `watch.min_interval_seconds`。
 - 不要改 `communicationCode` 的语义；不要把业务错误加入重试。
 - 不要在日志中打印完整 token、授权码或邮箱地址。
 - 公开仓库提交前做一次敏感信息扫描：房间编码、roomId、deviceId、地址、邮箱、

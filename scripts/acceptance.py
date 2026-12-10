@@ -684,6 +684,8 @@ def p7_4() -> str:
     watch = data.get("watch") or {}
     assert int(watch.get("interval_minutes", 0)) == 30, watch
     assert int(watch.get("low_interval_minutes", 0)) == 30, watch
+    # 1.8.0：频率下限默认 0 = 无限制，日请求次数不受任何上限约束
+    assert int(watch.get("min_interval_seconds", -1)) == 0, watch
 
     local = timezone(timedelta(hours=8))
     cfg = {
@@ -696,7 +698,7 @@ def p7_4() -> str:
     wake = next_summary_wake(cfg, sunday)
     expected = datetime(2026, 12, 13, 22, 0, tzinfo=local)
     assert wake == expected, wake
-    return "正常 30 分钟 / 低余额 30 分钟；周日 21:00 的下一次唤醒为 22:00"
+    return "正常 30 分钟 / 低余额 30 分钟 / 频率下限无限制；周日 21:00 的下一次唤醒为 22:00"
 
 
 # ------------------------------------------------------------------- reporting

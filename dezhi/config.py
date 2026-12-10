@@ -177,8 +177,11 @@ DEFAULTS: dict[str, Any] = {
         },
     },
     "watch": {
-        "interval_minutes": 30,          # 余额正常时的轮询间隔（48 次/天，≤50 次约束内）
+        "interval_minutes": 30,          # 余额正常时的轮询间隔
         "low_interval_minutes": 30,      # 余额 ≤ alert.repeat.threshold 时的轮询间隔
+        # 频率下限：0 = 不限制（日请求次数无上限）。设成正数可恢复自我保护，
+        # 例如 300（5 分钟）或 1800（30 分钟）。
+        "min_interval_seconds": 0,
     },
     "storage": {"sqlite": ".state/readings.db", "failed_dir": ".state/failed"},
 }
