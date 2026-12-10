@@ -45,7 +45,7 @@ from dezhi.stats import HourlyRate  # noqa: E402
 LOCAL = timezone(timedelta(hours=8))
 NOW = datetime(2026, 12, 9, 22, 0, tzinfo=LOCAL)
 CODE = "DEMO000000001"
-ROOM = "5-511"
+ROOM = "DEMO-ROOM"
 DEVICE = "METER-DEMO-01"
 PRICE = Decimal("0.5500")
 

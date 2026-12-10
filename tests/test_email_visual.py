@@ -37,7 +37,7 @@ from dezhi.store import ReadingStore
 LOCAL = timezone(timedelta(hours=8))
 NOW = datetime(2026, 12, 9, 22, 0, tzinfo=LOCAL)
 CODE = "TEST000000001"
-ROOM = "5-511"
+ROOM = "DEMO-ROOM"
 DEVICE = "METER-01"
 ISO_RE = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}")
 
@@ -357,7 +357,7 @@ def test_subject_line_does_not_double_prefix_when_tagged():
         "username": "sender@qq.com", "auth_code": "x",
         "recipients": ["me@qq.com"], "subject_prefix": "[德智用电]",
     }}})
-    tagged = "[测试] 【德智用电】5-511 电费余额偏低提醒（余额 1.76 元）"
+    tagged = "[测试] 【德智用电】DEMO-ROOM 电费余额偏低提醒（余额 1.76 元）"
     assert notifier.subject_line(tagged) == tagged
     assert notifier.subject_line("邮件通道自检") == "[德智用电] 邮件通道自检"
 
