@@ -682,7 +682,7 @@ def p7_4() -> str:
 
     data = yaml.safe_load((ROOT / "config.example.yaml").read_text(encoding="utf-8")) or {}
     watch = data.get("watch") or {}
-    assert int(watch.get("interval_minutes", 0)) == 60, watch
+    assert int(watch.get("interval_minutes", 0)) == 30, watch
     assert int(watch.get("low_interval_minutes", 0)) == 30, watch
 
     local = timezone(timedelta(hours=8))
@@ -696,7 +696,7 @@ def p7_4() -> str:
     wake = next_summary_wake(cfg, sunday)
     expected = datetime(2026, 12, 13, 22, 0, tzinfo=local)
     assert wake == expected, wake
-    return "正常 60 分钟 / 低余额 30 分钟；周日 21:00 的下一次唤醒为 22:00"
+    return "正常 30 分钟 / 低余额 30 分钟；周日 21:00 的下一次唤醒为 22:00"
 
 
 # ------------------------------------------------------------------- reporting

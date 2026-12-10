@@ -40,4 +40,5 @@ USER dezhi
 VOLUME ["/app/.state"]
 
 ENTRYPOINT ["python", "cli.py"]
-CMD ["watch", "--interval", "3600"]
+# 30 分钟一次（1800s），与 config.yaml 的 watch.interval_minutes 一致
+CMD ["watch", "--interval", "1800"]

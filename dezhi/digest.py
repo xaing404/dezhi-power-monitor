@@ -18,7 +18,7 @@ from datetime import datetime, timedelta
 from decimal import Decimal
 from typing import Any
 
-from .charts import ChartImage, build_charts
+from .charts import ChartImage, build_balance_chart, build_charts
 from .levels import LevelSpec
 from .models import BalanceReading
 from .stats import (
@@ -158,13 +158,33 @@ def build_digest(
         try:
             charts = build_charts(
                 series,
-                width=float(settings.get("width", 7.2) or 7.2),
-                height=float(settings.get("height", 2.9) or 2.9),
-                dpi=int(settings.get("dpi", 150) or 150),
+                width=float(settings.get("width", 5.5) or 5.5),
+                height=float(settings.get("height", 2.2) or 2.2),
+                dpi=int(settings.get("dpi", 110) or 110),
             )
         except Exception as exc:  # noqa: BLE001 - 图表失败不影响预警
             chart_error = f"{type(exc).__name__}: {exc}"
             log.warning("图表生成失败 room=%s: %s", room_code or "-", chart_error)
+
+    # 5b) 余额历史折线（有足够读数才画；不足时静默跳过，模板不会留空块）
+    # 主图失败说明绘图链路本身不可用，此时不再尝试第二张图——避免出现
+    # 「chart_error 已记录但 charts 里还有一张图」的自相矛盾状态。
+    if not chart_error and settings.get("enabled", True) and room_code:
+        try:
+            history = store.readings_between(
+                room_code, moment - timedelta(days=7), moment,
+            )
+            points = [(row.get("_ts"), row.get("amount")) for row in history]
+            balance_img = build_balance_chart(
+                points,
+                width=float(settings.get("width", 5.5) or 5.5),
+                height=float(settings.get("balance_height", 1.9) or 1.9),
+                dpi=int(settings.get("dpi", 110) or 110),
+            )
+            if balance_img is not None:
+                charts.append(balance_img)
+        except Exception as exc:  # noqa: BLE001 - 余额图失败不影响主图与预警
+            log.warning("余额历史图生成失败 room=%s: %s", room_code or "-", exc)
 
     return {
         "level": level,

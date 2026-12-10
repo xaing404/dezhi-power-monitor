@@ -160,9 +160,11 @@ DEFAULTS: dict[str, Any] = {
         "unit_price_ttl_hours": 24,      # 电价缓存时长（仅未固定电价时生效）
         "charts": {
             "enabled": True,             # 邮件内嵌 PNG 图表（需要 matplotlib）
-            "width": 7.2,                # 英寸，150dpi 下约 1080px，手机端清晰
-            "height": 2.9,
-            "dpi": 150,
+            # 图宽按邮件正文显示宽度（552px）设计：5.5in × 110dpi ≈ 605px，
+            # 客户端几乎 1:1 展示，8pt 轴标签不会被缩成 8px 的蚂蚁字。
+            "width": 5.5,
+            "height": 2.2,
+            "dpi": 110,
         },
         "daily_summary": {
             "enabled": True,
@@ -175,7 +177,7 @@ DEFAULTS: dict[str, Any] = {
         },
     },
     "watch": {
-        "interval_minutes": 60,          # 余额正常时的轮询间隔
+        "interval_minutes": 30,          # 余额正常时的轮询间隔（48 次/天，≤50 次约束内）
         "low_interval_minutes": 30,      # 余额 ≤ alert.repeat.threshold 时的轮询间隔
     },
     "storage": {"sqlite": ".state/readings.db", "failed_dir": ".state/failed"},

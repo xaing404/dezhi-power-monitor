@@ -107,7 +107,12 @@ def esc(value: Any) -> str:
 
 
 def _td(style: str, inner: str, *, extra: str = "") -> str:
-    return f'<td{extra} style="{style}">{inner}</td>'
+    """卡片表格里的一个**完整行**。
+
+    必须自带 ``<tr>``：裸 ``<td>`` 连续出现时，浏览器会把它们并进同一个隐式行，
+    于是品牌头、Hero、卡片、页脚全被挤成一行横向排列（实测截图确认）。
+    """
+    return f'<tr><td{extra} style="{style}">{inner}</td></tr>'
 
 
 # ---------------------------------------------------------------- 品牌头部
@@ -199,19 +204,28 @@ def hero(
 
 
 # ------------------------------------------------------------------ 卡片组
-def stat_grid(items: Sequence[tuple[str, str, str | None]], cols: int = 3) -> str:
+def stat_grid(items: Sequence[Sequence[str | None]], cols: int = 3) -> str:
     """等宽统计卡片网格。
 
     每张卡片：标签（小号灰）/ 数值（加粗深色）/ 辅助说明（更小更淡）。
     用 table 排版保证 Outlook 与 QQ 邮箱一致；卡片之间靠单元格 padding 留缝，
     不用 margin（Outlook 会吃掉 table 外的 margin）。
+
+    第三项之后可以再给一个 ``tone``（``ok`` / ``warn`` / ``alert`` / ``danger`` /
+    ``brand``）：数值按语义状态着色，用于「环比上涨 / 下降」这类需要一眼分辨方向的
+    指标。只给三元组时行为与旧版完全一致。
     """
     if not items:
         return ""
     cols = max(1, int(cols))
     width = 100 // cols
     cells: list[str] = []
-    for label, value, sub in items:
+    for item in items:
+        label = item[0] if len(item) > 0 else ""
+        value = item[1] if len(item) > 1 else ""
+        sub = item[2] if len(item) > 2 else ""
+        tone = item[3] if len(item) > 3 else ""
+        value_color = status_colors(str(tone))[0] if tone else INK
         sub_html = (
             f'<div style="font-size:{FS_SUB}px;color:{FAINT};margin-top:4px;'
             f'line-height:1.5;">{esc(sub)}</div>'
@@ -223,7 +237,7 @@ def stat_grid(items: Sequence[tuple[str, str, str | None]], cols: int = 3) -> st
             f'border-radius:{RADIUS}px;padding:12px 14px;">'
             f'<div style="font-size:{FS_LABEL}px;color:{MUTED};line-height:1.4;">'
             f"{esc(label)}</div>"
-            f'<div style="font-size:{FS_VALUE}px;font-weight:600;color:{INK};'
+            f'<div style="font-size:{FS_VALUE}px;font-weight:600;color:{value_color};'
             f'margin-top:5px;line-height:1.3;">{esc(value)}</div>{sub_html}</div></td>'
         )
     rows: list[str] = []
@@ -259,7 +273,7 @@ def detail_table(rows: Sequence[tuple[str, str]], *, zebra: bool = True) -> str:
     return (
         '<table role="presentation" width="100%" cellpadding="0" cellspacing="0" '
         f'style="border-collapse:collapse;border:1px solid {LINE_SOFT};'
-        f'border-radius:{RADIUS}px;overflow:hidden;">{"".join(body)}</table>'
+        f'border-radius:{RADIUS}px;">{"".join(body)}</table>'
     )
 
 
@@ -320,8 +334,19 @@ def empty_data_box(text: str, *, detail: str = "") -> str:
 
 
 # ------------------------------------------------------------------ 提示条
-def callout(title: str, text: str, *, status: str = "brand", actions: Sequence[str] = ()) -> str:
-    """左色条提示块：用于「建议做什么」。``actions`` 是逐条的操作步骤。"""
+def callout(
+    title: str,
+    text: str,
+    *,
+    status: str = "brand",
+    actions: Sequence[str] = (),
+    extra_html: str = "",
+) -> str:
+    """左色条提示块：用于「建议做什么」。``actions`` 是逐条的操作步骤。
+
+    ``extra_html`` 是已渲染好的 HTML（例如命令块），不要再转义——
+    操作指引里的命令需要保留等宽排版，转义会破坏 ``<code>`` 语义。
+    """
     color, background, border = status_colors(status)
     action_html = ""
     if actions:
@@ -331,6 +356,13 @@ def callout(title: str, text: str, *, status: str = "brand", actions: Sequence[s
             for index, item in enumerate(actions, start=1)
         )
         action_html = f'<div style="margin-top:8px;">{items}</div>'
+    if extra_html:
+        action_html += (
+            f'<div style="margin-top:10px;padding:10px 12px;background:{WHITE};'
+            f'border:1px solid {border};border-radius:{RADIUS}px;font-family:'
+            f"Consolas,'Courier New',monospace;font-size:{FS_LABEL}px;color:{INK};"
+            f'line-height:1.9;word-break:break-word;">{extra_html}</div>'
+        )
     return (
         f'<div style="background:{background};border:1px solid {border};'
         f'border-left:4px solid {color};border-radius:{RADIUS}px;padding:14px 16px;">'
@@ -339,6 +371,28 @@ def callout(title: str, text: str, *, status: str = "brand", actions: Sequence[s
         f'<div style="font-size:{FS_BODY}px;color:{INK_SOFT};line-height:1.7;">'
         f"{esc(text)}</div>{action_html}</div>"
     )
+
+
+def command_block(commands: Sequence[str], *, note: str = "") -> str:
+    """命令块：一条命令一行，等宽字体 + 保留缩进。
+
+    返回的是**已渲染好的 HTML**，直接塞进 :func:`callout` 的 ``extra_html``。
+    ``white-space`` 在 QQ 邮箱里会被重写，所以缩进用 ``&nbsp;`` 实体硬编码，
+    换行用 ``<br>``——不依赖任何 CSS 行为。
+    """
+    lines: list[str] = []
+    for command in commands:
+        text = str(command).replace("\t", "    ")
+        leading = len(text) - len(text.lstrip(" "))
+        body = esc(text.lstrip(" ")).replace("  ", "&nbsp;&nbsp;")
+        lines.append(f"{'&nbsp;' * leading}{body}")
+    inner = "<br>".join(lines)
+    if note:
+        inner += (
+            f'<div style="margin-top:8px;font-family:{FONT};font-size:{FS_SUB}px;'
+            f'color:{MUTED};line-height:1.6;">{esc(note)}</div>'
+        )
+    return inner
 
 
 def notice(text: str, *, status: str = "warn", label: str = "") -> str:

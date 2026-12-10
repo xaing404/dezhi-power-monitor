@@ -229,7 +229,8 @@ def test_render_alert_contains_balance_metrics():
     )
 
     assert "1-101" in subject
-    assert "5.00" in subject
+    # 标题只放「哪个房间 + 多少钱」：阈值属于正文，塞进标题只会让收件箱更难扫
+    assert "余额 7.53 元" in subject
     assert "今日已花费" in body
     assert "最近一小时" in body
     assert "76.8 小时（3.2 天）" in body
@@ -244,10 +245,11 @@ def test_render_spike_contains_rate_and_window():
     )
     subject, body, _ = render_spike(reading(), cfg, rate)
 
-    assert "短时用电异常" in subject
+    assert "短时异常高耗" in subject
     assert "4.50 元/小时" in subject
     assert "窗口花费" in body
-    assert "4.50 元 / 60 分钟" in body
+    assert "4.50 元" in body
+    assert "近 7 天平均" not in body  # 未给基线时不编造「平时水平」
 
 
 # ------------------------------------------------------------------ docs/14 P1-3

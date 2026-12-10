@@ -9,7 +9,7 @@
     python cli.py alerts --room YOUR_ROOM_CODE
     python cli.py notify-test            # 发一封测试邮件，验证 SMTP
     python cli.py probe                  # 探测候选端点，输出判定表
-    python cli.py watch --interval 3600  # 常驻监控（余额 + 短时高耗）
+    python cli.py watch --interval 1800  # 常驻监控（余额 + 短时高耗）
     python cli.py maintenance --days 90  # 清理 90 天前的读数与告警
 """
 
@@ -40,7 +40,7 @@ from dezhi.notify import (
     render_daily_summary,
     render_level_alert,
     render_repeat,
-    render_report,
+    render_self_test,
     render_spike,
     render_weekly_summary,
 )
@@ -128,6 +128,57 @@ def _send_level_email(
         return True
 
 
+def _spike_baseline(store, reading) -> dict[str, Any] | None:
+    """短时高耗邮件用的「平时用电水平」：近 7 天日均 ÷ 24 = 元/小时。
+
+    历史不足时返回 ``None``，模板会写「暂无法对比平时用电水平」——
+    不给数字比编一个数字更诚实。任何取数异常都降级为 None，不阻断告警。
+    """
+    if store is None or reading is None or reading.room is None:
+        return None
+    room_code = reading.room.room_code or ""
+    if not room_code:
+        return None
+    try:
+        burn = store.daily_burn(room_code, days=7, now=reading.fetched_at)
+    except Exception as exc:  # noqa: BLE001 - 基线只是增强
+        logging.debug("高耗基线计算失败：%s", exc)
+        return None
+    if burn is None or burn <= 0:
+        return None
+    return {"avg_daily": burn, "days": 7}
+
+
+def _last_repeat_alert(store, reading, decision) -> dict[str, Any] | None:
+    """上一条**已发送**的低余额提醒，用于展示「距上次通知的状态变化」。
+
+    当前这条告警在 ``_evaluate_repeat`` 里已经写库，所以取最近两条并把
+    ``decision.alert_id`` 自己排除掉；拿不到就返回 None，模板退化为
+    「较上一条读数」。
+    """
+    if store is None or reading is None or reading.room is None:
+        return None
+    room_code = reading.room.room_code or ""
+    if not room_code:
+        return None
+    try:
+        rows = store.alerts(room_code, kind=KIND_REPEAT, status="sent", limit=3)
+    except Exception as exc:  # noqa: BLE001
+        logging.debug("上次提醒查询失败：%s", exc)
+        return None
+    for row in rows:
+        if decision.alert_id is not None and row.get("id") == decision.alert_id:
+            continue
+        at = parse_ts(row.get("sent_at") or row.get("created_at"))
+        minutes = None
+        if at is not None and reading.fetched_at is not None:
+            minutes = round((reading.fetched_at - at).total_seconds() / 60.0, 1)
+            if minutes < 0:
+                minutes = None
+        return {"amount": row.get("amount"), "at": at, "minutes": minutes}
+    return None
+
+
 def deliver_email(
     cfg: dict[str, Any],
     decision: AlertDecision,
@@ -152,7 +203,10 @@ def deliver_email(
                 raise RuntimeError("缺少 store，无法生成统计与图表")
             _send_level_email(cfg, decision, notifier, reading, store)
         elif decision.kind == KIND_SPIKE and rate is not None:
-            subject, body, html = render_spike(reading, cfg, rate)
+            subject, body, html = render_spike(
+                reading, cfg, rate,
+                baseline=_spike_baseline(store, reading),
+            )
             notifier.send(subject, body, html)
         elif decision.kind == KIND_REPEAT:
             # context 自带 days_left/hours_left 时以它为准（与邮件里的日均同源）；
@@ -163,6 +217,7 @@ def deliver_email(
                 payload["days_left"] = days_left
             if payload.get("hours_left") is None:
                 payload["hours_left"] = hours_left
+            payload["last_alert"] = _last_repeat_alert(store, reading, decision)
             subject, body, html = render_repeat(reading, cfg, **payload)
             notifier.send(subject, body, html)
         else:
@@ -400,7 +455,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     except ConfigError as exc:
         print(f"levels       : 配置非法 - {exc}")
     watch_cfg = cfg.get("watch", {}) or {}
-    print(f"watch        : 正常 {watch_cfg.get('interval_minutes', 60)} 分钟，"
+    print(f"watch        : 正常 {watch_cfg.get('interval_minutes', 30)} 分钟，"
           f"低余额 {watch_cfg.get('low_interval_minutes', 30)} 分钟")
     stats_cfg = cfg.get("stats", {}) or {}
     daily = stats_cfg.get("daily_summary", {}) or {}
@@ -579,15 +634,12 @@ def cmd_notify_test(args: argparse.Namespace) -> int:
     if getattr(args, "chart", False):
         return _notify_test_chart(cfg, notifier)
 
-    subject = "邮件通道自检"
-    body = (
-        "这是一封测试邮件，收到即说明 SMTP 配置正确。\n\n"
-        f"发件账号：{notifier.username}\n"
-        f"收件人：{', '.join(notifier.recipients)}\n"
-        f"时间：{datetime.now().astimezone():%Y-%m-%d %H:%M:%S}\n"
+    subject, body, html = render_self_test(
+        sender=notifier.username,
+        recipients=notifier.recipients,
     )
     try:
-        notifier.send(subject, body)
+        notifier.send(subject, body, html)
     except NotifyError as exc:
         print(f"发送失败    : {exc}")
         return 1
@@ -646,10 +698,12 @@ def cmd_summary(args: argparse.Namespace) -> int:
         print(dump(report))
         return 0
 
+    last_reading = reading_for_summary(cfg, svc)
+    charts, chart_error = _summary_charts(cfg, svc.store, last_reading)
     if args.kind == "daily":
-        subject, body, html = render_daily_summary(report)
+        subject, body, html = render_daily_summary(report, charts=charts)
     else:
-        subject, body, html = render_weekly_summary(report)
+        subject, body, html = render_weekly_summary(report, charts=charts)
     print(f"主题        : {subject}")
     print(body)
     if not args.send:
@@ -661,13 +715,44 @@ def cmd_summary(args: argparse.Namespace) -> int:
     if not ready:
         print(f"未发送      : {why}")
         return 2
+    if chart_error:
+        print(f"图表        : 未生成（{chart_error}）")
+    elif charts:
+        print(f"图表        : {len(charts)} 张")
+    else:
+        print("图表        : 历史数据不足，邮件不含趋势图")
     try:
-        notifier.send(subject, body, html)
+        notifier.send(subject, body, html, images=[c.as_tuple() for c in charts])
     except NotifyError as exc:
         print(f"发送失败    : {exc}")
         return 1
     print("\n已发送      : 手动发送不写入自动调度去重键")
     return 0
+
+
+def reading_for_summary(cfg: dict[str, Any], svc: DezhiService):
+    """取库里最后一条读数构造 BalanceReading，供手动汇总生成图表。
+
+    ``svc.summary()`` 内部已经查过一次余额，但返回值只有统计字典；
+    图表需要「读数时刻 + 电价 + 房间」，这里按同一房间回读一次，失败返回 None
+    （调用方拿不到读数时就不出图，邮件正文照发）。
+    """
+    room_code = cfg.get("room", {}).get("code") or ""
+    row = svc.store.last(room_code) if room_code else None
+    if not row:
+        return None
+    amount = to_decimal(row.get("amount"))
+    room = Room(
+        room_code=row.get("room_code") or room_code,
+        name=row.get("room_name") or cfg.get("room", {}).get("name"),
+        device_id=cfg.get("room", {}).get("device_id"),
+    )
+    return BalanceReading(
+        amount=amount,
+        room=room,
+        fetched_at=parse_ts(row.get("fetched_at")) or datetime.now().astimezone(),
+        unit_price=to_decimal(cfg.get("stats", {}).get("unit_price")),
+    )
 
 
 def cmd_probe(args: argparse.Namespace) -> int:
@@ -712,6 +797,41 @@ def cmd_probe(args: argparse.Namespace) -> int:
     return 0
 
 
+def _summary_charts(cfg: dict[str, Any], store, reading, *, days: int = 7):
+    """为日报 / 周报生成图表；任何失败都降级为「无图」，绝不阻断汇总发送。
+
+    复用 ``dezhi.charts``（与四级预警邮件同一套 PNG + CID 能力），
+    不重复造绘图逻辑；matplotlib 缺失或字体不可用时返回空列表，
+    模板会渲染「暂无足够数据」而不是一张空白图。
+    """
+    room_code = reading.room.room_code if (reading and reading.room) else ""
+    if not room_code:
+        return [], None
+    settings = ((cfg or {}).get("stats", {}) or {}).get("charts", {}) or {}
+    if not settings.get("enabled", True):
+        return [], None
+    try:
+        from dezhi.charts import build_charts
+        from dezhi.stats import daily_series, timezone_of
+
+        series = daily_series(
+            store, room_code, days=days, now=reading.fetched_at,
+            unit_price=reading.unit_price, tz=timezone_of(cfg),
+        )
+        if not series:
+            return [], None
+        charts = build_charts(
+            series,
+            width=float(settings.get("width", 5.5) or 5.5),
+            height=float(settings.get("height", 2.2) or 2.2),
+            dpi=int(settings.get("dpi", 110) or 110),
+        )
+        return charts, None
+    except Exception as exc:  # noqa: BLE001 - 图表只是增强，不能拖垮汇总
+        logging.warning("汇总图表生成失败，降级为无图：%s", exc)
+        return [], f"{type(exc).__name__}: {exc}"
+
+
 def _maybe_summaries(svc: DezhiService, cfg: dict[str, Any], reading) -> None:
     """到点发送日报 / 周报，按天 / ISO 周去重。"""
     now = reading.fetched_at
@@ -728,13 +848,14 @@ def _maybe_summaries(svc: DezhiService, cfg: dict[str, Any], reading) -> None:
             report = summary_mod.build_summary(
                 kind, svc.store, reading, unit_price=reading.unit_price, now=now
             )
+            charts, _chart_error = _summary_charts(cfg, svc.store, reading)
             if kind == "daily":
-                subject, body, html = render_daily_summary(report)
+                subject, body, html = render_daily_summary(report, charts=charts)
             else:
-                subject, body, html = render_weekly_summary(report)
-            notifier.send(subject, body, html)
+                subject, body, html = render_weekly_summary(report, charts=charts)
+            notifier.send(subject, body, html, images=[c.as_tuple() for c in charts])
             summary_mod.mark_sent(kind, svc.store, now)
-            logging.info("汇总已发送 kind=%s at=%s", kind, report.get("at"))
+            logging.info("汇总已发送 kind=%s at=%s charts=%d", kind, report.get("at"), len(charts))
         except NotifyError as exc:
             logging.warning("%s 汇总发送失败：%s", kind, exc)
 
@@ -770,7 +891,7 @@ def cmd_watch(args: argparse.Namespace) -> int:
     notifier = svc.notifier
     watch_cfg = cfg.get("watch", {}) or {}
     normal = args.interval if args.interval is not None else int(
-        float(watch_cfg.get("interval_minutes", 60) or 60) * 60
+        float(watch_cfg.get("interval_minutes", 30) or 30) * 60
     )
     normal = max(300, int(normal))  # 硬下限 5 分钟，避免高频打第三方接口
     low = args.low_interval if args.low_interval is not None else int(
@@ -836,7 +957,7 @@ def cmd_watch(args: argparse.Namespace) -> int:
 
         interval = normal
         # 查询失败时 reading 为 None：沿用库里最后一条读数的余额判断快慢档，
-        # 不能因为一次网络抖动就退化成 normal（60 分钟），那会把断档直接翻倍。
+        # 不能因为一次网络抖动就退化成 normal（30 分钟），那会把断档直接翻倍。
         amount = reading.amount if reading is not None else _last_known_amount(
             svc.store, room_code
         )

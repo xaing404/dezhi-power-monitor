@@ -20,7 +20,7 @@ from __future__ import annotations
 import io
 import logging
 from dataclasses import dataclass
-from datetime import date
+from datetime import date, datetime
 from decimal import Decimal
 from functools import lru_cache
 from typing import Any, Sequence
@@ -194,9 +194,9 @@ def _bar_chart(
 def build_charts(
     series: Sequence[Any],
     *,
-    width: float = 7.2,
-    height: float = 2.9,
-    dpi: int = 150,
+    width: float = 5.5,
+    height: float = 2.2,
+    dpi: int = 110,
 ) -> list[ChartImage]:
     """生成两张图：每日用电量（kWh）与每日电费（元）。
 
@@ -230,3 +230,94 @@ def build_charts(
         ChartImage(cid="chart_usage", filename="usage.png", data=kwh_png),
         ChartImage(cid="chart_cost", filename="cost.png", data=fee_png),
     ]
+
+
+BALANCE_COLOR = "#0ea5e9"
+
+
+def build_balance_chart(
+    points: Sequence[tuple[datetime, Any]],
+    *,
+    width: float = 5.5,
+    height: float = 1.9,
+    dpi: int = 110,
+    days: int = 7,
+) -> ChartImage | None:
+    """余额历史折线图（可选图）。
+
+    ``points`` 是 ``[(时间, 余额)]`` 的升序序列。少于 3 个点、或时间跨度为 0 时
+    返回 ``None``——**不画一张只有两个点的「趋势图」冒充分析**，模板会直接不显示
+    这一块，读者不会看到一张毫无信息量的空图。
+
+    与柱状图共用同一套配色与字体策略：中文字体缺失时整体切英文标签。
+    """
+    clean: list[tuple[datetime, float]] = []
+    for stamp, value in points:
+        if stamp is None or value is None:
+            continue
+        try:
+            clean.append((stamp, float(value)))
+        except (TypeError, ValueError):
+            continue
+    if len(clean) < 3:
+        return None
+    clean.sort(key=lambda item: item[0])
+    span_hours = (clean[-1][0] - clean[0][0]).total_seconds() / 3600.0
+    if span_hours <= 0:
+        return None
+
+    import matplotlib
+
+    matplotlib.use("Agg", force=False)
+    from matplotlib import pyplot as plt
+
+    font = _cjk_font()
+    cjk = font is not None
+    if cjk:
+        plt.rcParams["font.family"] = [font]
+    plt.rcParams["axes.unicode_minus"] = False
+
+    start = clean[0][0]
+    xs = [(stamp - start).total_seconds() / 3600.0 for stamp, _ in clean]
+    ys = [value for _, value in clean]
+
+    fig, ax = plt.subplots(figsize=(width, height), dpi=dpi)
+    fig.patch.set_facecolor("#ffffff")
+    ax.set_facecolor("#ffffff")
+
+    ax.plot(xs, ys, color=BALANCE_COLOR, linewidth=1.8, zorder=3)
+    ax.fill_between(xs, ys, min(ys) * 0.98 if min(ys) > 0 else 0,
+                    color=BALANCE_COLOR, alpha=0.10, zorder=2)
+    ax.scatter([xs[-1]], [ys[-1]], color=BALANCE_COLOR, s=18, zorder=4)
+    ax.annotate(
+        f"{ys[-1]:.2f}",
+        xy=(xs[-1], ys[-1]),
+        xytext=(-4, 8), textcoords="offset points",
+        ha="right", fontsize=8, color="#111827", zorder=5,
+    )
+
+    # 最多 4 个刻度：手机端 351px 宽时 6 个「12-03 00:00」会挤成一片
+    step = max(1, len(clean) // 4)
+    ticks = list(range(0, len(clean), step))
+    if ticks[-1] != len(clean) - 1:
+        ticks.append(len(clean) - 1)
+    stamp_fmt = "%m-%d" if span_hours > 48 else "%H:%M"
+    ax.set_xticks([xs[i] for i in ticks])
+    ax.set_xticklabels([clean[i][0].strftime(stamp_fmt) for i in ticks])
+
+    low, high = min(ys), max(ys)
+    pad = max((high - low) * 0.18, 0.05)
+    ax.set_ylim(max(0.0, low - pad), high + pad)
+    _style(
+        ax,
+        title=f"近 {days} 天余额变化" if cjk else f"{days}-Day Balance",
+        ylabel="余额（元）" if cjk else "CNY",
+        cjk=cjk,
+    )
+
+    fig.tight_layout()
+    buf = io.BytesIO()
+    fig.savefig(buf, format="png", facecolor="#ffffff", bbox_inches="tight",
+                pad_inches=0.12)
+    plt.close(fig)
+    return ChartImage(cid="chart_balance", filename="balance.png", data=buf.getvalue())

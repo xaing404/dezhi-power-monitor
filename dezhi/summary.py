@@ -270,6 +270,14 @@ def build_daily_summary(
     current = window(store, code, moment - timedelta(hours=24), moment)
     previous = window(store, code, moment - timedelta(hours=48), moment - timedelta(hours=24))
     week = window(store, code, moment - timedelta(days=7), moment)
+    # 「今日」与「最近 24 小时」是两个口径：日报 22:00 发出时，今日只覆盖 22 小时，
+    # 而 24 小时窗口会带上前一天晚上的用电。两个都给，读者才知道哪个是当天账。
+    # 恰好 00:00:00 时窗口长度为 0，store.window_usage 会拒绝 end<=start，这里直接给空窗口。
+    today_start = moment.replace(hour=0, minute=0, second=0, microsecond=0)
+    today = (
+        window(store, code, today_start, moment) if moment > today_start
+        else WindowUsage(None, 0, 0.0, 0.0, False)
+    )
 
     avg7 = _avg_per_day(week, 7)
     avg7_kwh = None
@@ -289,6 +297,8 @@ def build_daily_summary(
         "unit_price": str(price) if price is not None else None,
         "usage": current.as_dict(price),
         "prev_usage": previous.as_dict(price),
+        "today": today.as_dict(price),
+        "today_start": today_start.isoformat(timespec="seconds"),
         "delta_prev": str(delta_prev) if delta_prev is not None else None,
         "delta_prev_text": _signed2(delta_prev),
         "delta_prev_pct": _delta_pct(delta_prev, previous.spend),

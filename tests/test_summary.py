@@ -302,7 +302,7 @@ def test_render_daily_summary_contains_fields(store):
 
     subject, body, html = render_daily_summary(report)
 
-    assert "用电日报" in subject
+    assert "每日用电报告" in subject
     assert "最近 24 小时" in body
     assert "较前 24 小时：-8.80 元（-88.0%）" in body
     assert "近 7 天日均" not in body
@@ -319,7 +319,7 @@ def test_render_weekly_summary_contains_fields(store):
 
     subject, body, html = render_weekly_summary(report)
 
-    assert "用电周报" in subject
+    assert "每周用电分析" in subject
     assert "环比：-10.00 元（-50.0%）" in body
     assert "每日平均：1.43 元/天（2.60 kWh/天）" in body
     assert "<table" in html
@@ -387,3 +387,29 @@ def test_avg_per_day_uses_coverage(store):
     avg = _avg_per_day(usage, 7)
     assert avg is not None
     assert float(avg) == pytest.approx(4.00, abs=0.05)
+
+
+def test_daily_summary_at_midnight_has_empty_today_window(store):
+    """恰好 00:00:00 时「今日」窗口长度为 0，不能抛 ValueError（1.6.0 新增字段的边界）。"""
+    midnight = datetime(2026, 12, 8, 0, 0, tzinfo=LOCAL)
+    save(store, "50.00", midnight - timedelta(hours=1))
+    save(store, "49.90", midnight)
+
+    report = build_daily_summary(store, reading("49.90", midnight), now=midnight)
+
+    assert report["today"]["samples"] == 0
+    assert report["today"]["spend_text"] is None
+    assert report["today_start"] == midnight.isoformat(timespec="seconds")
+
+
+def test_daily_summary_at_midnight_has_empty_today_window(store):
+    """恰好 00:00:00 时「今日」窗口长度为 0，不能抛 ValueError（1.6.0 新增字段的边界）。"""
+    midnight = datetime(2026, 12, 8, 0, 0, tzinfo=LOCAL)
+    save(store, "50.00", midnight - timedelta(hours=1))
+    save(store, "49.90", midnight)
+
+    report = build_daily_summary(store, reading("49.90", midnight), now=midnight)
+
+    assert report["today"]["samples"] == 0
+    assert report["today"]["spend_text"] is None
+    assert report["today_start"] == midnight.isoformat(timespec="seconds")
