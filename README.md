@@ -436,6 +436,10 @@ docker run -d --name dezhi-electricity --restart unless-stopped `
 
 ---
 
+### 服务端只读余额采集
+
+在 Linux 上使用 `compose.collector.yaml`，由真实德智网关查询余额，向职航写入一条快照。运行配置只需要房间和网关参数，德智 Token 由独立的只读文件注入。安装与验证见 [服务器电费查询安全方案](docs/17-服务器电费查询安全方案.md)。
+
 ## 9. 数据与安全
 
 - 只存储余额读数、告警记录和少量缓存（电价、日报日期），不存储姓名、手机号；
