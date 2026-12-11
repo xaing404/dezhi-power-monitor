@@ -20,7 +20,7 @@ import json
 import logging
 import sys
 import time
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -114,7 +114,9 @@ def _send_level_email(
             cfg, store, reading, level=level, threshold=threshold,
             now=reading.fetched_at,
         )
-        subject, body, html, images = render_level_alert(reading, cfg, decision, digest)
+        subject, body, html, images = render_level_alert(
+            reading, cfg, decision, digest, balance_chart=_mail_balance_chart(cfg, store, reading),
+        )
         notifier.send(subject, body, html, images=images)
         return True
     except NotifyError:
@@ -202,12 +204,14 @@ def deliver_email(
             if store is None:
                 raise RuntimeError("缺少 store，无法生成统计与图表")
             _send_level_email(cfg, decision, notifier, reading, store)
-        elif decision.kind == KIND_SPIKE and rate is not None:
+            return
+        balance_chart = _mail_balance_chart(cfg, store, reading)
+        if decision.kind == KIND_SPIKE and rate is not None:
             subject, body, html = render_spike(
                 reading, cfg, rate,
                 baseline=_spike_baseline(store, reading),
+                balance_chart=balance_chart,
             )
-            notifier.send(subject, body, html)
         elif decision.kind == KIND_REPEAT:
             # context 自带 days_left/hours_left 时以它为准（与邮件里的日均同源）；
             # context 给不出数（None）时用 unify_runtime_caliber 的兜底值补位，
@@ -218,13 +222,15 @@ def deliver_email(
             if payload.get("hours_left") is None:
                 payload["hours_left"] = hours_left
             payload["last_alert"] = _last_repeat_alert(store, reading, decision)
-            subject, body, html = render_repeat(reading, cfg, **payload)
-            notifier.send(subject, body, html)
+            subject, body, html = render_repeat(reading, cfg, **payload, balance_chart=balance_chart)
         else:
             subject, body, html = render_alert(
                 reading, cfg, level="critical", rate=rate,
-                days_left=days_left, hours_left=hours_left,
+                days_left=days_left, hours_left=hours_left, balance_chart=balance_chart,
             )
+        if balance_chart:
+            notifier.send(subject, body, html, images=[balance_chart.as_tuple()])
+        else:
             notifier.send(subject, body, html)
     except NotifyError as exc:
         logging.error("邮件发送失败：%s", exc)
@@ -680,7 +686,9 @@ def _notify_test_chart(cfg: dict[str, Any], notifier: EmailNotifier) -> int:
     )
     digest = build_digest(cfg, svc.store, reading, level=spec,
                           threshold=to_decimal(3.0), now=reading.fetched_at)
-    subject, body, html, images = render_level_alert(reading, cfg, decision, digest)
+    subject, body, html, images = render_level_alert(
+        reading, cfg, decision, digest, balance_chart=_mail_balance_chart(cfg, svc.store, reading),
+    )
     print(f"图表        : {len(images)} 张"
           + (f"（失败：{digest.get('chart_error')}）" if digest.get("chart_error") else ""))
     try:
@@ -799,6 +807,28 @@ def cmd_probe(args: argparse.Namespace) -> int:
     return 0
 
 
+def _mail_balance_chart(cfg: dict[str, Any], store, reading):
+    """从最近 24 小时的房间读数生成邮件小图，取数或绘图失败时跳过。"""
+    if store is None or reading is None or reading.room is None or not reading.room.room_code:
+        return None
+    settings = ((cfg or {}).get("stats", {}) or {}).get("charts", {}) or {}
+    if not settings.get("enabled", True):
+        return None
+    try:
+        from dezhi.charts import build_compact_balance_chart
+        from dezhi.stats import timezone_of
+
+        end = reading.fetched_at
+        tz = timezone_of(cfg)
+        history = store.readings_between(reading.room.room_code, end - timedelta(hours=24), end)
+        points = [(row["_ts"].astimezone(tz), row["amount"]) for row in history if row.get("_ts")]
+        points.append((end.astimezone(tz).replace(microsecond=0), reading.amount))
+        return build_compact_balance_chart(points)
+    except Exception as exc:  # noqa: BLE001 - 图表是可选内容
+        logging.warning("邮件余额小图未生成（%s）", type(exc).__name__)
+        return None
+
+
 def _summary_charts(cfg: dict[str, Any], store, reading, *, days: int = 7):
     """为日报 / 周报生成图表；任何失败都降级为「无图」，绝不阻断汇总发送。
 
@@ -812,6 +842,8 @@ def _summary_charts(cfg: dict[str, Any], store, reading, *, days: int = 7):
     settings = ((cfg or {}).get("stats", {}) or {}).get("charts", {}) or {}
     if not settings.get("enabled", True):
         return [], None
+    balance = _mail_balance_chart(cfg, store, reading)
+    charts = [balance] if balance is not None else []
     try:
         from dezhi.charts import build_charts
         from dezhi.stats import daily_series, timezone_of
@@ -821,17 +853,17 @@ def _summary_charts(cfg: dict[str, Any], store, reading, *, days: int = 7):
             unit_price=reading.unit_price, tz=timezone_of(cfg),
         )
         if not series:
-            return [], None
-        charts = build_charts(
+            return charts, None
+        charts.extend(build_charts(
             series,
             width=float(settings.get("width", 5.5) or 5.5),
             height=float(settings.get("height", 2.2) or 2.2),
             dpi=int(settings.get("dpi", 110) or 110),
-        )
+        ))
         return charts, None
     except Exception as exc:  # noqa: BLE001 - 图表只是增强，不能拖垮汇总
-        logging.warning("汇总图表生成失败，降级为无图：%s", exc)
-        return [], f"{type(exc).__name__}: {exc}"
+        logging.warning("汇总详细图表未生成：%s", exc)
+        return charts, f"{type(exc).__name__}: {exc}"
 
 
 def _maybe_summaries(svc: DezhiService, cfg: dict[str, Any], reading) -> None:

@@ -2,7 +2,7 @@
 
 检查项对应任务书的「六、重点保证 QQ 邮箱兼容性」：
     1. 标准 HTML 邮件结构（完整文档类必须有 DOCTYPE / charset / viewport）；
-    2. CSS 内联——不允许 ``<style>`` 块、不允许 ``class=`` 依赖外部样式；
+    2. CSS 内联，不依赖样式块或 class；
     3. 不依赖 Flexbox / Grid / ``position`` / ``float`` / CSS 变量 / 媒体查询；
     4. 不含 JavaScript、Canvas、SVG、外链资源（http(s) 图片 / 外链字体）；
     5. 图片只用 ``cid:`` 内嵌，且宽度有 ``width`` 属性兜底；
@@ -27,15 +27,15 @@ FORBIDDEN_PATTERNS: list[tuple[str, str]] = [
     (r"<script", "含 <script>（QQ 邮箱会剥离，且属安全风险）"),
     (r"<canvas", "含 <canvas>（邮件客户端不执行）"),
     (r"<svg", "含 <svg>（QQ 邮箱 / Outlook 兼容性差）"),
-    (r"<style", "含 <style> 样式块（应全部内联）"),
-    (r"\bclass\s*=", "含 class 属性（依赖外部 CSS，邮件中不可靠）"),
+    (r"<style", "含 <style> 样式块（基础版式应使用内联样式）"),
+    (r"\bclass\s*=", "含 class 属性（邮件客户端可能过滤）"),
     (r"display\s*:\s*flex", "使用 Flexbox（Outlook / QQ 邮箱会塌陷）"),
     (r"display\s*:\s*grid", "使用 Grid（邮件客户端不支持）"),
     (r"display\s*:\s*inline-flex", "使用 inline-flex（邮件客户端不支持）"),
     (r"position\s*:\s*(absolute|fixed|relative)", "使用 position 定位（邮件中不可靠）"),
     (r"float\s*:", "使用 float（Outlook 下会错位）"),
     (r"var\(--", "使用 CSS 变量（Outlook 不支持）"),
-    (r"@media", "含媒体查询（部分客户端剥离，应靠 max-width 自适应）"),
+    (r"@media", "含媒体查询（部分客户端会过滤）"),
     (r"@font-face", "含自定义字体（依赖外部字体服务）"),
     (r"onclick|onmouseover|onload", "含内联事件（邮件客户端不执行）"),
     (r"<form|<input|<button", "含表单元素（邮件中不可交互）"),
@@ -68,6 +68,8 @@ IMG_RE = re.compile(r"<img[^>]*src=\"([^\"]+)\"[^>]*>", re.IGNORECASE)
 # 比对数值前先剥掉 style 属性：line-height:1.35、padding:0.50 这类样式值不是数据，
 # 不剥的话每封邮件都会误报「纯文本缺少 1.35」。
 STYLE_RE = re.compile(r"\sstyle\s*=\s*\"[^\"]*\"", re.IGNORECASE)
+# 纵轴数值属于刻度，真实余额的两个端点仍需与纯文本对齐。
+TICK_RE = re.compile(r'<td aria-hidden="true"[^>]*>[-\d.]+</td>', re.IGNORECASE)
 TAG_RE = re.compile(r"<[^>]+>")
 # 机器时间戳（2026-12-09T22:00:00+08:00）不该出现在正文里，读者要的是「几点」
 ISO_STAMP_RE = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}")
@@ -75,7 +77,7 @@ ISO_STAMP_RE = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}")
 
 def visible_text(html: str) -> str:
     """去掉标签与内联样式后的可见文本，用于数值比对。"""
-    return TAG_RE.sub(" ", STYLE_RE.sub(" ", html))
+    return TAG_RE.sub(" ", STYLE_RE.sub(" ", TICK_RE.sub(" ", html)))
 
 
 def check_bare_td(html: str) -> list[str]:

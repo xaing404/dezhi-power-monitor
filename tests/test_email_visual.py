@@ -169,16 +169,15 @@ def test_subjects_share_one_brand_prefix_and_carry_key_numbers():
 def test_level_alert_has_no_iso_timestamp_and_splits_runtime_card():
     _, body, html, _ = render_level_alert(reading(), {}, decision(1), digest())
     assert not ISO_RE.search(html), "正文不应出现 2026-12-09T22:00 这种机器时间"
-    # 卡片数值只放小时，天数在副标题：避免 375px 下把「小时」拆行
-    assert "26.3 小时" in html
-    assert "约 1.1 天 · 按日均消费推算" in html
+    assert "26.3&nbsp;小时" in html
+    assert "1.1&nbsp;天</span> · 按日均消费推算" in html
     assert "26.3 小时" in body
 
 
 def test_level_alert_change_card_has_no_parenthetical_in_value():
     _, body, html, _ = render_level_alert(reading(), {}, decision(1), digest())
     # 数值列只放「-0.60 元」，语义放副标题
-    assert "-0.60 元" in html
+    assert "-0.60&nbsp;元" in html
     assert "电费消耗" in html
     assert "（充值/增加）" not in html
 
@@ -199,7 +198,7 @@ def test_recovered_alert_uses_green_theme_and_positive_delta():
     )
     assert "电费已充值" in subject
     assert ui.OK in html  # 恢复通知统一走绿色
-    assert "+19.20 元" in html
+    assert "+19.20&nbsp;元" in html
     assert "充值" in html
 
 
@@ -221,7 +220,7 @@ def test_spike_with_baseline_shows_multiple():
         reading("6.30"), {"alert": {"spike": {"threshold": 4.0}}}, rate,
         baseline={"avg_daily": Decimal("1.92"), "days": 7},
     )
-    assert "0.08 元/小时" in html      # 1.92 / 24
+    assert "0.08&nbsp;元/小时" in html      # 1.92 / 24
     assert "56.2 倍" in html
     assert "近 7 天平均" in body
     assert "相当于平时" in body
@@ -237,7 +236,7 @@ def test_repeat_shows_change_since_last_alert():
                     "minutes": 30.0},
     )
     assert "较上次提醒" in html
-    assert "-0.30 元" in html
+    assert "-0.30&nbsp;元" in html
     assert "30 分钟前" in html
     assert "距上次提醒 30 分钟" in html
     assert "-0.30 元" in body
@@ -250,7 +249,7 @@ def test_repeat_falls_back_to_window_spend_without_last_alert():
         days_left=1.7, hours_left=40.4,
     )
     assert "较上一条读数" in html
-    assert "-0.30 元" in html
+    assert "-0.30&nbsp;元" in html
     assert "较上一条读数" in body
 
 
@@ -282,10 +281,12 @@ def test_daily_hero_falls_back_to_24h_when_today_insufficient():
     assert "最近 24 小时：1.90 元 / 3.45 kWh" in body
 
 
-def test_daily_change_card_is_tinted_by_direction():
-    _, _, html = render_daily_summary(daily_report())
-    # -26.9% 是下降，语义色为绿（电费降了是好消息）
-    assert ui.OK in html
+def test_daily_change_row_keeps_amount_and_percentage_intact():
+    _, body, html = render_daily_summary(daily_report())
+    assert f"color:{ui.STAT_VALUE_COLORS['ok']}" in html
+    assert "2.95&nbsp;kWh</span>" in html
+    assert re.search(r'-0\.70&nbsp;元</span> <span[^>]+><span[^>]+>-26\.9%</span>', html)
+    assert "-0.70 元（-26.9%）" in body
 
 
 def test_weekly_narrative_states_fact_without_judging():
@@ -295,6 +296,8 @@ def test_weekly_narrative_states_fact_without_judging():
     assert "较前 7 天增加 10.4%" in html
     assert "具体原因请结合实际用电情况判断" in html
     assert "每日趋势" in html
+    assert re.search(r'\+1\.70&nbsp;元</span> <span[^>]+><span[^>]+>\+10\.4%</span>', html)
+    assert "+1.70 元（+10.4%）" in body
 
 
 def test_weekly_handles_missing_previous_period():
@@ -306,11 +309,11 @@ def test_weekly_handles_missing_previous_period():
 
 
 # ------------------------------------------------------------------ 组件
-def test_stat_grid_accepts_tone_without_breaking_three_tuple():
-    plain = ui.stat_grid([("标签", "值", "说明")], cols=1)
-    tinted = ui.stat_grid([("标签", "值", "说明", "alert")], cols=1)
+def test_metric_rows_accept_tone_without_breaking_three_tuple():
+    plain = ui.metric_rows([("标签", "值", "说明")])
+    tinted = ui.metric_rows([("标签", "值", "说明", "alert")])
     assert ui.INK in plain
-    assert ui.ALERT in tinted
+    assert ui.STAT_VALUE_COLORS["alert"] in tinted
     assert "值" in tinted
 
 
@@ -322,6 +325,31 @@ def test_command_block_escapes_and_keeps_indentation():
 
 
 # ------------------------------------------------------------------ 图表
+def test_daily_small_balance_chart_uses_the_room_window_and_has_scale(tmp_path):
+    from cli import _mail_balance_chart
+
+    store = ReadingStore(tmp_path / "mini-chart.db")
+    store.save(BalanceReading(amount=Decimal("99.00"), room=reading().room,
+                              fetched_at=NOW - timedelta(hours=25)))
+    assert _mail_balance_chart({}, store, reading("15.32")) is None
+
+    for hours, amount in [(24, "18.79"), (12, "17.50"), (0, "15.32")]:
+        store.save(BalanceReading(amount=Decimal(amount), room=reading().room,
+                                  fetched_at=NOW - timedelta(hours=hours)))
+    chart = _mail_balance_chart({}, store, reading("15.32"))
+    assert chart is not None and chart.data.startswith(b"\x89PNG\r\n\x1a\n")
+    assert (chart.start_balance, chart.end_balance) == ("18.79", "15.32")
+    assert chart.ticks == ("19", "17", "15")
+
+    report = daily_report(balance_text="15.32")
+    _, text, html = render_daily_summary(report, charts=[chart])
+    assert html.index("当前电费余额") < html.index(f"cid:{chart.cid}") < html.index("今日用电</div>")
+    assert all(f">{tick}</td>" in html for tick in chart.ticks)
+    assert "昨 22:00" in html and "今 22:00" in html
+    assert "18.79 → 15.32 元" in text
+    assert _mail_balance_chart({"stats": {"charts": {"enabled": False}}}, store, reading("15.32")) is None
+
+
 def test_balance_chart_needs_at_least_three_points():
     two = [(NOW - timedelta(hours=2), Decimal("10.00")),
            (NOW, Decimal("9.50"))]

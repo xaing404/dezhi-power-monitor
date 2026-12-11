@@ -21,7 +21,7 @@ import io
 import logging
 from dataclasses import dataclass
 from datetime import date, datetime
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation, ROUND_CEILING, ROUND_FLOOR
 from functools import lru_cache
 from typing import Any, Sequence
 
@@ -56,6 +56,15 @@ class ChartImage:
 
     def as_tuple(self) -> tuple[str, bytes]:
         return self.cid, self.data
+
+
+@dataclass(frozen=True)
+class CompactBalanceChart(ChartImage):
+    start_at: datetime
+    end_at: datetime
+    start_balance: str
+    end_balance: str
+    ticks: tuple[str, str, str]  # 从上到下，单位元
 
 
 @lru_cache(maxsize=1)
@@ -233,6 +242,66 @@ def build_charts(
 
 
 BALANCE_COLOR = "#0ea5e9"
+
+
+def build_compact_balance_chart(
+    points: Sequence[tuple[datetime, Any]],
+) -> CompactBalanceChart | None:
+    """生成透明小折线。刻度文字交给邮件 HTML，以适应邮箱的深色模式。"""
+    clean: dict[datetime, Decimal] = {}
+    for stamp, value in points:
+        if not isinstance(stamp, datetime):
+            continue
+        try:
+            amount = Decimal(str(value))
+        except InvalidOperation:
+            continue
+        if amount.is_finite():
+            clean[stamp] = amount
+    if len(clean) < 3:
+        return None
+
+    ordered = sorted(clean.items())
+    start, first = ordered[0]
+    end, last = ordered[-1]
+    xs = [(stamp - start).total_seconds() for stamp, _ in ordered]
+    amounts = list(clean.values())
+    low, high = min(amounts), max(amounts)
+    spread = high - low
+    resolution = Decimal(1).scaleb(max(spread.adjusted(), -2)) if spread else Decimal("0.01")
+    lower = (low / resolution).to_integral_value(rounding=ROUND_FLOOR) * resolution
+    if not spread and lower > 0:
+        lower -= resolution
+    steps = ((high - lower) / (2 * resolution)).to_integral_value(rounding=ROUND_CEILING)
+    middle = lower + max(1, steps) * resolution
+    upper = middle + (middle - lower)
+
+    from matplotlib.backends.backend_agg import FigureCanvasAgg
+    from matplotlib.figure import Figure
+
+    figure = Figure(figsize=(2.56, 0.84), dpi=100)
+    figure.patch.set_visible(False)
+    # 三条刻度线与邮件中三个 14px 行的中心对齐。
+    ax = figure.add_axes((0.02, 1 / 6, 0.96, 2 / 3))
+    ax.set_axis_off()
+    ax.patch.set_visible(False)
+    ax.set_xlim(-0.02 * xs[-1], 1.02 * xs[-1])
+    ax.set_ylim(float(lower), float(upper))
+    for tick in (lower, middle, upper):
+        ax.axhline(float(tick), linewidth=0.75, color="#8795ab", alpha=0.62, clip_on=False)
+    ys = [float(amount) for _, amount in ordered]
+    ax.fill_between(xs, ys, float(lower), color=KWH_COLOR, alpha=0.13)
+    ax.plot(xs, ys, color=KWH_COLOR, linewidth=2.2, clip_on=False)
+    ax.scatter([xs[-1]], [ys[-1]], color=KWH_COLOR, s=15, clip_on=False, zorder=4)
+    buf = io.BytesIO()
+    FigureCanvasAgg(figure).print_png(buf)
+
+    return CompactBalanceChart(
+        cid="chart_balance_compact", filename="balance-compact.png", data=buf.getvalue(),
+        start_at=start, end_at=end, start_balance=f"{first:.2f}", end_balance=f"{last:.2f}",
+        ticks=(format(upper.normalize(), "f"), format(middle.normalize(), "f"),
+               format(lower.normalize(), "f")),
+    )
 
 
 def build_balance_chart(

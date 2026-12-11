@@ -26,7 +26,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
 from dezhi.alert import AlertDecision  # noqa: E402
-from dezhi.charts import build_balance_chart, build_charts  # noqa: E402
+from dezhi.charts import build_balance_chart, build_charts, build_compact_balance_chart  # noqa: E402
 from dezhi.errors import AuthError  # noqa: E402
 from dezhi.levels import KIND_RECOVERED, LEVEL_BY_NUMBER  # noqa: E402
 from dezhi.models import BalanceReading, Room  # noqa: E402
@@ -210,13 +210,115 @@ def write(out: Path, name: str, subject: str, body: str, html: str, images) -> N
         f"主题：{subject}\n\n{body}\n", encoding="utf-8",
     )
     browser = html
+    image_dir = out / "images" / name
     for cid, data in images or []:
-        (out / f"{cid}.png").write_bytes(data)
-        # 浏览器不认 cid:，预览版把图片引用改成同目录 PNG；
+        image_dir.mkdir(parents=True, exist_ok=True)
+        (image_dir / f"{cid}.png").write_bytes(data)
+        # 每封邮件独立存图，同一 CID 可以对应不同余额曲线。
         # 原始 .html 保持 cid: 不动，兼容性检查要校验的正是真实发送形态。
-        browser = browser.replace(f'src="cid:{cid}"', f'src="{cid}.png"')
+        browser = browser.replace(f'src="cid:{cid}"', f'src="images/{name}/{cid}.png"')
     (out / f"{name}.preview.html").write_text(browser, encoding="utf-8")
     print(f"  {name:22} | {subject}")
+
+
+def build_cases() -> list[dict]:
+    """同一批脱敏样本用于 HTML、MIME 和实发验收。"""
+    charts = build_charts(fake_series())
+
+    def alert_charts(end: str):
+        balance = build_balance_chart(fake_balance_points(end))
+        return [*charts, *([balance] if balance else [])]
+
+    def mini_chart(end: str, *, drop: str = "3.47", recharged: bool = False):
+        offsets = [Decimal(value) for value in ("1", ".94", ".86", ".69", ".64", ".42", ".24", ".14", "0")]
+        start = NOW - timedelta(hours=24)
+        anchor = Decimal("0.80" if recharged else end)
+        points = [(start + timedelta(hours=3 * i), anchor + Decimal(drop) * offset)
+                  for i, offset in enumerate(offsets)]
+        if recharged:
+            points[-1] = NOW, Decimal(end)
+        return build_compact_balance_chart(points)
+
+    cases: list[dict] = []
+
+    def add(name: str, kind: str, result, images=None) -> None:
+        if len(result) == 4:
+            subject, body, html, inline_images = result
+        else:
+            subject, body, html = result
+            inline_images = None
+        # 日报 / 周报的 render_* 只返回 HTML（cid 引用），图片由调用方另传给
+        # send(images=...)。漏传就会得到「HTML 有 cid、MIME 没图片」的破图邮件。
+        payload = inline_images if inline_images is not None else (images or [])
+        cases.append({
+            "name": name, "kind": kind, "subject": subject,
+            "body": body, "html": html, "images": list(payload),
+        })
+
+    levels = [
+        ("01-level1-low", "四级预警 1 级（低余额）", "1.76"),
+        ("02-level2-urgent", "四级预警 2 级（紧急）", "0.85"),
+        ("03-level3-blackout", "四级预警 3 级（即将断电）", "0.20"),
+        ("04-level4-exhausted", "四级预警 4 级（余额耗尽）", "0.00"),
+    ]
+    for level, (name, kind, amount) in enumerate(levels, start=1):
+        add(name, kind, render_level_alert(
+            reading(amount), {}, level_decision(level),
+            digest(level, amount=amount, charts=alert_charts(amount)), balance_chart=mini_chart(amount),
+        ))
+    recovered = AlertDecision(
+        status="sent", reason="recharged", amount=Decimal("20.00"),
+        threshold=5.0, room_code=CODE, room_name=ROOM, at=NOW,
+        kind=KIND_RECOVERED, email=True, level=0,
+    )
+    add("05-recovered", "充值恢复通知", render_level_alert(
+        reading("20.00"), {}, recovered,
+        digest(1, amount="20.00", charts=alert_charts("20.00"), change={
+            "status": "ok", "previous": "0.80", "current": "20.00",
+            "delta": "19.20", "previous_at": "2026-12-09T20:00:00+08:00",
+            "recharged": True,
+        }), balance_chart=mini_chart("20.00", recharged=True),
+    ))
+    rate = HourlyRate(Decimal("0.50"), Decimal("0.50"), 60.0, "ok",
+                      NOW - timedelta(hours=1), NOW)
+    legacy = mini_chart("4.20")
+    add("06-legacy-critical", "旧两级兜底告警", render_alert(
+        reading("4.20"), {"alert": {"threshold": 10.0, "mail_threshold": 5.0}},
+        level="critical", rate=rate, days_left=3.2, hours_left=76.8,
+        balance_chart=legacy,
+    ), images=[legacy.as_tuple()] if legacy else [])
+    repeat = mini_chart("2.50")
+    add("07-repeat", "低余额重复提醒", render_repeat(
+        reading("2.50"), {"alert": {"repeat": {"threshold": 3.0}}},
+        usage=usage("0.30", "0.55", samples=3, hours=1.08),
+        days_left=1.7, hours_left=40.4,
+        last_alert={"amount": "2.80", "at": NOW - timedelta(minutes=30),
+                    "minutes": 30.0}, balance_chart=repeat,
+    ), images=[repeat.as_tuple()] if repeat else [])
+    spike_rate = HourlyRate(Decimal("4.50"), Decimal("4.50"), 60.0, "ok",
+                            NOW - timedelta(hours=1), NOW)
+    spike = mini_chart("6.30", drop="5.80")
+    add("08-spike", "短时异常高耗", render_spike(
+        reading("6.30"), {"alert": {"spike": {"threshold": 4.0}}}, spike_rate,
+        baseline={"avg_daily": Decimal("1.92"), "days": 7}, balance_chart=spike,
+    ), images=[spike.as_tuple()] if spike else [])
+    balance = mini_chart("38.80", drop="1.90")
+    report_charts = [*charts, *([balance] if balance else [])]
+    chart_tuples = [c.as_tuple() for c in report_charts]
+    add("09-daily", "每日用电报告",
+        render_daily_summary(daily_report(), charts=report_charts), images=chart_tuples)
+    add("10-weekly", "每周用电分析",
+        render_weekly_summary(weekly_report(), charts=report_charts), images=chart_tuples)
+    add("11-auth-failure", "Token 失效提醒", render_auth_failure(
+        AuthError(103, "请先登录", path="api/applet/user/bill/overview"),
+        {"room": {"name": ROOM, "code": CODE, "device_id": DEVICE},
+         "gateway": {"base_url": "https://example.invalid"}},
+        when=NOW,
+    ))
+    add("12-self-test", "邮件通道自检", render_self_test(
+        sender="demo-sender@qq.com", recipients=["demo-recipient@qq.com"], when=NOW,
+    ))
+    return cases
 
 
 def main() -> int:
@@ -228,111 +330,8 @@ def main() -> int:
     out.mkdir(parents=True, exist_ok=True)
     print(f"输出目录：{out}")
 
-    charts = build_charts(fake_series())
-    chart_tuples = [c.as_tuple() for c in charts]
-
-    def alert_chart_set(end: str):
-        balance = build_balance_chart(fake_balance_points(end))
-        return [*charts, *([balance] if balance else [])]
-
-    # 1) 低余额邮件（1 级）
-    subject, body, html, images = render_level_alert(
-        reading("1.76"), {}, level_decision(1),
-        digest(1, amount="1.76",
-               charts=alert_chart_set("1.76")),
-    )
-    write(out, "01-level1-low", subject, body, html, images)
-
-    # 2) 紧急余额告警（2 级）
-    subject, body, html, images = render_level_alert(
-        reading("0.85"), {}, level_decision(2),
-        digest(2, amount="0.85",
-               charts=alert_chart_set("0.85")),
-    )
-    write(out, "02-level2-urgent", subject, body, html, images)
-
-    # 3) 即将断电（3 级）
-    subject, body, html, images = render_level_alert(
-        reading("0.20"), {}, level_decision(3),
-        digest(3, amount="0.20",
-               charts=alert_chart_set("0.20")),
-    )
-    write(out, "03-level3-blackout", subject, body, html, images)
-
-    # 4) 余额耗尽（4 级）
-    subject, body, html, images = render_level_alert(
-        reading("0.00"), {}, level_decision(4),
-        digest(4, amount="0.00",
-               charts=alert_chart_set("0.00")),
-    )
-    write(out, "04-level4-exhausted", subject, body, html, images)
-
-    # 5) 充值恢复
-    recovered = AlertDecision(
-        status="sent", reason="recharged", amount=Decimal("20.00"),
-        threshold=5.0, room_code=CODE, room_name=ROOM, at=NOW,
-        kind=KIND_RECOVERED, email=True, level=0,
-    )
-    subject, body, html, images = render_level_alert(
-        reading("20.00"), {}, recovered,
-        digest(1, charts=alert_chart_set("20.00"), change={
-            "status": "ok", "previous": "0.80", "current": "20.00",
-            "delta": "19.20", "previous_at": "2026-12-09T20:00:00+08:00",
-            "recharged": True,
-        }),
-    )
-    write(out, "05-recovered", subject, body, html, images)
-
-    # 6) 旧两级余额告警（5 元线，digest 失败时的兜底模板）
-    rate = HourlyRate(Decimal("0.50"), Decimal("0.50"), 60.0, "ok",
-                      NOW - timedelta(hours=1), NOW)
-    subject, body, html = render_alert(
-        reading("4.20"), {"alert": {"threshold": 10.0, "mail_threshold": 5.0}},
-        level="critical", rate=rate, days_left=3.2, hours_left=76.8,
-    )
-    write(out, "06-legacy-critical", subject, body, html, None)
-
-    # 7) 低余额重复提醒（带「距上次提醒」的状态变化）
-    subject, body, html = render_repeat(
-        reading("2.50"), {"alert": {"repeat": {"threshold": 3.0}}},
-        usage=usage("0.30", "0.55", samples=3, hours=1.08),
-        days_left=1.7, hours_left=40.4,
-        last_alert={"amount": "2.80", "at": NOW - timedelta(minutes=30),
-                    "minutes": 30.0},
-    )
-    write(out, "07-repeat", subject, body, html, None)
-
-    # 8) 短时高耗（带近 7 天基线对比）
-    spike_rate = HourlyRate(Decimal("4.50"), Decimal("4.50"), 60.0, "ok",
-                            NOW - timedelta(hours=1), NOW)
-    subject, body, html = render_spike(
-        reading("6.30"), {"alert": {"spike": {"threshold": 4.0}}}, spike_rate,
-        baseline={"avg_daily": Decimal("1.92"), "days": 7},
-    )
-    write(out, "08-spike", subject, body, html, None)
-
-    # 9) 每日用电报告
-    subject, body, html = render_daily_summary(daily_report(), charts=charts)
-    write(out, "09-daily", subject, body, html, chart_tuples)
-
-    # 10) 每周用电分析
-    subject, body, html = render_weekly_summary(weekly_report(), charts=charts)
-    write(out, "10-weekly", subject, body, html, chart_tuples)
-
-    # 11) Token 失效
-    subject, body, html = render_auth_failure(
-        AuthError(103, "请先登录", path="api/applet/user/bill/overview"),
-        {"room": {"name": ROOM, "code": CODE, "device_id": DEVICE},
-         "gateway": {"base_url": "https://example.invalid"}},
-        when=NOW,
-    )
-    write(out, "11-auth-failure", subject, body, html, None)
-
-    # 12) 邮件通道自检
-    subject, body, html = render_self_test(
-        sender="demo-sender@qq.com", recipients=["demo-recipient@qq.com"], when=NOW,
-    )
-    write(out, "12-self-test", subject, body, html, None)
+    for case in build_cases():
+        write(out, case["name"], case["subject"], case["body"], case["html"], case["images"])
 
     # 索引页
     names = sorted(

@@ -8,7 +8,7 @@
 兼容性约束（QQ 邮箱网页端 + 手机端实测口径）：
     * 只用 ``<table>`` 布局，**不用 flex / grid** —— QQ 邮箱网页端会重写样式表，
       声明式布局在重写后经常塌成一行；
-    * 所有样式内联，**不依赖外部 CSS / 字体库 / 图床**；
+    * 样式内联，手机和电脑共用按行对齐的表格；不依赖外部 CSS / 字体库 / 图床；
     * 不用 ``<script>``、Canvas、``position:absolute``、``:hover`` 等需要浏览器
       执行或伪类支持的特性；
     * 圆角只用在「容器」上（QQ 邮箱会保留 table 的 ``border-radius``），
@@ -25,7 +25,10 @@
 from __future__ import annotations
 
 import html as html_mod
+import re
 from typing import Any, Iterable, Sequence
+
+from .charts import CompactBalanceChart
 
 # ---------------------------------------------------------------- 设计令牌
 # 品牌蓝：系统标题、主要信息、辅助强调。所有邮件的「系统身份」都用它。
@@ -73,10 +76,10 @@ FONT = (
 RADIUS = 8
 RADIUS_LG = 12
 GAP = 14            # 区块之间的纵向间距
-PAD_X = 24          # 卡片左右内边距
-PAD_Y = 22          # 卡片上下内边距
-FS_HERO = 44        # 核心数字
-FS_TITLE = 20       # 邮件主标题
+PAD_X = 16          # 邮件内容左右内边距
+PAD_Y = 12          # 区块上下内边距
+FS_HERO = 28        # 核心数字
+FS_TITLE = 16       # 邮件主标题
 FS_SECTION = 13     # 区块小标题
 FS_VALUE = 16       # 卡片数值
 FS_LABEL = 12       # 卡片标签
@@ -93,6 +96,17 @@ STATUS_COLORS: dict[str, tuple[str, str, str]] = {
     "critical": (DANGER_DEEP, DANGER_SOFT, DANGER_BORDER),
     "neutral": (INK_SOFT, CARD, LINE),
 }
+
+# 统计区的有色数值在浅色卡底上也要清晰可读。
+STAT_VALUE_COLORS = {
+    "ok": "#047857",
+    "warn": "#92400e",
+    "alert": "#c2410c",
+    "danger": "#b91c1c",
+}
+STAT_QUANTITY_RE = re.compile(r"[+−-]?\d+(?:\.\d+)?(?:%| (?:kWh(?:/天)?|元(?:/小时|/天)?|小时|天))")
+
+HEADER_COLORS = {"brand": BRAND_DARK, "critical": DANGER_DEEP, **STAT_VALUE_COLORS}
 
 
 def status_colors(status: str) -> tuple[str, str, str]:
@@ -123,44 +137,24 @@ def brand_header(
     status: str = "brand",
     badge: str = "",
     meta: Sequence[str] = (),
+    stamp: str = "",
 ) -> str:
-    """顶部品牌区：系统名 + 通知类型标题 + 状态徽标 + 房间/电表等元信息。
-
-    整条头部用状态色铺底，等级一眼可辨；系统名与标题之间留一条细白线做层次。
-    """
-    color, _, _ = status_colors(status)
-    badge_html = ""
-    if badge:
-        badge_html = (
-            f'<span style="display:inline-block;padding:3px 10px;border-radius:999px;'
-            f'background:rgba(255,255,255,.22);font-size:{FS_LABEL}px;color:#ffffff;'
-            f'line-height:1.5;white-space:nowrap;">{esc(badge)}</span>'
-        )
-    meta_html = ""
-    items = [m for m in meta if m]
-    if items:
-        spans = "".join(
-            f'<span style="margin-right:12px;white-space:nowrap;">{esc(item)}</span>'
-            for item in items
-        )
-        meta_html = (
-            f'<div style="margin-top:12px;font-size:{FS_LABEL}px;'
-            f'color:rgba(255,255,255,.92);line-height:1.6;">{spans}</div>'
-        )
-    sub_html = ""
-    if subtitle:
-        sub_html = (
-            f'<div style="margin-top:6px;font-size:{FS_LABEL}px;'
-            f'color:rgba(255,255,255,.85);line-height:1.6;">{esc(subtitle)}</div>'
-        )
+    """状态色标题栏，时间靠右，房间及状态说明随宽度换行。"""
+    color = HEADER_COLORS.get(status, status_colors(status)[0])
+    details = " · ".join(esc(item) for item in (badge, subtitle, *meta) if item)
+    details_html = (
+        f'<div style="padding-top:5px;font-size:{FS_SUB}px;color:#ffffff;line-height:1.5;'
+        f'overflow-wrap:anywhere;">{details}</div>' if details else ""
+    )
+    stamp_html = (
+        f'<td valign="top" align="right" style="padding-left:8px;color:#ffffff;'
+        f'font-size:{FS_SUB}px;line-height:1.7;white-space:nowrap;">'
+        f'{esc(stamp).replace(" ", "&nbsp;")}</td>' if stamp else ""
+    )
     inner = (
-        '<div style="font-size:11px;color:rgba(255,255,255,.85);letter-spacing:1.5px;">'
-        '德智用电 · 电费监控</div>'
-        f'<div style="font-size:{FS_TITLE}px;font-weight:700;color:#ffffff;'
-        f'margin-top:8px;line-height:1.35;">{esc(title)}</div>'
-        f"{sub_html}"
-        f'<div style="margin-top:12px;">{badge_html}</div>'
-        f"{meta_html}"
+        '<table role="presentation" width="100%" cellpadding="0" cellspacing="0"><tr>'
+        f'<td valign="top" style="font-size:{FS_TITLE}px;font-weight:700;color:#ffffff;'
+        f'line-height:1.3;">{esc(title)}</td>{stamp_html}</tr></table>{details_html}'
     )
     return _td(f"background:{color};padding:{PAD_Y}px {PAD_X}px;", inner)
 
@@ -173,84 +167,118 @@ def hero(
     unit: str = "",
     status: str = "brand",
     caption: str = "",
-    sub: str = "",
+    secondary: tuple[str, str, str] | None = None,
 ) -> str:
-    """核心数字区：最大的字号、最强的对比，打开邮件第一眼就看到它。"""
-    color, _, _ = status_colors(status)
+    """摘要内并排展示主指标与关联状态或数值。"""
+    color = STAT_VALUE_COLORS.get(status, status_colors(status)[0])
+    value_size = FS_HERO if len(value) <= 8 else 21 if len(value) <= 10 else 16
     unit_html = (
-        f'<span style="font-size:18px;font-weight:600;margin-left:4px;">{esc(unit)}</span>'
+        f'&nbsp;<span style="font-size:{FS_BODY}px;font-weight:600;">{esc(unit)}</span>'
         if unit else ""
     )
     caption_html = ""
     if caption:
         caption_html = (
-            f'<div style="margin-top:8px;font-size:{FS_BODY}px;color:{INK_SOFT};'
-            f'line-height:1.6;">{esc(caption)}</div>'
+            f'<div style="padding-top:5px;font-size:{FS_SUB}px;color:{INK_SOFT};'
+            f'line-height:1.5;">{_stat_text(caption)}</div>'
         )
-    sub_html = ""
-    if sub:
-        sub_html = (
-            f'<div style="margin-top:6px;font-size:{FS_SUB}px;color:{MUTED};'
-            f'line-height:1.6;">{esc(sub)}</div>'
+    second_cell = ""
+    if secondary:
+        second_label, second_value, second_note = secondary
+        second_cell = (
+            f'<td width="46%" valign="middle" style="padding:2px 0 2px 10px;border-left:1px solid {LINE};">'
+            f'<div style="color:{INK_SOFT};font-size:{FS_LABEL}px;line-height:1.4;">{esc(second_label)}</div>'
+            f'<div style="color:{INK};font-size:{FS_VALUE}px;font-weight:700;line-height:1.4;">'
+            f'{_stat_text(second_value)}</div>'
+            f'<div style="color:{INK_SOFT};font-size:{FS_SUB}px;line-height:1.4;">{_stat_text(second_note)}</div>'
+            '</td>'
         )
     inner = (
-        f'<div style="font-size:{FS_LABEL}px;color:{MUTED};letter-spacing:.5px;">'
-        f"{esc(label)}</div>"
-        f'<div style="font-size:{FS_HERO}px;font-weight:700;color:{color};'
-        f'line-height:1.1;margin-top:6px;">{esc(value)}{unit_html}</div>'
-        f"{caption_html}{sub_html}"
+        '<table role="presentation" width="100%" cellpadding="0" cellspacing="0" '
+        f'style="background:{CARD};border-radius:{RADIUS}px;">'
+        f'<tr><td style="padding:9px 10px;">'
+        '<table role="presentation" width="100%" cellpadding="0" cellspacing="0"><tr>'
+        f'<td valign="middle" style="padding-right:8px;">'
+        f'<div style="font-size:{FS_LABEL}px;color:{INK_SOFT};line-height:1.4;">{esc(label)}</div>'
+        f'<div style="font-size:{value_size}px;font-weight:700;color:{color};'
+        f'line-height:1.2;white-space:nowrap;">{esc(value)}{unit_html}</div>'
+        f'{caption_html}</td>{second_cell}</tr></table></td></tr></table>'
     )
-    return _td(f"padding:{PAD_Y}px {PAD_X}px 8px;", inner)
+    return _td(f"padding:{PAD_Y}px {PAD_X}px 0;", inner)
 
 
 # ------------------------------------------------------------------ 卡片组
-def stat_grid(items: Sequence[Sequence[str | None]], cols: int = 3) -> str:
-    """等宽统计卡片网格。
+def _stat_text(value: str | None) -> str:
+    """数值和单位连在一起，显式换行供金额与百分比等独立数值使用。"""
+    return STAT_QUANTITY_RE.sub(
+        lambda match: '<span style="white-space:nowrap;word-break:normal;">'
+        + match[0].replace(" ", "&nbsp;") + "</span>",
+        esc(value),
+    ).replace("\n", "<br>")
 
-    每张卡片：标签（小号灰）/ 数值（加粗深色）/ 辅助说明（更小更淡）。
-    用 table 排版保证 Outlook 与 QQ 邮箱一致；卡片之间靠单元格 padding 留缝，
-    不用 margin（Outlook 会吃掉 table 外的 margin）。
 
-    第三项之后可以再给一个 ``tone``（``ok`` / ``warn`` / ``alert`` / ``danger`` /
-    ``brand``）：数值按语义状态着色，用于「环比上涨 / 下降」这类需要一眼分辨方向的
-    指标。只给三元组时行为与旧版完全一致。
-    """
+def metric_rows(items: Sequence[Sequence[str | None]]) -> str:
+    """指标名靠左，数值靠右。补充说明会在宽度不足时自然换行。"""
     if not items:
         return ""
-    cols = max(1, int(cols))
-    width = 100 // cols
-    cells: list[str] = []
-    for item in items:
+    rows: list[str] = []
+    for index, item in enumerate(items):
         label = item[0] if len(item) > 0 else ""
         value = item[1] if len(item) > 1 else ""
         sub = item[2] if len(item) > 2 else ""
         tone = item[3] if len(item) > 3 else ""
-        value_color = status_colors(str(tone))[0] if tone else INK
+        value_color = STAT_VALUE_COLORS.get(tone, status_colors(tone)[0]) if tone else INK
+        separator = f"border-bottom:1px solid {LINE_SOFT};" if index < len(items) - 1 else ""
         sub_html = (
-            f'<div style="font-size:{FS_SUB}px;color:{FAINT};margin-top:4px;'
-            f'line-height:1.5;">{esc(sub)}</div>'
+            f' <span style="font-size:{FS_SUB}px;font-weight:400;'
+            f'color:{value_color if tone else INK_SOFT};">{_stat_text(sub)}</span>'
             if sub else ""
         )
-        cells.append(
-            f'<td width="{width}%" valign="top" style="padding:5px;">'
-            f'<div style="background:{CARD};border:1px solid {LINE_SOFT};'
-            f'border-radius:{RADIUS}px;padding:12px 14px;">'
-            f'<div style="font-size:{FS_LABEL}px;color:{MUTED};line-height:1.4;">'
-            f"{esc(label)}</div>"
-            f'<div style="font-size:{FS_VALUE}px;font-weight:600;color:{value_color};'
-            f'margin-top:5px;line-height:1.3;">{esc(value)}</div>{sub_html}</div></td>'
+        rows.append(
+            f'<tr><td width="43%" valign="top" style="padding:7px 8px 7px 0;{separator}'
+            f'font-size:{FS_BODY}px;color:{INK_SOFT};line-height:1.45;">{esc(label)}</td>'
+            f'<td align="right" valign="top" style="padding:7px 0;{separator}'
+            f'font-size:{FS_BODY}px;font-weight:600;color:{value_color};line-height:1.45;'
+            f'word-wrap:break-word;">{_stat_text(value)}{sub_html}</td></tr>'
         )
-    rows: list[str] = []
-    for start in range(0, len(cells), cols):
-        chunk = cells[start:start + cols]
-        while len(chunk) < cols:
-            chunk.append(f'<td width="{width}%" style="padding:5px;"></td>')
-        rows.append(f"<tr>{''.join(chunk)}</tr>")
     return (
         '<table role="presentation" width="100%" cellpadding="0" cellspacing="0" '
         'style="border-collapse:collapse;">'
         f"{''.join(rows)}</table>"
     )
+
+
+def balance_strip(chart: CompactBalanceChart | None) -> str:
+    """把透明 CID 折线和可读的金额、时间刻度排在分隔线上方。"""
+    if chart is None:
+        return ""
+    prev_day = (chart.end_at.date() - chart.start_at.date()).days == 1
+    start = f"{'昨 ' if prev_day else ''}{chart.start_at:%H:%M}"
+    end = f"{'今 ' if prev_day else ''}{chart.end_at:%H:%M}"
+    tick_style = f"color:{INK_SOFT};font-size:{FS_SUB}px;white-space:nowrap;"
+    ticks = "".join(
+        f'<tr><td aria-hidden="true" align="right" height="14" '
+        f'style="{tick_style}line-height:14px;">{esc(tick)}</td></tr>'
+        for tick in chart.ticks
+    )
+    markup = (
+        '<table role="presentation" width="100%" cellpadding="0" cellspacing="0" '
+        f'style="border-bottom:1px solid {LINE};">'
+        f'<tr><td valign="middle" style="padding:6px 6px 6px 0;font-size:{FS_LABEL}px;color:{INK};">'
+        '<strong>近 24 小时余额</strong>'
+        f'<div style="font-size:{FS_SUB}px;color:{INK_SOFT};">'
+        f'{esc(chart.start_balance)} → {esc(chart.end_balance)}&nbsp;元</div></td>'
+        '<td align="right" valign="middle" style="padding:6px 0;">'
+        '<table role="presentation" cellpadding="0" cellspacing="0">'
+        f'<tr><td valign="middle" style="padding-right:4px;">'
+        f'<table role="presentation" cellpadding="0" cellspacing="0">{ticks}</table></td>'
+        f'<td><img src="cid:{esc(chart.cid)}" width="128" alt="余额折线图" '
+        'style="display:block;width:128px;max-width:100%;height:auto;border:0;"></td></tr>'
+        '<tr><td></td><td><table role="presentation" width="100%" cellpadding="0" cellspacing="0"><tr>'
+        f'<td style="{tick_style}">{esc(start)}</td><td align="right" style="{tick_style}">{esc(end)}</td>'
+        '</tr></table></td></tr></table></td></tr></table>'
+    )
+    return row(markup)
 
 
 def detail_table(rows: Sequence[tuple[str, str]], *, zebra: bool = True) -> str:
@@ -459,10 +487,10 @@ def build_email(
     """
     body = "".join(block for block in blocks if block)
     card = (
-        '<table role="presentation" width="600" cellpadding="0" cellspacing="0" '
+        '<table role="presentation" width="100%" cellpadding="0" cellspacing="0" align="center" '
         f'style="width:100%;max-width:600px;background:{WHITE};border:1px solid {LINE};'
         f'border-radius:{RADIUS_LG}px;border-collapse:separate;font-family:{FONT};'
-        f'color:{INK};-webkit-text-size-adjust:100%;-ms-text-size-adjust:100%;">'
+        f'color:{INK};text-align:left;-webkit-text-size-adjust:100%;-ms-text-size-adjust:100%;">'
         f"{header}{body}{footer_html}</table>"
     )
     if not document:
@@ -485,8 +513,8 @@ def build_email(
         f'<body style="margin:0;padding:0;background:{PAGE};">'
         f"{preheader_html}"
         '<table role="presentation" width="100%" cellpadding="0" cellspacing="0" '
-        f'style="background:{PAGE};padding:24px 12px;">'
-        f'<tr><td align="center">{card}</td></tr></table>'
+        f'style="background:{PAGE};">'
+        f'<tr><td align="center" style="padding:14px 8px;">{card}</td></tr></table>'
         "</body></html>"
     )
 
