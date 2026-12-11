@@ -1,0 +1,32 @@
+services:
+  dezhi-collector:
+    build:
+      context: .
+      dockerfile: Dockerfile.collector
+    image: dezhi-electricity:collector
+    init: true
+    restart: unless-stopped
+    user: "1000:${DEZHI_SNAPSHOT_GID:-10001}"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    ulimits:
+      core: 0
+    environment:
+      DEZHI_BASE_URL: ${DEZHI_BASE_URL:?Set the authorized HTTPS gateway}
+      DEZHI_ROOM_ID: ${DEZHI_ROOM_ID:?Set the authorized room id}
+      DEZHI_ROOM_TYPE: ${DEZHI_ROOM_TYPE:?Set the authorized room type}
+      DEZHI_TOKEN_FILE: /run/secrets/dezhi_token
+    secrets:
+      - dezhi_token
+
+    volumes:
+      - type: bind
+        source: ${DEZHI_SNAPSHOT_DIR:?Set the existing snapshot directory}
+        target: /data
+        bind:
+          create_host_path: false
+
+secrets:
+  dezhi_token:
+    file: ${DEZHI_TOKEN_PATH:?Set the existing host secret file path}
