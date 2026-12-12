@@ -1,6 +1,6 @@
 services:
   dezhi-web:
-    image: ${DEZHI_WEB_IMAGE:-dezhi-electricity-web:1.8.3-dashboard}
+    image: ${DEZHI_WEB_IMAGE:-dezhi-electricity-web:1.8.3-dashboard-hover}
     build:
       context: .
       dockerfile: Dockerfile.web

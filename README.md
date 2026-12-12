@@ -405,6 +405,8 @@ python scripts/verify-upgrade.py
 
 ### 本机与可信内网 Web 看板
 
+鼠标移入余额走势可查看采集时间、余额和相对前一图点的变化，拖动仍可框选放大。悬停近 7 天花费或分时电费的柱子可查看对应日期或时段的估算花费，采样不足会单独标明。
+
 Web 看板使用独立容器，只读 `dezhi-state` 中现有的宿舍数据。桌面端可在右上角进入全屏，手机端自动纵向排列。页面每 60 秒读取一次本地数据，点击刷新不会向德智网关发起采集。数据过期时保留最后一笔余额并暂停正余额的时长预测。
 
 | 大屏区域 | 读数与操作 |
@@ -472,7 +474,7 @@ docker run -d --name dezhi-electricity --restart unless-stopped `
 ```
 
 默认生成 `dist/dezhi-electricity-1.8.3-dashboard-private.tar` 和 `.sha256`。
-采集服务和看板的默认标签分别为 `dezhi-electricity:1.8.3-dashboard-private` 与 `dezhi-electricity-web:1.8.3-dashboard`，可分别用 `DEZHI_IMAGE` 和 `DEZHI_WEB_IMAGE` 切换。
+采集服务和看板的默认标签分别为 `dezhi-electricity:1.8.3-dashboard-private` 与 `dezhi-electricity-web:1.8.3-dashboard-hover`，可分别用 `DEZHI_IMAGE` 和 `DEZHI_WEB_IMAGE` 切换。
 两者复用 `dezhi-state`，看板以只读方式挂载。
 目标机升级时复用原命名卷 `dezhi-state`，按「停容器 → 备份 → `docker load` →
 删旧容器 → 同卷启动新容器」执行，完整命令见

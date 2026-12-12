@@ -110,6 +110,16 @@ main { padding-block: var(--space) 0; }
 .chart-footer:has(> [hidden] + [hidden]) { display: none; }
 #chart-selection, #chart-controls, .coverage { flex-wrap: wrap; gap: 4px 12px; }
 #chart-point-balance { color: var(--mint); font-weight: 600; }
+#chart-tip {
+  position: fixed; z-index: 10; pointer-events: none; display: grid; gap: 3px;
+  max-width: calc(100vw - 24px); padding: 10px 14px; border-radius: 10px;
+  background: #101e30f7; border: 1px solid #39536b; box-shadow: 0 6px 24px #0005;
+  font-size: 12px; color: #c0cde0;
+}
+#chart-tip strong { font-size: 16px; color: var(--mint); }
+#chart-tip span:empty { display: none; }
+#spend-days li:is(:hover, :focus-visible) { background: #ae9bff18; border-radius: 4px; }
+#spend-days li:focus-visible { outline: 2px solid var(--mint); }
 #chart-controls, #spend-as-of { margin-left: auto; }
 #chart-reset { height: auto; width: auto; padding: 4px 8px; color: var(--mint); }
 .sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }

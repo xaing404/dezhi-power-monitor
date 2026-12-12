@@ -26,6 +26,48 @@ let brush = null;
 let keyboardAnchor = null;
 let plotBounds = null;
 
+const tip = byId("chart-tip");
+let tipScrollY;
+function hideTip() {
+  tip.hidden = true;
+}
+
+function showTip(x, y, title, value, note = "") {
+  tipScrollY = window.scrollY;
+  tip.children[0].textContent = title;
+  tip.children[1].textContent = value;
+  tip.children[2].textContent = note;
+  tip.hidden = false;
+  const { width, height } = tip.getBoundingClientRect();
+  const gap = 16;
+  const left = x + width + gap + 8 <= document.documentElement.clientWidth
+    ? x + gap : x - width - gap;
+  tip.style.left = `${Math.max(8, left)}px`;
+  tip.style.top = `${Math.max(8, Math.min(y - height / 2, innerHeight - height - 8))}px`;
+}
+
+function bindBarTip(entry, column, title, value, note) {
+  function show() {
+    const rect = column.getBoundingClientRect();
+    showTip(rect.left + rect.width / 2, rect.top, title, value, note);
+  }
+  entry.addEventListener("pointerenter", show);
+  entry.addEventListener("pointerleave", hideTip);
+  entry.addEventListener("focusin", show);
+  entry.addEventListener("focusout", hideTip);
+}
+window.addEventListener("resize", hideTip);
+window.addEventListener("scroll", () => {
+  // A queued scroll event can arrive after the pointer enters a newly visible bar.
+  if (window.scrollY !== tipScrollY) hideTip();
+});
+document.addEventListener("pointerdown", event => {
+  if (!event.target.closest("#chart, .bars li")) hideTip();
+});
+document.addEventListener("keydown", event => {
+  if (event.key === "Escape") hideTip();
+});
+
 function setStatus(text, tone = "neutral") {
   const status = byId("data-status");
   status.textContent = text;
@@ -203,6 +245,12 @@ function renderDailySpend(dailySpend, today, history) {
     if (day.spendCents == null) label.setAttribute("aria-label", "数据不足");
     column.append(label);
     entry.append(stamp, column);
+    const value = day.spendCents == null ? "采样不足" : `估算花费 ${label.textContent} 元`;
+    const note = day.date === dailySpend.sampled_at.slice(0, 10)
+      ? `截至 ${shortTime.format(new Date(dailySpend.sampled_at))}` : "";
+    entry.tabIndex = 0;
+    entry.setAttribute("aria-label", `${day.date} ${value} ${note}`);
+    bindBarTip(entry, column, day.date, value, note);
     return entry;
   });
   byId("spend-days").replaceChildren(...entries);
@@ -249,8 +297,11 @@ function renderHours(insights) {
     const value = hour.spend == null ? "数据不足" : `${hour.spend} 元`;
     const description = `${i === peak ? "峰值 · " : ""}${slot}　${value}`;
     button.setAttribute("aria-label", description);
-    button.append(bar(cents[i], maximum));
+    const column = bar(cents[i], maximum);
+    button.append(column);
     entry.append(button);
+    bindBarTip(entry, column, slot, hour.spend == null ? "采样不足" : `估算电费 ${value}`,
+      i === peak ? "近 24 小时峰值" : "");
     if (i % 4 === 0) {
       const stamp = document.createElement("time");
       stamp.dateTime = hour.start;
@@ -408,9 +459,15 @@ function drawChart() {
 }
 
 function selectPoint(index) {
-  if (index === activePoint) return;
-  activePoint = index;
-  drawChart();
+  if (index !== activePoint) {
+    activePoint = index;
+    drawChart();
+  } else if (!tip.hidden) return;
+  const point = drawnPoints[index];
+  if (!point || brush) return hideTip();
+  const rect = canvas.getBoundingClientRect();
+  showTip(rect.left + point.x, rect.top + point.y, byId("chart-point-time").textContent,
+    byId("chart-point-balance").textContent, byId("chart-point-change").textContent);
 }
 
 function closestPoint(x) {
@@ -431,6 +488,7 @@ function clampX(x) {
 
 function zoomTo(first, last) {
   if (!first || !last) return false;
+  hideTip();
   zoom = [Math.min(first.time, last.time), Math.max(first.time, last.time)];
   activePoint = -1;
   drawChart();
@@ -443,6 +501,7 @@ canvas.addEventListener("pointerdown", (event) => {
   const { x, y } = pointerPosition(event);
   if (x < plotBounds.left || x > plotBounds.right || y < plotBounds.top || y > plotBounds.bottom) return;
   keyboardAnchor = null;
+  hideTip();
   brush = { id: event.pointerId, startX: x, endX: x };
   canvas.setPointerCapture(event.pointerId);
   selectPoint(closestPoint(x));
@@ -466,6 +525,7 @@ canvas.addEventListener("pointerup", (event) => {
   brush = null;
   if (Math.abs(endX - startX) < 8) {
     drawChart();
+    selectPoint(activePoint);
     return;
   }
   const within = drawnPoints.filter((point) => point.x >= Math.min(startX, endX) && point.x <= Math.max(startX, endX));
@@ -499,8 +559,9 @@ canvas.addEventListener("keyup", (event) => {
   if (keyboardAnchor !== activePoint) zoomTo(drawnPoints[keyboardAnchor], drawnPoints[activePoint]);
   keyboardAnchor = null;
 });
-canvas.addEventListener("blur", () => { keyboardAnchor = null; });
+canvas.addEventListener("blur", () => { keyboardAnchor = null; hideTip(); });
 byId("chart-reset").addEventListener("click", () => {
+  hideTip();
   zoom = null;
   activePoint = -1;
   drawChart();
@@ -523,6 +584,7 @@ async function refresh() {
     if (!response.ok) throw new Error("读取失败");
     const data = await response.json();
     if (requested !== range) return;
+    hideTip();
     renderBalance(data);
     renderHours(data.insights);
     renderTrend(data.trend);
