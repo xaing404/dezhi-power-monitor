@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import html as html_mod
 import re
+from itertools import groupby
 from typing import Any, Iterable, Sequence
 
 from .charts import CompactBalanceChart
@@ -248,17 +249,68 @@ def metric_rows(items: Sequence[Sequence[str | None]]) -> str:
     )
 
 
+BALANCE_TICK_HEIGHT = 14
+
+
+def _balance_plot(chart: CompactBalanceChart) -> str:
+    """用着色表格单元格画折线，表格尺寸与金额刻度对齐。"""
+    width, cell_width, cell_height = 128, 4, 2
+    columns = width // cell_width
+    rows_per_tick = BALANCE_TICK_HEIGHT // cell_height
+    tick_rows = range(rows_per_tick // 2, 3 * rows_per_tick, rows_per_tick)
+    grid = [[LINE if row in tick_rows else ""] * columns for row in range(3 * rows_per_tick)]
+    upper, _, lower = chart.ticks
+    start, end = chart.points[0][0], chart.points[-1][0]
+    duration = (end - start).total_seconds()
+    top_row, bottom_row = tick_rows[0], tick_rows[-1]
+    positions = [
+        (round((stamp - start).total_seconds() / duration * (columns - 1)),
+         top_row + round((upper - amount) / (upper - lower) * (bottom_row - top_row)))
+        for stamp, amount in chart.points
+    ]
+    for (first_col, first_row), (last_col, last_row) in zip(positions, positions[1:]):
+        grid[first_row][first_col] = BRAND
+        steps = max(1, last_col - first_col)
+        previous_row = first_row
+        for step in range(1, steps + 1):
+            column = min(first_col + step, last_col)
+            row = round(first_row + (last_row - first_row) * step / steps)
+            # 充值陡升时可能有多个点落在同一列，仍要画完整的竖段。
+            for crossed_row in range(min(previous_row, row), max(previous_row, row) + 1):
+                grid[crossed_row][column] = BRAND
+            previous_row = row
+
+    # 首行确定列宽，其余行合并同色单元格，限制邮件体积。
+    column_cell = f'<td width="{cell_width}" height="{cell_height}"></td>'
+    rows = [f'<tr>{column_cell * columns}</tr>']
+    for colors in grid[1:]:
+        cells = []
+        for color, run in groupby(colors):
+            count = len(list(run))
+            fill = f' bgcolor="{color}" style="background-color:{color};"' if color else ""
+            cells.append(f'<td colspan="{count}" width="{count * cell_width}" height="{cell_height}"'
+                         f'{fill}></td>')
+        rows.append(f"<tr>{''.join(cells)}</tr>")
+    return (
+        f'<table role="presentation" aria-hidden="true" width="{width}" cellpadding="0" cellspacing="0" '
+        f'style="width:{width}px;table-layout:fixed;border-collapse:collapse;'
+        f'empty-cells:show;font-size:0;line-height:0;">{"".join(rows)}</table>'
+    )
+
+
 def balance_strip(chart: CompactBalanceChart | None) -> str:
-    """把透明 CID 折线和可读的金额、时间刻度排在分隔线上方。"""
+    """把余额折线及金额、时间刻度排在分隔线上方。"""
     if chart is None:
         return ""
-    prev_day = (chart.end_at.date() - chart.start_at.date()).days == 1
-    start = f"{'昨 ' if prev_day else ''}{chart.start_at:%H:%M}"
-    end = f"{'今 ' if prev_day else ''}{chart.end_at:%H:%M}"
+    start_at, first = chart.points[0]
+    end_at, last = chart.points[-1]
+    prev_day = (end_at.date() - start_at.date()).days == 1
+    start = f"{'昨 ' if prev_day else ''}{start_at:%H:%M}"
+    end = f"{'今 ' if prev_day else ''}{end_at:%H:%M}"
     tick_style = f"color:{INK_SOFT};font-size:{FS_SUB}px;white-space:nowrap;"
     ticks = "".join(
-        f'<tr><td aria-hidden="true" align="right" height="14" '
-        f'style="{tick_style}line-height:14px;">{esc(tick)}</td></tr>'
+        f'<tr><td aria-hidden="true" align="right" height="{BALANCE_TICK_HEIGHT}" '
+        f'style="{tick_style}line-height:{BALANCE_TICK_HEIGHT}px;">{tick.normalize():f}</td></tr>'
         for tick in chart.ticks
     )
     markup = (
@@ -267,13 +319,12 @@ def balance_strip(chart: CompactBalanceChart | None) -> str:
         f'<tr><td valign="middle" style="padding:6px 6px 6px 0;font-size:{FS_LABEL}px;color:{INK};">'
         '<strong>近 24 小时余额</strong>'
         f'<div style="font-size:{FS_SUB}px;color:{INK_SOFT};">'
-        f'{esc(chart.start_balance)} → {esc(chart.end_balance)}&nbsp;元</div></td>'
+        f'{first:.2f} → {last:.2f}&nbsp;元</div></td>'
         '<td align="right" valign="middle" style="padding:6px 0;">'
         '<table role="presentation" cellpadding="0" cellspacing="0">'
         f'<tr><td valign="middle" style="padding-right:4px;">'
         f'<table role="presentation" cellpadding="0" cellspacing="0">{ticks}</table></td>'
-        f'<td><img src="cid:{esc(chart.cid)}" width="128" alt="余额折线图" '
-        'style="display:block;width:128px;max-width:100%;height:auto;border:0;"></td></tr>'
+        f'<td>{_balance_plot(chart)}</td></tr>'
         '<tr><td></td><td><table role="presentation" width="100%" cellpadding="0" cellspacing="0"><tr>'
         f'<td style="{tick_style}">{esc(start)}</td><td align="right" style="{tick_style}">{esc(end)}</td>'
         '</tr></table></td></tr></table></td></tr></table>'

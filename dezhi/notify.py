@@ -330,16 +330,14 @@ def _short_stamp(value: Any) -> str:
     return text or "-"
 
 
-def _compact_chart(charts: Sequence[Any] | None) -> CompactBalanceChart | None:
-    return next((chart for chart in charts or () if isinstance(chart, CompactBalanceChart)), None)
-
-
 def _balance_trend_text(chart: CompactBalanceChart | None) -> str:
     if chart is None:
         return ""
+    start, first = chart.points[0]
+    end, last = chart.points[-1]
     return (
-        f"\n近 24 小时余额：{chart.start_balance} → {chart.end_balance} 元"
-        f"（{chart.start_at:%m-%d %H:%M} 至 {chart.end_at:%m-%d %H:%M}）"
+        f"\n近 24 小时余额：{first:.2f} → {last:.2f} 元"
+        f"（{start:%m-%d %H:%M} 至 {end:%m-%d %H:%M}）"
     )
 
 
@@ -952,6 +950,7 @@ def render_daily_summary(
     report: dict[str, Any],
     *,
     charts: Sequence[Any] | None = None,
+    balance_chart: CompactBalanceChart | None = None,
 ) -> tuple[str, str, str]:
     """每日 22:00 汇总。
 
@@ -1020,7 +1019,6 @@ def render_daily_summary(
         ("近 7 天平均日消费", avg7_value, avg7_sub),
     ]
     runtime_value, runtime_sub = _runtime_card(report)
-    balance_chart = _compact_chart(charts)
     chart_html = _charts_html(charts)
 
     blocks = [
@@ -1068,6 +1066,7 @@ def render_weekly_summary(
     report: dict[str, Any],
     *,
     charts: Sequence[Any] | None = None,
+    balance_chart: CompactBalanceChart | None = None,
 ) -> tuple[str, str, str]:
     """每周日 22:00 用电周报。``charts`` 语义同 :func:`render_daily_summary`。
 
@@ -1128,7 +1127,6 @@ def render_weekly_summary(
         ("每日平均", daily_avg_value, daily_avg_sub),
     ]
     summary_text = _weekly_narrative(report, usage, prev_usage)
-    balance_chart = _compact_chart(charts)
     chart_html = _charts_html(charts)
 
     blocks = [
@@ -1396,7 +1394,7 @@ def render_level_alert(
     *,
     balance_chart: CompactBalanceChart | None = None,
 ) -> tuple[str, str, str, list[tuple[str, bytes]]]:
-    """四级预警 / 恢复通知：卡片式 HTML + CID 图表 + 纯文本兜底。
+    """四级预警 / 恢复通知：卡片式 HTML、余额小图、详细图表和纯文本。
 
     返回 ``(subject, body, html, images)``，``images`` 直接传给
     :meth:`EmailNotifier.send`。
@@ -1558,6 +1556,4 @@ def render_level_alert(
 
     body = "\n".join(_digest_text(reading, digest, spec, decision)) + _balance_trend_text(balance_chart)
     images = [img.as_tuple() for img in digest.get("charts") or []]
-    if balance_chart:
-        images.append(balance_chart.as_tuple())
     return subject, body, html, images

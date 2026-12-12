@@ -14,12 +14,16 @@
 from __future__ import annotations
 
 import re
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
+from xml.etree import ElementTree
+
+import pytest
 
 from dezhi import mailui as ui
 from dezhi.alert import AlertDecision
-from dezhi.charts import ChartImage, build_balance_chart
+from dezhi.charts import ChartImage, build_balance_chart, build_compact_balance_chart
 from dezhi.digest import build_digest
 from dezhi.levels import KIND_RECOVERED, LEVEL_BY_NUMBER
 from dezhi.models import BalanceReading, Room
@@ -337,17 +341,58 @@ def test_daily_small_balance_chart_uses_the_room_window_and_has_scale(tmp_path):
         store.save(BalanceReading(amount=Decimal(amount), room=reading().room,
                                   fetched_at=NOW - timedelta(hours=hours)))
     chart = _mail_balance_chart({}, store, reading("15.32"))
-    assert chart is not None and chart.data.startswith(b"\x89PNG\r\n\x1a\n")
-    assert (chart.start_balance, chart.end_balance) == ("18.79", "15.32")
-    assert chart.ticks == ("19", "17", "15")
+    assert chart is not None
+    assert chart.points[0] == (NOW - timedelta(hours=24), Decimal("18.79"))
+    assert chart.points[-1] == (NOW, Decimal("15.32"))
+    assert chart.ticks == (Decimal("19"), Decimal("17"), Decimal("15"))
 
     report = daily_report(balance_text="15.32")
-    _, text, html = render_daily_summary(report, charts=[chart])
-    assert html.index("当前电费余额") < html.index(f"cid:{chart.cid}") < html.index("今日用电</div>")
+    _, text, html = render_daily_summary(report, balance_chart=chart)
+    assert html.index("当前电费余额") < html.index("近 24 小时余额") < html.index("今日用电</div>")
     assert all(f">{tick}</td>" in html for tick in chart.ticks)
+    assert f'bgcolor="{ui.BRAND}"' in html and "<img" not in html
     assert "昨 22:00" in html and "今 22:00" in html
     assert "18.79 → 15.32 元" in text
     assert _mail_balance_chart({"stats": {"charts": {"enabled": False}}}, store, reading("15.32")) is None
+
+
+@pytest.mark.parametrize(("level", "amount"), [(1, "1.76"), (2, "0.85"), (3, "0.20"),
+                                              (4, "0.00"), (0, "20.00")])
+def test_level_balance_plot_needs_no_image_part(level, amount):
+    chart = build_compact_balance_chart([
+        (NOW - timedelta(hours=24), "4.27"),
+        (NOW - timedelta(hours=1), "0.80"),
+        (NOW, amount),
+    ])
+    alert = decision(level or 1, amount)
+    if level == 0:
+        alert = replace(alert, level=0, kind=KIND_RECOVERED, reason="recharged")
+    subject, body, html, images = render_level_alert(
+        reading(amount), {}, alert, digest(amount), balance_chart=chart,
+    )
+    msg = EmailNotifier({}).build_message(subject, body, html, images)
+    assert [part.get_content_type() for part in msg.walk()] == [
+        "multipart/alternative", "text/plain", "text/html",
+    ]
+    assert "<img" not in html and "cid:" not in html
+    assert html.index("近 24 小时余额") < html.index("余额变化</div>")
+    assert f'bgcolor="{ui.BRAND}"' in html
+    assert f"4.27 → {amount} 元" in body
+
+
+def test_balance_plot_keeps_steep_recharge_in_the_last_column():
+    chart = build_compact_balance_chart([
+        (NOW - timedelta(hours=24), "10.00"),
+        (NOW - timedelta(minutes=1), "1.00"),
+        (NOW, "20.00"),
+    ])
+    assert chart is not None
+    plot = ElementTree.fromstring(ui._balance_plot(chart))
+    rows = [[cell.get("bgcolor") for cell in row for _ in range(int(cell.get("colspan", 1)))]
+            for row in plot]
+    assert all(len(row) == 32 for row in rows)
+    assert [i for i, row in enumerate(rows) if row[0] == ui.BRAND] == [10]
+    assert [i for i, row in enumerate(rows) if row[-1] == ui.BRAND] == list(range(3, 17))
 
 
 def test_balance_chart_needs_at_least_three_points():

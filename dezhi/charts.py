@@ -1,8 +1,8 @@
-"""邮件图表：用 matplotlib 生成 PNG 字节流，供 CID 内嵌。
+"""邮件图表：余额小图提供绘制数据，详细图表生成 CID 内嵌 PNG。
 
 为什么不在邮件里用 ECharts / Chart.js：
     QQ 邮箱、Gmail、手机客户端普遍会剥离 ``<script>``，Canvas 也不可靠，
-    图表必须是一张已经渲染好的位图。
+    余额小图用静态表格绘制，详细趋势图使用预先渲染的位图。
 
 中文渲染策略（重点）：
     matplotlib 默认字体不含 CJK，直接写中文会变成一排「豆腐块」。
@@ -12,7 +12,7 @@
 
 失败隔离：
     matplotlib 未安装、字体缓存损坏、后端异常都由调用方捕获，
-    退化为「纯文字邮件」，不影响余额预警本身。
+    省略详细趋势图，不影响余额小图和余额预警。
 """
 
 from __future__ import annotations
@@ -59,12 +59,9 @@ class ChartImage:
 
 
 @dataclass(frozen=True)
-class CompactBalanceChart(ChartImage):
-    start_at: datetime
-    end_at: datetime
-    start_balance: str
-    end_balance: str
-    ticks: tuple[str, str, str]  # 从上到下，单位元
+class CompactBalanceChart:
+    points: tuple[tuple[datetime, Decimal], ...]
+    ticks: tuple[Decimal, Decimal, Decimal]  # 从上到下，单位元
 
 
 @lru_cache(maxsize=1)
@@ -247,7 +244,7 @@ BALANCE_COLOR = "#0ea5e9"
 def build_compact_balance_chart(
     points: Sequence[tuple[datetime, Any]],
 ) -> CompactBalanceChart | None:
-    """生成透明小折线。刻度文字交给邮件 HTML，以适应邮箱的深色模式。"""
+    """整理时间顺序和金额刻度，供邮件正文绘制折线。"""
     clean: dict[datetime, Decimal] = {}
     for stamp, value in points:
         if not isinstance(stamp, datetime):
@@ -261,10 +258,6 @@ def build_compact_balance_chart(
     if len(clean) < 3:
         return None
 
-    ordered = sorted(clean.items())
-    start, first = ordered[0]
-    end, last = ordered[-1]
-    xs = [(stamp - start).total_seconds() for stamp, _ in ordered]
     amounts = list(clean.values())
     low, high = min(amounts), max(amounts)
     spread = high - low
@@ -276,31 +269,9 @@ def build_compact_balance_chart(
     middle = lower + max(1, steps) * resolution
     upper = middle + (middle - lower)
 
-    from matplotlib.backends.backend_agg import FigureCanvasAgg
-    from matplotlib.figure import Figure
-
-    figure = Figure(figsize=(2.56, 0.84), dpi=100)
-    figure.patch.set_visible(False)
-    # 三条刻度线与邮件中三个 14px 行的中心对齐。
-    ax = figure.add_axes((0.02, 1 / 6, 0.96, 2 / 3))
-    ax.set_axis_off()
-    ax.patch.set_visible(False)
-    ax.set_xlim(-0.02 * xs[-1], 1.02 * xs[-1])
-    ax.set_ylim(float(lower), float(upper))
-    for tick in (lower, middle, upper):
-        ax.axhline(float(tick), linewidth=0.75, color="#8795ab", alpha=0.62, clip_on=False)
-    ys = [float(amount) for _, amount in ordered]
-    ax.fill_between(xs, ys, float(lower), color=KWH_COLOR, alpha=0.13)
-    ax.plot(xs, ys, color=KWH_COLOR, linewidth=2.2, clip_on=False)
-    ax.scatter([xs[-1]], [ys[-1]], color=KWH_COLOR, s=15, clip_on=False, zorder=4)
-    buf = io.BytesIO()
-    FigureCanvasAgg(figure).print_png(buf)
-
     return CompactBalanceChart(
-        cid="chart_balance_compact", filename="balance-compact.png", data=buf.getvalue(),
-        start_at=start, end_at=end, start_balance=f"{first:.2f}", end_balance=f"{last:.2f}",
-        ticks=(format(upper.normalize(), "f"), format(middle.normalize(), "f"),
-               format(lower.normalize(), "f")),
+        points=tuple(sorted(clean.items())),
+        ticks=(upper, middle, lower),
     )
 
 

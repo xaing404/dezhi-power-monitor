@@ -281,34 +281,31 @@ def build_cases() -> list[dict]:
     ))
     rate = HourlyRate(Decimal("0.50"), Decimal("0.50"), 60.0, "ok",
                       NOW - timedelta(hours=1), NOW)
-    legacy = mini_chart("4.20")
     add("06-legacy-critical", "旧两级兜底告警", render_alert(
         reading("4.20"), {"alert": {"threshold": 10.0, "mail_threshold": 5.0}},
         level="critical", rate=rate, days_left=3.2, hours_left=76.8,
-        balance_chart=legacy,
-    ), images=[legacy.as_tuple()] if legacy else [])
-    repeat = mini_chart("2.50")
+        balance_chart=mini_chart("4.20"),
+    ))
     add("07-repeat", "低余额重复提醒", render_repeat(
         reading("2.50"), {"alert": {"repeat": {"threshold": 3.0}}},
         usage=usage("0.30", "0.55", samples=3, hours=1.08),
         days_left=1.7, hours_left=40.4,
         last_alert={"amount": "2.80", "at": NOW - timedelta(minutes=30),
-                    "minutes": 30.0}, balance_chart=repeat,
-    ), images=[repeat.as_tuple()] if repeat else [])
+                    "minutes": 30.0}, balance_chart=mini_chart("2.50"),
+    ))
     spike_rate = HourlyRate(Decimal("4.50"), Decimal("4.50"), 60.0, "ok",
                             NOW - timedelta(hours=1), NOW)
-    spike = mini_chart("6.30", drop="5.80")
     add("08-spike", "短时异常高耗", render_spike(
         reading("6.30"), {"alert": {"spike": {"threshold": 4.0}}}, spike_rate,
-        baseline={"avg_daily": Decimal("1.92"), "days": 7}, balance_chart=spike,
-    ), images=[spike.as_tuple()] if spike else [])
+        baseline={"avg_daily": Decimal("1.92"), "days": 7},
+        balance_chart=mini_chart("6.30", drop="5.80"),
+    ))
     balance = mini_chart("38.80", drop="1.90")
-    report_charts = [*charts, *([balance] if balance else [])]
-    chart_tuples = [c.as_tuple() for c in report_charts]
+    chart_tuples = [chart.as_tuple() for chart in charts]
     add("09-daily", "每日用电报告",
-        render_daily_summary(daily_report(), charts=report_charts), images=chart_tuples)
+        render_daily_summary(daily_report(), charts=charts, balance_chart=balance), images=chart_tuples)
     add("10-weekly", "每周用电分析",
-        render_weekly_summary(weekly_report(), charts=report_charts), images=chart_tuples)
+        render_weekly_summary(weekly_report(), charts=charts, balance_chart=balance), images=chart_tuples)
     add("11-auth-failure", "Token 失效提醒", render_auth_failure(
         AuthError(103, "请先登录", path="api/applet/user/bill/overview"),
         {"room": {"name": ROOM, "code": CODE, "device_id": DEVICE},

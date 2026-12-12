@@ -228,10 +228,7 @@ def deliver_email(
                 reading, cfg, level="critical", rate=rate,
                 days_left=days_left, hours_left=hours_left, balance_chart=balance_chart,
             )
-        if balance_chart:
-            notifier.send(subject, body, html, images=[balance_chart.as_tuple()])
-        else:
-            notifier.send(subject, body, html)
+        notifier.send(subject, body, html)
     except NotifyError as exc:
         logging.error("邮件发送失败：%s", exc)
         if store is not None and decision.alert_id:
@@ -686,10 +683,11 @@ def _notify_test_chart(cfg: dict[str, Any], notifier: EmailNotifier) -> int:
     )
     digest = build_digest(cfg, svc.store, reading, level=spec,
                           threshold=to_decimal(3.0), now=reading.fetched_at)
+    balance_chart = _mail_balance_chart(cfg, svc.store, reading)
     subject, body, html, images = render_level_alert(
-        reading, cfg, decision, digest, balance_chart=_mail_balance_chart(cfg, svc.store, reading),
+        reading, cfg, decision, digest, balance_chart=balance_chart,
     )
-    print(f"图表        : {len(images)} 张"
+    print(f"图表        : {len(images) + int(balance_chart is not None)} 张"
           + (f"（失败：{digest.get('chart_error')}）" if digest.get("chart_error") else ""))
     try:
         notifier.send(subject, body, html, images=images)
@@ -709,11 +707,12 @@ def cmd_summary(args: argparse.Namespace) -> int:
         return 0
 
     last_reading = reading_for_summary(cfg, svc)
+    balance_chart = _mail_balance_chart(cfg, svc.store, last_reading)
     charts, chart_error = _summary_charts(cfg, svc.store, last_reading)
     if args.kind == "daily":
-        subject, body, html = render_daily_summary(report, charts=charts)
+        subject, body, html = render_daily_summary(report, charts=charts, balance_chart=balance_chart)
     else:
-        subject, body, html = render_weekly_summary(report, charts=charts)
+        subject, body, html = render_weekly_summary(report, charts=charts, balance_chart=balance_chart)
     print(f"主题        : {subject}")
     print(body)
     if not args.send:
@@ -725,11 +724,12 @@ def cmd_summary(args: argparse.Namespace) -> int:
     if not ready:
         print(f"未发送      : {why}")
         return 2
+    chart_count = len(charts) + int(balance_chart is not None)
+    if chart_count:
+        print(f"图表        : {chart_count} 张")
     if chart_error:
-        print(f"图表        : 未生成（{chart_error}）")
-    elif charts:
-        print(f"图表        : {len(charts)} 张")
-    else:
+        print(f"详细图表未生成 : {chart_error}")
+    elif not chart_count:
         print("图表        : 历史数据不足，邮件不含趋势图")
     try:
         notifier.send(subject, body, html, images=[c.as_tuple() for c in charts])
@@ -830,20 +830,13 @@ def _mail_balance_chart(cfg: dict[str, Any], store, reading):
 
 
 def _summary_charts(cfg: dict[str, Any], store, reading, *, days: int = 7):
-    """为日报 / 周报生成图表；任何失败都降级为「无图」，绝不阻断汇总发送。
-
-    复用 ``dezhi.charts``（与四级预警邮件同一套 PNG + CID 能力），
-    不重复造绘图逻辑；matplotlib 缺失或字体不可用时返回空列表，
-    模板会渲染「暂无足够数据」而不是一张空白图。
-    """
+    """为日报 / 周报生成详细趋势 PNG；失败时继续发送汇总。"""
     room_code = reading.room.room_code if (reading and reading.room) else ""
     if not room_code:
         return [], None
     settings = ((cfg or {}).get("stats", {}) or {}).get("charts", {}) or {}
     if not settings.get("enabled", True):
         return [], None
-    balance = _mail_balance_chart(cfg, store, reading)
-    charts = [balance] if balance is not None else []
     try:
         from dezhi.charts import build_charts
         from dezhi.stats import daily_series, timezone_of
@@ -853,17 +846,17 @@ def _summary_charts(cfg: dict[str, Any], store, reading, *, days: int = 7):
             unit_price=reading.unit_price, tz=timezone_of(cfg),
         )
         if not series:
-            return charts, None
-        charts.extend(build_charts(
+            return [], None
+        charts = build_charts(
             series,
             width=float(settings.get("width", 5.5) or 5.5),
             height=float(settings.get("height", 2.2) or 2.2),
             dpi=int(settings.get("dpi", 110) or 110),
-        ))
+        )
         return charts, None
     except Exception as exc:  # noqa: BLE001 - 图表只是增强，不能拖垮汇总
         logging.warning("汇总详细图表未生成：%s", exc)
-        return charts, f"{type(exc).__name__}: {exc}"
+        return [], f"{type(exc).__name__}: {exc}"
 
 
 def _maybe_summaries(svc: DezhiService, cfg: dict[str, Any], reading) -> None:
@@ -882,14 +875,16 @@ def _maybe_summaries(svc: DezhiService, cfg: dict[str, Any], reading) -> None:
             report = summary_mod.build_summary(
                 kind, svc.store, reading, unit_price=reading.unit_price, now=now
             )
+            balance_chart = _mail_balance_chart(cfg, svc.store, reading)
             charts, _chart_error = _summary_charts(cfg, svc.store, reading)
             if kind == "daily":
-                subject, body, html = render_daily_summary(report, charts=charts)
+                subject, body, html = render_daily_summary(report, charts=charts, balance_chart=balance_chart)
             else:
-                subject, body, html = render_weekly_summary(report, charts=charts)
+                subject, body, html = render_weekly_summary(report, charts=charts, balance_chart=balance_chart)
             notifier.send(subject, body, html, images=[c.as_tuple() for c in charts])
             summary_mod.mark_sent(kind, svc.store, now)
-            logging.info("汇总已发送 kind=%s at=%s charts=%d", kind, report.get("at"), len(charts))
+            logging.info("汇总已发送 kind=%s at=%s charts=%d", kind, report.get("at"),
+                         len(charts) + int(balance_chart is not None))
         except NotifyError as exc:
             logging.warning("%s 汇总发送失败：%s", kind, exc)
 
