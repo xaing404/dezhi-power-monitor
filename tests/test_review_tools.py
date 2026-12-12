@@ -108,7 +108,7 @@ def test_upgrade_rejects_wrong_volume_or_stale_target(verify, case, tmp_path, mo
             return 0, f"running|{image}|sha256:abc|{json.dumps([mount])}"
         return 0, json.dumps(payload)
 
-    argv = ["verify"]
+    argv = ["verify", "--expect-version", payload["version"], "--expect-image", image]
     if case.endswith("_baseline"):
         path = tmp_path / "baseline"
         if case == "invalid_baseline":

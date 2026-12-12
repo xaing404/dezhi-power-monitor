@@ -395,6 +395,7 @@ def render_alert(
     days_left: float | None = None,
     hours_left: float | None = None,
     balance_chart: CompactBalanceChart | None = None,
+    runtime_basis: dict[str, Any] | None = None,
 ) -> tuple[str, str, str]:
     """余额告警邮件。level: warn（10 元线，仅日志时也用得上）/ critical（5 元线）。"""
     threshold = float(
@@ -429,8 +430,10 @@ def render_alert(
         runtime_text = format_runtime(reading.amount, days_left, hours_left)
     else:
         # 字段缺失必须写原因，不能整行消失：读者无法区分「没有数据」和「模板漏字段」
-        runtime_text = _runtime_unknown_text(None)
+        runtime_text = "数据过期，暂不预测" if (runtime_basis or {}).get("stale") else _runtime_unknown_text(None)
     rows.append(("预计可用", runtime_text))
+    if (runtime_basis or {}).get("note"):
+        rows.append(("估算依据", runtime_basis["note"]))
     rows.append(("时间", stamp))
 
     advice = (
@@ -767,6 +770,7 @@ def render_repeat(
     last_alert: dict[str, Any] | None = None,
     previous_amount: Decimal | None = None,
     balance_chart: CompactBalanceChart | None = None,
+    runtime_basis: dict[str, Any] | None = None,
 ) -> tuple[str, str, str]:
     """低余额高频提醒邮件（≤3 元，每 30 分钟）。
 
@@ -829,7 +833,8 @@ def render_repeat(
         (window_key, _usage_text(usage)),
     ]
     if reading.amount is not None and reading.amount <= 0:
-        rows.append(("预计可用", format_runtime(reading.amount, 0.0, 0.0)))
+        text = "0 小时（最后一次余额已耗尽，数据过期）" if (runtime_basis or {}).get("stale") else format_runtime(reading.amount, 0.0, 0.0)
+        rows.append(("预计可用", text))
     elif show_new:
         rows.extend(_estimate_rows(runtime))
     elif show_backup:
@@ -840,6 +845,8 @@ def render_repeat(
         rows.append(("预计可用", format_runtime(reading.amount, days_left, hours_left)))
     else:
         rows.append(("预计可用", _runtime_unknown_text(avg_window)))
+    if not (show_new or show_backup) and (runtime_basis or {}).get("note"):
+        rows.append(("估算依据", runtime_basis["note"]))
 
     # 距上一次提醒的状态变化：优先用上一条已发送提醒的余额，退化为「较上一条读数」
     change_card: Sequence[str | None] | None = None
@@ -962,11 +969,13 @@ def _runtime_display(
 
 def _runtime_card(report: dict[str, Any]) -> tuple[str, str]:
     """卡片里的「预计可用」：数值只放小时，天数进副标题。"""
-    return _runtime_display(
+    value, sub = _runtime_display(
         report.get("balance", report.get("balance_text")),
         report.get("days_left"), report.get("hours_left"),
         stale=bool(report.get("runtime_stale")),
     )
+    note = (report.get("runtime_basis") or {}).get("note")
+    return value, note or sub
 
 
 def _daily_avg_card(report: dict[str, Any], key: str) -> tuple[str, str]:
@@ -1029,6 +1038,8 @@ def render_daily_summary(
         ("预计可用", runtime_text),
         ("电价", f"{price} 元/kWh" if price else "未配置"),
     ]
+    if (report.get("runtime_basis") or {}).get("note"):
+        rows.append(("估算依据", report["runtime_basis"]["note"]))
 
     caliber = (
         "统计口径：本地读数相邻下降额累加，充值区间会被低估；"
@@ -1141,6 +1152,8 @@ def render_weekly_summary(
         ("预计可用", runtime_text),
         ("电价", f"{price} 元/kWh" if price else "未配置"),
     ]
+    if (report.get("runtime_basis") or {}).get("note"):
+        rows.append(("估算依据", report["runtime_basis"]["note"]))
 
     caliber = "统计口径：滚动 7 天 vs 前 7 天，数据来自本地读数。"
 

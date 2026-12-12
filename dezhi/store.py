@@ -24,6 +24,7 @@ from typing import Any, Iterator
 
 from .models import BalanceReading, number, row_amount
 from .errors import ParseError
+from .consumption import consumption_intervals
 
 DB_ZONE = timezone(timedelta(hours=8))
 
@@ -38,6 +39,9 @@ CREATE TABLE IF NOT EXISTS readings (
     endpoint    TEXT,
     source_path TEXT,
     fetched_at  TEXT NOT NULL,
+    today_kwh   TEXT,
+    unit_price  TEXT,
+    meter_verified INTEGER NOT NULL DEFAULT 0,
     UNIQUE(room_code, fetched_at)
 );
 
@@ -85,6 +89,9 @@ CREATE INDEX IF NOT EXISTS idx_alerts_kind ON alerts(kind, created_at DESC);
 
 # 老库升级：CREATE TABLE IF NOT EXISTS 不会补列，必须显式 ALTER
 MIGRATIONS = (
+    ("readings", "today_kwh", "ALTER TABLE readings ADD COLUMN today_kwh TEXT"),
+    ("readings", "unit_price", "ALTER TABLE readings ADD COLUMN unit_price TEXT"),
+    ("readings", "meter_verified", "ALTER TABLE readings ADD COLUMN meter_verified INTEGER NOT NULL DEFAULT 0"),
     ("alerts", "kind", "ALTER TABLE alerts ADD COLUMN kind TEXT DEFAULT 'balance_low'"),
     ("alerts", "detail", "ALTER TABLE alerts ADD COLUMN detail TEXT"),
 )
@@ -132,6 +139,7 @@ class ReadingStore:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with self._conn() as conn:
             conn.executescript(SCHEMA_TABLES)
+            conn.execute("BEGIN IMMEDIATE")
             self._migrate(conn)
             conn.executescript(SCHEMA_INDEXES)
 
@@ -193,13 +201,17 @@ class ReadingStore:
                                  (old["id"], old["amount"], str(reading.amount)))
             conn.execute(
                 """INSERT INTO readings
-                   (room_code, room_name, amount, unit, status, endpoint, source_path, fetched_at)
-                   VALUES (?,?,?,?,?,?,?,?)
+                   (room_code, room_name, amount, unit, status, endpoint, source_path, fetched_at,
+                    today_kwh, unit_price, meter_verified)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?)
                    ON CONFLICT(room_code,fetched_at) DO UPDATE SET
                    room_name=excluded.room_name, amount=excluded.amount, unit=excluded.unit,
-                   status=excluded.status, endpoint=excluded.endpoint, source_path=excluded.source_path""",
+                   status=excluded.status, endpoint=excluded.endpoint, source_path=excluded.source_path,
+                   today_kwh=excluded.today_kwh, unit_price=excluded.unit_price,
+                   meter_verified=excluded.meter_verified""",
                 (room_code, reading.room.name, str(reading.amount), reading.unit, reading.status,
-                 reading.endpoint, reading.source_path, stamp),
+                 reading.endpoint, reading.source_path, stamp, _amount_text(reading.today_kwh),
+                 _amount_text(reading.unit_price), int(reading.meter_verified)),
             )
 
     def history(self, room_code: str, limit: int = 50, *, through: datetime | None = None) -> list[dict[str, Any]]:
@@ -326,42 +338,41 @@ class ReadingStore:
                 if nxt:
                     rows.append(nxt)
 
-        limit = (180 if max_gap_minutes is None else max_gap_minutes) * 60
-        previous = first_at = last_at = last_row = last_gap = None
+        limit = timedelta(minutes=180 if max_gap_minutes is None else max_gap_minutes)
+        previous_valid = first_at = last_at = last_row = last_gap = None
         spend = visible = Decimal(0)
         samples = seconds = longest = invalid = 0
-        for raw in rows:
-            row = dict(raw)
-            stamp, amount = parse_ts(row["fetched_at"]), row_amount(row)
-            if stamp is None or amount is None:
-                previous = None
+        points = [dict(raw, _ts=parse_ts(raw["fetched_at"])) for raw in rows]
+        for row in points:
+            stamp = row["_ts"]
+            if stamp is None or row_amount(row) is None:
                 invalid += 1
                 continue
-            inside = start <= stamp <= end
-            if inside:
+            if start <= stamp <= end:
                 first_at = first_at or stamp
                 last_at, last_row = stamp, row
                 samples += 1
-            if previous is not None:
-                t0, a0 = previous
-                gap = int((stamp - t0).total_seconds())
-                overlap = int((min(end, stamp) - max(start, t0)).total_seconds())
-                if inside:
-                    last_gap = gap
-                if gap > 0 and overlap > 0:
-                    longest = max(longest, gap)
-                    drop = a0 - amount
-                    if drop >= 0:
-                        piece = drop if gap == overlap else drop * overlap / gap
-                        visible += piece
-                        if gap <= limit:
-                            spend += piece
-                            seconds += overlap
-            previous = stamp, amount
+                last_gap = (stamp - previous_valid).total_seconds() if previous_valid else None
+            previous_valid = stamp
+        suspect = 0
+        for segment in consumption_intervals(points, limit):
+            gap = int((segment.end - segment.start).total_seconds())
+            overlap = int((min(end, segment.end) - max(start, segment.start)).total_seconds())
+            if overlap <= 0 or gap <= 0:
+                continue
+            longest = max(longest, gap)
+            suspect += segment.suspect
+            if segment.drop >= 0:
+                visible += segment.drop * overlap / gap
+            if segment.spend is not None:
+                spend += segment.spend * overlap / gap
+                seconds += overlap
+        if last_row is not None:
+            last_row = {key: value for key, value in last_row.items() if key != "_ts"}
         return {
             "spend": spend if seconds else None,
             "visible_drop": visible,
-            "invalid_samples": invalid,
+            "invalid_samples": invalid, "suspect_intervals": suspect,
             "samples": samples, "coverage_hours": round(seconds / 3600, 3),
             "coverage_seconds": seconds,
             "max_gap_minutes": round(longest / 60, 1) if samples else None,

@@ -64,7 +64,8 @@ function renderBalance({balance, stale, history, insights, daily_spend: daily, t
   comparison("balance-change", "较上次", insights?.change, " 元");
   const runtime = balance?.runtime?.match(/^([\d.]+) 小时（(.+)）$/);
   metric("runtime", runtime?.[1], "小时", balance?.runtime ?? "—");
-  byId("runtime-note").textContent = runtime ? (runtime[2].endsWith("天") ? `约 ${runtime[2]}` : runtime[2]) : "按近 7 天日均估算";
+  byId("runtime-note").textContent = balance?.runtime_basis?.note
+    || (runtime ? (runtime[2].endsWith("天") ? `约 ${runtime[2]}` : runtime[2]) : "按有效采样估算");
   metric("today", insights?.today, "元", empty);
   const hasToday = daily?.sampled_at.slice(0, 10) === trend.end.slice(0, 10);
   byId("today-note").textContent = hasToday

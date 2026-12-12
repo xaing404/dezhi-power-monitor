@@ -98,6 +98,7 @@ class BalanceReading:
     today_kwh: Decimal | None = None  # 今日用电量（平台 todayElectricUsed）
     unit_price: Decimal | None = None # 电价（元/kWh），由 getElectricUnitPrice 取得
     raw: dict[str, Any] = field(default_factory=dict, repr=False)
+    meter_verified: bool = False  # 已核验区间计量与电价，可作为独立消费证据
 
     @property
     def today_spend(self) -> Decimal | None:

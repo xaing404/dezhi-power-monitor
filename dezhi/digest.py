@@ -20,7 +20,7 @@ from typing import Any
 
 from .charts import ChartImage, build_balance_chart, build_charts
 from .levels import LevelSpec
-from .models import BalanceReading, row_amount, money_text
+from .models import BalanceReading, row_amount, money_text, currency_amount
 from .stats import (
     balance_change,
     daily_series,
@@ -29,7 +29,7 @@ from .stats import (
 )
 from .store import ReadingStore
 from .summary import (
-    estimate_runtime, format_runtime, runtime_is_stale, runtime_max_gap_minutes,
+    estimate_runtime, format_runtime, runtime_forecast, runtime_max_gap_minutes,
     sample_interval_minutes, window as summary_window,
 )
 
@@ -129,9 +129,9 @@ def build_digest(
                  "window_minutes": round(window_minutes, 1), "sufficient": False}
 
     # 4) 数据新鲜度：相邻读数间隔超过阈值就不预测
-    previous_at = change.previous_at
-    gap_seconds = (reading.fetched_at - previous_at).total_seconds() if previous_at else None
-    stale = runtime_is_stale(moment, reading.fetched_at, gap_seconds, stale_minutes)
+    balance = currency_amount(reading.amount, reading.unit, reading.status)
+    forecast = runtime_forecast(store, room_code, balance, reading.fetched_at, now=moment, cfg=cfg)
+    stale = forecast.stale
     stale_reason = (
         f"最新余额过旧或最近采样有断档（阈值 {stale_minutes / 60.0:.1f} 小时），数据已过期"
         if stale else ""
@@ -139,8 +139,11 @@ def build_digest(
     avg = summary["avg"]
     basis = f"近 7 天按有效采样时长折算（{summary['valid_days']} 天有有效数据）"
     runtime = _runtime_block(
-        reading.amount, avg, basis=basis, valid_days=summary["valid_days"], stale_reason=stale_reason,
+        balance, forecast.average, basis=forecast.note or "按有效采样时长折算",
+        valid_days=summary["valid_days"], stale_reason=stale_reason,
     )
+    if stale and forecast.reason == "DEPLETED":
+        runtime["text"] = forecast.text()
 
     # 5) 图表（失败降级）
     charts: list[ChartImage] = []
@@ -196,6 +199,7 @@ def build_digest(
         },
         "usage": usage,
         "runtime": runtime,
+        "runtime_basis": forecast.as_dict(),
         "stale": stale,
         "stale_reason": stale_reason,
         "series": series,

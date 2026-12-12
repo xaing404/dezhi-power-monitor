@@ -15,7 +15,7 @@ from .errors import ConfigError
 from .notify import EmailNotifier
 from .stats import build_report, fetch_unit_price
 from .store import ReadingStore
-from .summary import build_summary, estimate_runtime, format_runtime, runtime_daily_average, runtime_window
+from .summary import build_summary, runtime_forecast, runtime_window
 
 log = logging.getLogger("dezhi")
 
@@ -81,7 +81,8 @@ class DezhiService:
         reading = self.balance_api.balance(room_code=code, room_id=rid, room_type=kind)
         if reading.room is not None and not reading.room.name:
             reading.room.name = self.cfg.get("room", {}).get("name") or None
-        if with_price:
+        reading.meter_verified = self.cfg.get("stats", {}).get("meter_evidence_verified") is True
+        if with_price or reading.meter_verified:
             # 电价有 24h 缓存，正常情况下不产生额外请求
             reading.unit_price = fetch_unit_price(
                 self.client, self.cfg, self.store, now=reading.fetched_at, room=reading.room
@@ -113,10 +114,12 @@ class DezhiService:
         """
         moment = now or datetime.now().astimezone()
         usage = runtime_window(self.store, room_code, days, moment, cfg=self.cfg)
-        burn = runtime_daily_average(usage)
         last = usage.last_row
         balance = to_decimal(last["amount"]) if last else None
-        days_left, hours_left = estimate_runtime(balance, burn)
+        forecast = runtime_forecast(self.store, room_code, balance, usage.last_at or moment,
+                                    now=moment, cfg=self.cfg, days=days)
+        burn = forecast.average
+        days_left, hours_left = forecast.time_left
         return {
             "last": last,
             "window_days": days,
@@ -124,6 +127,7 @@ class DezhiService:
             "daily_burn_text": money_text(burn) if burn is not None else None,
             "days_left": days_left,
             "hours_left": hours_left,
-            "runtime_text": format_runtime(balance, days_left, hours_left, stale=usage.stale),
+            "runtime_text": forecast.text(),
+            "runtime_basis": forecast.as_dict(),
             "samples": usage.samples,
         }

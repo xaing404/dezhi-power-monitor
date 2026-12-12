@@ -148,6 +148,7 @@ DEFAULTS: dict[str, Any] = {
     "stats": {
         "timezone": "Asia/Shanghai",
         "unit_price": None,              # 固定电价（元/kWh）；为空则调用接口并缓存
+        "meter_evidence_verified": False, # 独立核实累计电量、结算时间和电价后才用于预测
         "trend_days": 7,                 # report 默认展示天数
         "unit_price_ttl_hours": 24,      # 电价缓存时长（仅未固定电价时生效）
         "charts": {

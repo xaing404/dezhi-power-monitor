@@ -7,14 +7,15 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from decimal import Decimal, ROUND_HALF_UP
-from itertools import groupby, pairwise
+from itertools import groupby
 from pathlib import Path
 from typing import Iterator
 from zoneinfo import ZoneInfo
 
 from .models import BalanceReading, Room, cents, number, row_amount
 from .store import ReadingStore, _iso, parse_ts
-from .summary import MIN_COVERAGE_RATIO, build_daily_summary, runtime_max_gap_minutes
+from .summary import MIN_COVERAGE_RATIO, build_daily_summary, runtime_forecast, runtime_max_gap_minutes
+from .consumption import consumption_intervals
 
 RANGES = {"24h": timedelta(hours=24), "7d": timedelta(days=7), "30d": timedelta(days=30)}
 TREND_BUCKETS = 720
@@ -64,6 +65,7 @@ class DashboardSnapshot(ReadingStore):
         self.columns = {row["name"] for row in connection.execute("PRAGMA table_info(readings)")}
         # Historical balance-only databases do not have a unit column.
         self.breaks: set[datetime] = set()
+        self.spend_intervals = []
 
     @contextmanager
     def _conn(self) -> Iterator[sqlite3.Connection]:
@@ -80,6 +82,7 @@ class DashboardSnapshot(ReadingStore):
         )
         # 在第一个有效读数定位末周。表达式索引允许流式倒序扫描，遇下界立即停止。
         samples: dict[datetime, Decimal] = {}
+        points = []
         oldest = newer = None
         for row in rows:
             stamp = parse_ts(row["fetched_at"])
@@ -87,7 +90,8 @@ class DashboardSnapshot(ReadingStore):
                 continue
             if oldest is not None and stamp < oldest:
                 break
-            amount = row_amount(dict(row))
+            points.append(dict(row, _ts=stamp.astimezone(BEIJING)))
+            amount = row_amount(points[-1])
             if amount is None:
                 if newer:
                     self.breaks.add(newer)
@@ -96,6 +100,11 @@ class DashboardSnapshot(ReadingStore):
                 oldest = stamp - ELECTRICITY_HISTORY - max_gap
             newer = stamp.astimezone(BEIJING)
             samples.setdefault(newer, amount)
+        self.spend_intervals = [
+            (segment.start, segment.end, segment.spend)
+            for segment in consumption_intervals(reversed(points), max_gap)
+            if segment.spend is not None
+        ]
         return sorted(samples.items())
 
     def first_sample(self, room_code: str, now: datetime) -> datetime | None:
@@ -187,7 +196,8 @@ def dashboard_data(
         if samples:
             sampled_at, amount = samples[-1]
             reading = BalanceReading(amount, room=Room(room_code=room_code), fetched_at=sampled_at)
-            summary = build_daily_summary(snapshot, reading)
+            forecast = runtime_forecast(snapshot, room_code, amount, sampled_at, now=now, interval=interval)
+            summary = build_daily_summary(snapshot, reading, forecast=forecast)
             first = snapshot.first_sample(room_code, now) or samples[0][0]
             history = {
                 "first_at": first.isoformat(),
@@ -197,12 +207,12 @@ def dashboard_data(
             points = snapshot.trend(room_code, start, now, threshold)
         alerts = snapshot.recent_alerts(room_code)
 
-    stale = reading is not None and now - reading.fetched_at >= threshold
+    stale = bool(summary and summary["runtime_stale"])
     balance = _balance_card(reading, summary, stale=stale)
     daily_spend = None
     insights = None
     if samples and summary is not None:
-        spans = _spend_intervals(samples, max_gap, snapshot.breaks)
+        spans = snapshot.spend_intervals
         days = _daily_spend(spans, sampled_at)
         daily_spend = {
             "sampled_at": sampled_at.isoformat(),
@@ -228,11 +238,14 @@ def _balance_card(
     if reading is None or summary is None:
         return None
     amount = reading.amount
-    if amount <= 0:
+    basis = summary["runtime_basis"]
+    if amount <= 0 and stale:
+        runtime = "0 小时（最后一次余额已耗尽，数据过期）"
+    elif amount <= 0:
         runtime = "0 小时（余额已耗尽）"
     elif stale or summary["runtime_stale"]:
         runtime = "数据过期，暂不预测"
-    elif summary["avg7"] is None:
+    elif basis["reason"] == "INSUFFICIENT":
         runtime = "数据不足"
     elif summary["hours_left"] is None:
         runtime = "暂无可用估算"
@@ -243,17 +256,8 @@ def _balance_card(
         "fetched_at": reading.fetched_at.isoformat(),
         "expense_24h": summary["usage"]["spend_text"] if summary["usage"]["sufficient"] else None,
         "runtime": runtime,
+        "runtime_basis": basis,
     }
-
-
-def _spend_intervals(
-    samples: list[tuple[datetime, Decimal]], max_gap: timedelta, breaks=(),
-) -> list[tuple[datetime, datetime, Decimal]]:
-    return [
-        (start, end, previous - current)
-        for (start, previous), (end, current) in pairwise(samples)
-        if end not in breaks and end - start <= max_gap and previous >= current
-    ]
 
 
 def _measure_spend(
@@ -345,47 +349,38 @@ def electricity_data(
     max_gap = timedelta(minutes=runtime_max_gap_minutes(None))
     with store.snapshot() as snapshot:
         samples = snapshot.electricity_samples(room_code, now, max_gap)
-    if not samples:
-        return None
-
-    sampled_at, amount = samples[-1]
-    stale = (now - sampled_at >= 2 * interval or (len(samples) >= 2 and sampled_at - samples[-2][0] > max_gap))
+        if not samples:
+            return None
+        sampled_at, amount = samples[-1]
+        forecast = runtime_forecast(snapshot, room_code, amount, sampled_at, now=now, interval=interval)
     history = {
         int(at.timestamp()) // 600: {"updatedAt": at.isoformat(), "balanceCents": _cents(value)}
         for at, value in samples
         if at >= sampled_at - RANGES["24h"]
     }
-    spans = _spend_intervals(samples, max_gap, snapshot.breaks)
+    spans = snapshot.spend_intervals
     days = _daily_spend(spans, sampled_at)
     week = _measure_spend(spans, sampled_at - ELECTRICITY_HISTORY, sampled_at)
     average = _cents(week[0] * 86400 / Decimal(str(week[1].total_seconds()))) if week else None
-    runtime_hours = 168 if week else 24
-    runtime_usage = week or _measure_spend(spans, sampled_at - timedelta(hours=24), sampled_at)
     minutes = None
-    if stale:
-        state = "STALE"
-    elif amount <= 0:
-        state, minutes = "DEPLETED", 0
-    elif runtime_usage is None:
-        state = "INSUFFICIENT"
-    elif runtime_usage[0] <= 0:
-        state = "NO_SPEND"
-    else:
-        spend, coverage = runtime_usage
-        remaining = amount * Decimal(str(coverage.total_seconds())) / (spend * 60)
-        state = "OVER_HORIZON" if remaining > ELECTRICITY_HORIZON_MINUTES else "ESTIMATED"
+    state = forecast.reason
+    if state == "DEPLETED":
+        minutes = 0
+    elif forecast.raw_minutes is not None:
+        state = "OVER_HORIZON" if forecast.raw_minutes > ELECTRICITY_HORIZON_MINUTES else "ESTIMATED"
         if state == "ESTIMATED":
-            minutes = max(1, int(remaining.to_integral_value(rounding=ROUND_HALF_UP)))
+            minutes = forecast.display_minutes()
 
     return {
         "roomLabel": "我的宿舍",
         "balanceCents": _cents(amount),
         "updatedAt": sampled_at.isoformat(),
         "source": "DEZHI",
-        "stale": stale,
+        "stale": forecast.stale,
+        "runtimeBasis": forecast.as_dict(),
         "insights": {
             "runtimeState": state,
-            "runtimeWindowHours": runtime_hours if state in {"ESTIMATED", "OVER_HORIZON"} else None,
+            "runtimeWindowHours": forecast.window_days * 24 if state in {"ESTIMATED", "OVER_HORIZON"} else None,
             "runtimeMinutes": minutes,
             "todaySpendCents": days[-1]["spendCents"] if now.astimezone(BEIJING).date() == sampled_at.date() else None,
             "dailyAverageCents": average,

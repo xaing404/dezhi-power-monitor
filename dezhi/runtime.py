@@ -44,6 +44,7 @@ from zoneinfo import ZoneInfo
 
 from .models import row_amount, CURRENCY_UNITS, number
 from .store import parse_ts
+from .consumption import consumption_intervals
 
 log = logging.getLogger("dezhi.runtime")
 
@@ -313,34 +314,27 @@ def _intervals(rows: Iterable[dict], s: dict[str, Any]) -> tuple[list[dict], lis
     """
     notes: list[str] = []
     min_gap = s["min_gap_minutes"] / 60.0
-    max_gap = s["max_gap_minutes"] / 60.0
     out: list[dict] = []
     skipped_unit = 0
     skipped_bad = 0
-    prev: tuple[Decimal, datetime] | None = None
+    points = []
     for row in rows:
         stamp = row.get("_ts") or parse_ts(row.get("fetched_at"))
         amount = row_amount(row)
         if stamp is None or amount is None:
-            prev = None
             if str(row.get("unit", "CNY")).strip().lower() not in CURRENCY_UNITS:
                 skipped_unit += 1
             else:
                 skipped_bad += 1
+        points.append(dict(row, _ts=stamp))
+    for segment in consumption_intervals(points, timedelta(minutes=s["max_gap_minutes"])):
+        gap = (segment.end - segment.start).total_seconds() / 3600.0
+        if segment.spend is None or gap < min_gap:
             continue
-        if prev is not None:
-            gap = (stamp - prev[1]).total_seconds() / 3600.0
-            delta = prev[0] - amount
-            if gap > 0 and min_gap <= gap <= max_gap and delta >= 0:
-                out.append({
-                    "start": prev[1],
-                    "end": stamp,
-                    "gap": gap,
-                    "delta": delta,
-                    "rate": float(delta) / gap,
-                    "zero": delta == 0,
-                })
-        prev = (amount, stamp)
+        out.append({
+            "start": segment.start, "end": segment.end, "gap": gap, "delta": segment.spend,
+            "rate": float(segment.spend) / gap, "zero": segment.spend == 0,
+        })
     if skipped_unit:
         notes.append(f"已忽略 {skipped_unit} 条非货币单位（如 kWh）读数")
     if skipped_bad:

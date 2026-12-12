@@ -249,6 +249,7 @@ def deliver_email(
             subject, body, html = render_alert(
                 reading, cfg, level="critical", rate=rate,
                 days_left=days_left, hours_left=hours_left, balance_chart=balance_chart,
+                runtime_basis=(context or {}).get("runtime_basis"),
             )
         return _receipt(notifier.send(subject, body, html))
     except DeliveryUnknown:
@@ -410,9 +411,8 @@ def runtime_for(
 ) -> tuple[float | None, float | None]:
     """按最近 days 天日均消费估算可用时长，返回 ``(天数, 小时数)``。"""
     room_code = reading.room.room_code if reading.room else ""
-    usage = summary_mod.runtime_window(svc.store, room_code, days, reading.fetched_at, cfg=svc.cfg)
-    burn = summary_mod.runtime_daily_average(usage)
-    return summary_mod.estimate_runtime(reading.amount, burn)
+    return summary_mod.runtime_forecast(svc.store, room_code, reading.amount, reading.fetched_at,
+                                        cfg=svc.cfg, days=days).time_left
 
 
 def unify_runtime_caliber(
@@ -634,9 +634,13 @@ def cmd_report(args: argparse.Namespace) -> int:
     print(f"最近一小时    {rate_text}")
     burn = report.get("daily_burn")
     burn_text = money_text(burn) if burn is not None else "-"
-    print(f"日均消耗      {burn_text} 元/天"
-          f"（近 {report.get('window_days')} 天）")
+    basis = report.get("runtime_basis") or {}
+    window_hours = basis.get("window_hours")
+    window_text = f"（近 {window_hours} 小时）" if window_hours else ""
+    print(f"估算日均消耗  {burn_text} 元/天{window_text}")
     print(f"预计可用      {report.get('runtime_text') or '-'}")
+    if basis.get("note"):
+        print(f"估算依据      {basis['note']}")
     print()
     print(format_trend(report.get("trend") or []))
     return 0

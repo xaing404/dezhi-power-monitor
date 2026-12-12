@@ -135,6 +135,8 @@ stats:
   timezone: "Asia/Shanghai"
   # 固定电价（元/kWh）。学校统一定价时填这里，如 "0.5500"；留空则调用接口并缓存
   unit_price: ""
+  # 核对累计用电更新、结算时点和电价后，才允许折算值补偿余额净差。
+  meter_evidence_verified: false
   trend_days: 7            # report 默认展示天数
   unit_price_ttl_hours: 24 # 电价缓存时长（仅未固定电价时生效）
   charts:

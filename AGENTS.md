@@ -12,10 +12,10 @@
 | 项目 | 德智用电小程序宿舍电费余额监控与告警 |
 | 入口 | `cli.py` |
 | Python | 3.10+（本机验证 3.13） |
-| 版本 | `dezhi.__version__ = "1.8.2"`（2026-12-11 修复预计可用时长估算） |
+| 版本 | `dezhi.__version__ = "1.8.3"`（2026-12-13 修复充值后的时长预测） |
 | 测试 | `python -m pytest -q`，最新实测见 [本轮验收](docs/19-审查修复与验收.md) |
 | 验收 | `python scripts/acceptance.py` → 公开离线模式缺私有资料时跳过；`python scripts/verify_daily_once.py` → 并发只放行 1 个 |
-| 镜像 | 当前运行 `dezhi-electricity:1.8.2-dashboard-private` 和 `dezhi-electricity-web:1.8.2-dashboard`。切换记录与回滚标签见 `dist/IMAGE-MANIFEST.md`。公开镜像见 GitHub Release `v1.2.2`。 |
+| 镜像 | 当前运行 `dezhi-electricity:1.8.3-dashboard-private` 和 `dezhi-electricity-web:1.8.3-dashboard`。切换记录与回滚标签见 `dist/IMAGE-MANIFEST.md`。公开镜像见 GitHub Release `v1.2.2`。 |
 | Docker | Docker Desktop 4.102.0 / Engine 29.10.1，linux/amd64（2026-12-08 实测） |
 | 数据 | SQLite `.state/readings.db`（readings / alerts / meta） |
 | 配置 | `config.yaml` + `.env` + 环境变量；后两者优先级更高 |
@@ -133,18 +133,18 @@ python cli.py balance --room YOUR_ROOM_CODE
 
 ### 3.3 Docker
 
-2026-12-11 已在 Docker Desktop 实际构建并验证：
+2026-12-13 已在 Docker Desktop 实际构建并验证：
 
 ```powershell
-# 公开镜像（不含本机配置），默认标签 dezhi-electricity:1.8.2
+# 公开镜像（不含本机配置），默认标签 dezhi-electricity:1.8.3
 .\scripts\build-image.ps1
 
-# 私有镜像（打入 config.yaml / .env，导出 tar），默认标签 1.8.2-dashboard-private
+# 私有镜像（打入 config.yaml / .env，导出 tar），默认标签 1.8.3-dashboard-private
 # 注意：.env 已含 DEZHI_TOKEN 时不要加 -IncludeToken（DPAPI 密文解不出会让构建中断）
 .\scripts\build-private-image.ps1
 ```
 
-- 本机运行私有镜像 `dezhi-electricity:1.8.2-dashboard-private` 和 Web 镜像 `dezhi-electricity-web:1.8.2-dashboard`。
+- 本机运行私有镜像 `dezhi-electricity:1.8.3-dashboard-private` 和 Web 镜像 `dezhi-electricity-web:1.8.3-dashboard`。两个容器继续使用原 `dezhi-state`。
 - 本次构建的私有 tar、`.sha256` 和 `IMAGE-MANIFEST.md` 位于 `dist/`（gitignore）。
 - 跨机安装：`docker load -i ...` 后按 `docs/09` 运行。
 
@@ -623,15 +623,15 @@ python scripts/acceptance.py --online
 
 ## 12. Docker
 
-### 12.1 镜像与产物（2026-12-12 实际状态）
+### 12.1 镜像与产物（2026-12-13 实际状态）
 
 采集服务与 Web 看板独立部署，共用 `dezhi-state`。
 
 | 服务 | 镜像:标签 | 构建来源 | 状态 | 产物 |
 |---|---|---|---|---|
-| dezhi | `dezhi-electricity:1.8.2-dashboard-private` | `Dockerfile.private` | **当前运行** | `dist/dezhi-electricity-1.8.2-dashboard-private.tar` |
-| dezhi | `dezhi-electricity:1.8.2-mail-chart-private` | `Dockerfile.private` | 上一版 | 本地镜像 |
-| dezhi-web | `dezhi-electricity-web:1.8.2-dashboard` | `Dockerfile.web` | **当前运行**，只读挂载数据卷 | 本地镜像 |
+| dezhi | `dezhi-electricity:1.8.3-dashboard-private` | `Dockerfile.private` | **当前运行** | `dist/dezhi-electricity-1.8.3-dashboard-private.tar` |
+| dezhi | `dezhi-electricity:1.8.2-dashboard-private` | `Dockerfile.private` | 上一版 | 本地镜像 |
+| dezhi-web | `dezhi-electricity-web:1.8.3-dashboard` | `Dockerfile.web` | **当前运行**，只读挂载数据卷 | 本地镜像 |
 | dezhi | `dezhi-electricity:1.2.2` | `Dockerfile` | 最新公开版（Release `v1.2.2`） | `dist/dezhi-electricity-1.2.2.tar` |
 
 > 具体镜像 ID、tar 大小、SHA256 一律以 `dist/IMAGE-MANIFEST.md` 的「本机运行镜像」节为准，
@@ -652,15 +652,15 @@ python scripts/acceptance.py --online
 ### 12.2 构建
 
 ```powershell
-# 公开镜像：不含本机配置，默认标签 dezhi-electricity:1.8.2
-.\scripts\build-image.ps1 -Tag dezhi-electricity:1.8.2
+# 公开镜像：不含本机配置，默认标签 dezhi-electricity:1.8.3
+.\scripts\build-image.ps1 -Tag dezhi-electricity:1.8.3
 
 # 私有镜像：白名单打入 config.yaml / .env，可选解密 token，自动导出 tar
 # .env 已含 DEZHI_TOKEN 时不要加 -IncludeToken（DPAPI 密文解不出会让构建中断）
-.\scripts\build-private-image.ps1 -Tag dezhi-electricity:1.8.2-dashboard-private
+.\scripts\build-private-image.ps1 -Tag dezhi-electricity:1.8.3-dashboard-private
 
 # Web 看板独立构建
-docker build -f Dockerfile.web -t dezhi-electricity-web:1.8.2 .
+docker build -f Dockerfile.web -t dezhi-electricity-web:1.8.3-dashboard .
 ```
 
 构建参数与依赖：

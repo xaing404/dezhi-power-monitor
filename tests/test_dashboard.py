@@ -152,7 +152,8 @@ def test_short_history_reports_only_real_coverage_independent_of_chart_range(sto
         assert data["history"] == {"first_at": start.isoformat(), "valid_seconds": 90 * 3600,
                                    "required_hours": 126}
         assert data["insights"]["avg7"] is None
-        assert data["balance"]["runtime"] == "数据不足"
+        assert data["balance"]["runtime"] == "310.0 小时（12.9 天）"
+        assert data["balance"]["runtime_basis"]["window_hours"] == 24
         assert all(day["spendCents"] is None for day in data["daily_spend"]["days"]
                    if day["date"] < start.date().isoformat())
 

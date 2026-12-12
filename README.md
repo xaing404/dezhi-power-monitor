@@ -314,11 +314,12 @@ python cli.py trend --days 7
 `report` 输出房间、当前余额、今日已花费、最近一小时、日均消耗、预计可用和每日趋势。
 「最近一小时」不可用时会显示 `too_close / stale / recharge / insufficient_data` 及中文原因。
 
-预计可用时长按有效采样区间的历史消费估算。超过默认 3 小时的断档和可见充值区间
-不计入预测的消费及时长。日报、周报、CLI 和看板的滚动预测要求窗口有效覆盖至少
-75%，四级预警按通过覆盖检查的自然日实际采样时长加权。最新数据过期时暂停预测，
-零或负余额显示已耗尽。两次采样间净余额仍下降的充值无法从余额读数识别，
-用电习惯突变也会影响估算。
+预计可用时长优先使用七天有效耗费速率，覆盖不足时使用达标的 24 小时速率。
+两套窗口都要求至少 75% 的有效覆盖。余额净上升后，用新余额与上升前已有的达标费率
+继续预测，最长沿用 3 小时。可见充值和长断档仍从余额消费区间剔除。
+最新正余额过期时暂停预测，零或负余额显示已耗尽。
+两次采样间被用电抵消的充值需要独立证据。累计用电折算默认关闭，配置见
+[充值专项修复与验收](docs/20-预计可用时长充值专项修复报告.md)。
 
 ### 7.4 告警记录
 
@@ -392,7 +393,7 @@ python cli.py probe
 
 ```powershell
 .\scripts\build-image.ps1
-$env:DEZHI_IMAGE = "dezhi-electricity:1.8.2"
+$env:DEZHI_IMAGE = "dezhi-electricity:1.8.3"
 docker volume inspect dezhi-state
 # 仅首次部署且确认从空库开始时运行 docker volume create dezhi-state
 docker compose up -d
@@ -400,7 +401,7 @@ docker compose logs --tail 50
 python scripts/verify-upgrade.py
 ```
 
-两种采集镜像均默认运行 `watch --interval 1800`，时区为 `Asia/Shanghai`。`docker-compose.yaml` 与自检共用进程环境变量 `DEZHI_IMAGE`。私有部署省略该变量时使用 `dezhi-electricity:1.8.2-dashboard-private`。升级可传 `--expect-id` 和 `--baseline` 核对镜像摘要与历史数据。Windows DPAPI 密文无法在 Linux 容器内解密。
+两种采集镜像均默认运行 `watch --interval 1800`，时区为 `Asia/Shanghai`。`docker-compose.yaml` 与自检共用进程环境变量 `DEZHI_IMAGE`。私有部署省略该变量时使用 `dezhi-electricity:1.8.3-dashboard-private`。升级可传 `--expect-id` 和 `--baseline` 核对镜像摘要与历史数据。Windows DPAPI 密文无法在 Linux 容器内解密。
 
 ### 本机与可信内网 Web 看板
 
@@ -470,8 +471,8 @@ docker run -d --name dezhi-electricity --restart unless-stopped `
 .\scripts\build-private-image.ps1
 ```
 
-默认生成 `dist/dezhi-electricity-1.8.2-dashboard-private.tar` 和 `.sha256`。
-采集服务和看板的默认标签分别为 `dezhi-electricity:1.8.2-dashboard-private` 与 `dezhi-electricity-web:1.8.2-dashboard`。
+默认生成 `dist/dezhi-electricity-1.8.3-dashboard-private.tar` 和 `.sha256`。
+采集服务和看板的默认标签分别为 `dezhi-electricity:1.8.3-dashboard-private` 与 `dezhi-electricity-web:1.8.3-dashboard`，可分别用 `DEZHI_IMAGE` 和 `DEZHI_WEB_IMAGE` 切换。
 两者复用 `dezhi-state`，看板以只读方式挂载。
 目标机升级时复用原命名卷 `dezhi-state`，按「停容器 → 备份 → `docker load` →
 删旧容器 → 同卷启动新容器」执行，完整命令见

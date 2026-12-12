@@ -26,11 +26,10 @@ from decimal import Decimal
 from typing import Any
 
 from .balance import to_decimal
-from .models import Room, row_amount, cents
+from .models import Room, row_amount, cents, currency_amount
 from .store import ReadingStore, parse_ts
 from .summary import (
-    RUNTIME_MAX_GAP_MINUTES, business_time, daily_average, estimate_runtime, format_runtime,
-    runtime_daily_average, runtime_window, window,
+    RUNTIME_MAX_GAP_MINUTES, business_time, daily_average, runtime_forecast, window,
 )
 
 log = logging.getLogger("dezhi.stats")
@@ -407,9 +406,10 @@ def build_report(
         max_gap_minutes=float(spike_cfg.get("max_gap_minutes", 90)),
     ) if room_code else HourlyRate(None, None, None, "insufficient_data")
 
-    runtime_usage = runtime_window(store, room_code, days, moment, cfg=cfg)
-    burn = runtime_daily_average(runtime_usage)
-    days_left, hours_left = estimate_runtime(reading.amount, burn)
+    balance = currency_amount(reading.amount, reading.unit, reading.status)
+    forecast = runtime_forecast(store, room_code, balance, reading.fetched_at, now=moment, cfg=cfg)
+    burn = forecast.average
+    days_left, hours_left = forecast.time_left
 
     trend: list[dict[str, Any]] = []
     try:
@@ -427,7 +427,8 @@ def build_report(
         "daily_burn": str(burn) if burn is not None else None,
         "days_left": days_left,
         "hours_left": hours_left,
-        "runtime_text": format_runtime(reading.amount, days_left, hours_left, stale=runtime_usage.stale),
+        "runtime_text": forecast.text(),
+        "runtime_basis": forecast.as_dict(),
         "window_days": days,
         "trend": trend,
         "at": reading.fetched_at.isoformat(timespec="seconds"),

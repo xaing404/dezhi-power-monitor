@@ -102,7 +102,7 @@ out["mode"] = (ctx.get("runtime") or {}).get("mode")
 
 # C8：确认本轮新增模块与依赖真的进了镜像，而不是构建上下文漏拷
 import importlib
-for _mod in ("charts", "digest", "levels", "runtime"):
+for _mod in ("charts", "consumption", "digest", "levels", "runtime"):
     try:
         importlib.import_module("dezhi." + _mod)
     except Exception as _exc:  # noqa: BLE001
@@ -181,10 +181,10 @@ def main() -> int:
     ap = argparse.ArgumentParser(description="升级后自检：数据完整性 + 服务可用性")
     ap.add_argument("--container", default="dezhi-electricity")
     ap.add_argument("--expect-image", default=os.environ.get("DEZHI_IMAGE") or
-                    "dezhi-electricity:1.8.2-dashboard-private")
+                    "dezhi-electricity:1.8.3-dashboard-private")
     ap.add_argument("--expect-volume", default="dezhi-state")
     ap.add_argument("--expect-id", default="", help="可选，核对实际镜像 sha256 ID")
-    ap.add_argument("--expect-version", default="1.8.2",
+    ap.add_argument("--expect-version", default="1.8.3",
                     help="镜像内 dezhi.__version__ 期望值；传空串可跳过断言")
     ap.add_argument("--baseline", default="", help="升级前导出的 pre-state.json")
     ap.add_argument("--max-age-hours", type=float, default=3.0,
