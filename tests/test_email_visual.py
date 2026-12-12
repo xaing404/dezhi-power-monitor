@@ -14,12 +14,16 @@
 from __future__ import annotations
 
 import re
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
+from xml.etree import ElementTree
+
+import pytest
 
 from dezhi import mailui as ui
 from dezhi.alert import AlertDecision
-from dezhi.charts import ChartImage, build_balance_chart
+from dezhi.charts import ChartImage, build_balance_chart, build_compact_balance_chart
 from dezhi.digest import build_digest
 from dezhi.levels import KIND_RECOVERED, LEVEL_BY_NUMBER
 from dezhi.models import BalanceReading, Room
@@ -169,16 +173,15 @@ def test_subjects_share_one_brand_prefix_and_carry_key_numbers():
 def test_level_alert_has_no_iso_timestamp_and_splits_runtime_card():
     _, body, html, _ = render_level_alert(reading(), {}, decision(1), digest())
     assert not ISO_RE.search(html), "正文不应出现 2026-12-09T22:00 这种机器时间"
-    # 卡片数值只放小时，天数在副标题：避免 375px 下把「小时」拆行
-    assert "26.3 小时" in html
-    assert "约 1.1 天 · 按日均消费推算" in html
+    assert "26.3&nbsp;小时" in html
+    assert "1.1&nbsp;天</span> · 按日均消费推算" in html
     assert "26.3 小时" in body
 
 
 def test_level_alert_change_card_has_no_parenthetical_in_value():
     _, body, html, _ = render_level_alert(reading(), {}, decision(1), digest())
     # 数值列只放「-0.60 元」，语义放副标题
-    assert "-0.60 元" in html
+    assert "-0.60&nbsp;元" in html
     assert "电费消耗" in html
     assert "（充值/增加）" not in html
 
@@ -199,8 +202,37 @@ def test_recovered_alert_uses_green_theme_and_positive_delta():
     )
     assert "电费已充值" in subject
     assert ui.OK in html  # 恢复通知统一走绿色
-    assert "+19.20 元" in html
+    assert "+19.20&nbsp;元" in html
     assert "充值" in html
+    assert "恢复阈值" in body and "恢复阈值" in html
+    assert "预警等级：0 级" not in body
+
+
+@pytest.mark.parametrize("amount", ["0.00", "-0.30"])
+def test_exhausted_hero_explains_zero_in_all_reports(amount):
+    runtime = {"hours": 0.0, "days": 0.0, "text": "0 小时（0 天，余额已耗尽）"}
+    report = daily_report(balance=amount, balance_text=amount, hours_left=0.0,
+                          days_left=0.0, runtime_text=runtime["text"])
+    _, daily_body, daily_html = render_daily_summary(report)
+    _, alert_body, alert_html, _ = render_level_alert(
+        reading(amount), {}, decision(4, amount), digest(amount, runtime=runtime),
+    )
+    for body, html in [(daily_body, daily_html), (alert_body, alert_html)]:
+        assert "余额已耗尽" in body and "余额已耗尽" in html
+        assert "0&nbsp;小时" in html and "不足 1 天" not in html
+
+
+def test_flat_balance_explains_unavailable_prediction_without_implying_consumption():
+    reason = "暂无可用估算（有效区间内余额无下降）"
+    info = digest(
+        runtime={"hours": None, "days": None, "text": reason},
+        change={"status": "ok", "previous": "1.76", "current": "1.76", "delta": "0.00"},
+        usage={"spend_text": None},
+    )
+    _, body, html, _ = render_level_alert(reading(), {}, decision(), info)
+    assert "余额持平" in html and "电费消耗" not in html
+    assert "有效区间内余额无下降" in html and reason in body
+    assert "数据不足 元" not in body
 
 
 # ------------------------------------------------------------------ 短时高耗
@@ -221,7 +253,7 @@ def test_spike_with_baseline_shows_multiple():
         reading("6.30"), {"alert": {"spike": {"threshold": 4.0}}}, rate,
         baseline={"avg_daily": Decimal("1.92"), "days": 7},
     )
-    assert "0.08 元/小时" in html      # 1.92 / 24
+    assert "0.08&nbsp;元/小时" in html      # 1.92 / 24
     assert "56.2 倍" in html
     assert "近 7 天平均" in body
     assert "相当于平时" in body
@@ -237,21 +269,21 @@ def test_repeat_shows_change_since_last_alert():
                     "minutes": 30.0},
     )
     assert "较上次提醒" in html
-    assert "-0.30 元" in html
+    assert "-0.30&nbsp;元" in html
     assert "30 分钟前" in html
     assert "距上次提醒 30 分钟" in html
     assert "-0.30 元" in body
 
 
-def test_repeat_falls_back_to_window_spend_without_last_alert():
+def test_repeat_window_spend_does_not_imply_previous_amount():
     _, body, html = render_repeat(
         reading("2.50"), {"alert": {"repeat": {"threshold": 3.0}}},
         usage=usage("0.30", "0.55"),
         days_left=1.7, hours_left=40.4,
     )
     assert "较上一条读数" in html
-    assert "-0.30 元" in html
-    assert "较上一条读数" in body
+    assert "-0.30&nbsp;元" not in html and "暂无数据" in html
+    assert "较上一条读数" in body and "暂无数据" in body
 
 
 def test_repeat_without_any_change_data_still_renders_card():
@@ -282,10 +314,12 @@ def test_daily_hero_falls_back_to_24h_when_today_insufficient():
     assert "最近 24 小时：1.90 元 / 3.45 kWh" in body
 
 
-def test_daily_change_card_is_tinted_by_direction():
-    _, _, html = render_daily_summary(daily_report())
-    # -26.9% 是下降，语义色为绿（电费降了是好消息）
-    assert ui.OK in html
+def test_daily_change_row_keeps_amount_and_percentage_intact():
+    _, body, html = render_daily_summary(daily_report())
+    assert f"color:{ui.STAT_VALUE_COLORS['ok']}" in html
+    assert "2.95&nbsp;kWh</span>" in html
+    assert re.search(r'-0\.70&nbsp;元</span> <span[^>]+><span[^>]+>-26\.9%</span>', html)
+    assert "-0.70 元（-26.9%）" in body
 
 
 def test_weekly_narrative_states_fact_without_judging():
@@ -295,6 +329,8 @@ def test_weekly_narrative_states_fact_without_judging():
     assert "较前 7 天增加 10.4%" in html
     assert "具体原因请结合实际用电情况判断" in html
     assert "每日趋势" in html
+    assert re.search(r'\+1\.70&nbsp;元</span> <span[^>]+><span[^>]+>\+10\.4%</span>', html)
+    assert "+1.70 元（+10.4%）" in body
 
 
 def test_weekly_handles_missing_previous_period():
@@ -306,12 +342,34 @@ def test_weekly_handles_missing_previous_period():
 
 
 # ------------------------------------------------------------------ 组件
-def test_stat_grid_accepts_tone_without_breaking_three_tuple():
-    plain = ui.stat_grid([("标签", "值", "说明")], cols=1)
-    tinted = ui.stat_grid([("标签", "值", "说明", "alert")], cols=1)
+def test_metric_rows_accept_tone_without_breaking_three_tuple():
+    plain = ui.metric_rows([("标签", "值", "说明")])
+    tinted = ui.metric_rows([("标签", "值", "说明", "alert")])
     assert ui.INK in plain
-    assert ui.ALERT in tinted
+    assert ui.STAT_VALUE_COLORS["alert"] in tinted
     assert "值" in tinted
+
+
+def test_wide_hero_keeps_long_values_and_moves_estimate_to_a_new_row():
+    block = ui.hero(
+        label="当前电费余额", value="123456789.00", unit="元",
+        secondary=("预计剩余可用", "123456.7 小时", "按日均消费推算"),
+    )
+    assert "123456789.00" in block and "123456.7&nbsp;小时" in block
+    assert "</td></tr><tr><td" in block
+    assert "white-space:nowrap" not in block and "overflow:hidden" not in block
+
+
+def test_summary_keeps_long_room_and_meter_information_in_reading_order():
+    room = "示例宿舍楼" * 12 + "<A&B>"
+    _, body, html = render_weekly_summary(weekly_report(
+        room={"name": room, "room_code": CODE, "device_id": DEVICE},
+    ))
+    assert room in body and "&lt;A&amp;B&gt;" in html
+    assert html.index("每周用电分析") < html.index("&lt;A&amp;B&gt;") < html.index("当前电费余额")
+    assert html.index("当前电费余额") < html.index(DEVICE)
+    assert CODE in html and "overflow-wrap:anywhere" in html
+    assert "近 7 天读数：312 条" in body
 
 
 def test_command_block_escapes_and_keeps_indentation():
@@ -322,6 +380,72 @@ def test_command_block_escapes_and_keeps_indentation():
 
 
 # ------------------------------------------------------------------ 图表
+def test_daily_small_balance_chart_uses_the_room_window_and_has_scale(tmp_path):
+    from cli import _mail_balance_chart
+
+    store = ReadingStore(tmp_path / "mini-chart.db")
+    store.save(BalanceReading(amount=Decimal("99.00"), room=reading().room,
+                              fetched_at=NOW - timedelta(hours=25)))
+    assert _mail_balance_chart({}, store, reading("15.32")) is None
+
+    for hours, amount in [(24, "18.79"), (12, "17.50"), (0, "15.32")]:
+        store.save(BalanceReading(amount=Decimal(amount), room=reading().room,
+                                  fetched_at=NOW - timedelta(hours=hours)))
+    chart = _mail_balance_chart({}, store, reading("15.32"))
+    assert chart is not None
+    assert chart.points[0] == (NOW - timedelta(hours=24), Decimal("18.79"))
+    assert chart.points[-1] == (NOW, Decimal("15.32"))
+    assert chart.ticks == (Decimal("19"), Decimal("17"), Decimal("15"))
+
+    report = daily_report(balance_text="15.32")
+    _, text, html = render_daily_summary(report, balance_chart=chart)
+    assert html.index("当前电费余额") < html.index("近 24 小时余额") < html.index("今日用电</div>")
+    assert all(f">{tick}</td>" in html for tick in chart.ticks)
+    assert f'bgcolor="{ui.BRAND}"' in html and "<img" not in html
+    assert "昨 22:00" in html and "今 22:00" in html
+    assert "18.79 → 15.32 元" in text
+    assert _mail_balance_chart({"stats": {"charts": {"enabled": False}}}, store, reading("15.32")) is None
+
+
+@pytest.mark.parametrize(("level", "amount"), [(1, "1.76"), (2, "0.85"), (3, "0.20"),
+                                              (4, "0.00"), (0, "20.00")])
+def test_level_balance_plot_needs_no_image_part(level, amount):
+    chart = build_compact_balance_chart([
+        (NOW - timedelta(hours=24), "4.27"),
+        (NOW - timedelta(hours=1), "0.80"),
+        (NOW, amount),
+    ])
+    alert = decision(level or 1, amount)
+    if level == 0:
+        alert = replace(alert, level=0, kind=KIND_RECOVERED, reason="recharged")
+    subject, body, html, images = render_level_alert(
+        reading(amount), {}, alert, digest(amount), balance_chart=chart,
+    )
+    msg = EmailNotifier({}).build_message(subject, body, html, images)
+    assert [part.get_content_type() for part in msg.walk()] == [
+        "multipart/alternative", "text/plain", "text/html",
+    ]
+    assert "<img" not in html and "cid:" not in html
+    assert html.index("近 24 小时余额") < html.index("余额变化</div>")
+    assert f'bgcolor="{ui.BRAND}"' in html
+    assert f"4.27 → {amount} 元" in body
+
+
+def test_balance_plot_keeps_steep_recharge_in_the_last_column():
+    chart = build_compact_balance_chart([
+        (NOW - timedelta(hours=24), "10.00"),
+        (NOW - timedelta(minutes=1), "1.00"),
+        (NOW, "20.00"),
+    ])
+    assert chart is not None
+    plot = ElementTree.fromstring(ui._balance_plot(chart))
+    rows = [[cell.get("bgcolor") for cell in row for _ in range(int(cell.get("colspan", 1)))]
+            for row in plot]
+    assert all(len(row) == 32 for row in rows)
+    assert [i for i, row in enumerate(rows) if row[0] == ui.BRAND] == [10]
+    assert [i for i, row in enumerate(rows) if row[-1] == ui.BRAND] == list(range(3, 17))
+
+
 def test_balance_chart_needs_at_least_three_points():
     two = [(NOW - timedelta(hours=2), Decimal("10.00")),
            (NOW, Decimal("9.50"))]
@@ -360,23 +484,6 @@ def test_subject_line_does_not_double_prefix_when_tagged():
     tagged = "[测试] 【德智用电】DEMO-ROOM 电费余额偏低提醒（余额 1.76 元）"
     assert notifier.subject_line(tagged) == tagged
     assert notifier.subject_line("邮件通道自检") == "[德智用电] 邮件通道自检"
-
-
-def test_inline_images_use_inline_disposition():
-    """CID 图片必须是 inline：带 filename 时 add_related 默认会退化成 attachment。"""
-    notifier = EmailNotifier({"notify": {"email": {
-        "enabled": True, "smtp_host": "smtp.qq.com", "smtp_port": 465,
-        "username": "sender@qq.com", "auth_code": "x",
-        "recipients": ["me@qq.com"], "subject_prefix": "[德智用电]",
-    }}})
-    message = notifier.build_message(
-        "s", "b", '<img src="cid:chart_usage">',
-        [("chart_usage", b"\x89PNG\r\n\x1a\n" + b"0" * 8)],
-    )
-    images = [p for p in message.walk() if p.get_content_type() == "image/png"]
-    assert len(images) == 1
-    assert images[0].get("Content-Disposition").startswith("inline")
-    assert images[0].get("Content-ID") == "<chart_usage>"
 
 
 def test_inline_images_use_inline_disposition():

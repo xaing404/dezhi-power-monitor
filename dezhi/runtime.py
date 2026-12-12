@@ -34,13 +34,15 @@
 from __future__ import annotations
 
 import logging
+import math
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal
 from statistics import median
 from typing import Any, Iterable, Iterator, Sequence
 from zoneinfo import ZoneInfo
 
+from .models import row_amount, CURRENCY_UNITS, number
 from .store import parse_ts
 
 log = logging.getLogger("dezhi.runtime")
@@ -69,7 +71,7 @@ DEFAULTS: dict[str, Any] = {
 
 MODES = ("off", "shadow", "on")
 # 视为「货币金额」的单位（小写比较）；空字符串/None 表示库里没记单位，放行
-CURRENCY_UNITS = {"cny", "rmb", "元", "¥", "￥"}
+
 
 
 # ------------------------------------------------------------------ 配置
@@ -85,13 +87,11 @@ def _coerce(value: Any, default: Any) -> Any:
 
 
 def _safe_zone(name: str):
-    """时区名解析；失败回退进程本地时区（readings 时间戳本身带本地偏移）。"""
-    if name:
-        try:
-            return ZoneInfo(name)
-        except Exception:
-            log.warning("stats.timezone=%r 无法解析，按进程本地时区计算小时画像", name)
-    return datetime.now().astimezone().tzinfo
+    try:
+        return ZoneInfo(name or "Asia/Shanghai")
+    except (KeyError, ValueError):
+        log.warning("业务时区不可用，使用 Asia/Shanghai")
+        return ZoneInfo("Asia/Shanghai")
 
 
 def settings(cfg: dict[str, Any] | None) -> dict[str, Any]:
@@ -110,7 +110,8 @@ def settings(cfg: dict[str, Any] | None) -> dict[str, Any]:
             log.warning("stats.runtime.%s=%r 非法，使用默认 %s", key, raw[key], default)
     s["_tz"] = _safe_zone(str(stats.get("timezone") or "").strip())
 
-    mode = str(raw.get("mode") or DEFAULTS["mode"]).strip().lower()
+    selected = raw.get("mode", DEFAULTS["mode"])
+    mode = ("on" if selected else "off") if isinstance(selected, bool) else str(selected).strip().lower()
     if mode not in MODES:
         log.warning("stats.runtime.mode=%r 非法（可选 off/shadow/on），按 shadow 处理", raw.get("mode"))
         mode = "shadow"
@@ -174,7 +175,7 @@ class RuntimeEstimate:
     notes: tuple[str, ...] = ()
     samples: int = 0                 # 近期窗口内的消费区间数
     intervals: int = 0               # 全窗口有效消费区间数
-    coverage_hours: float = 0.0      # 首个到最后一个有效区间的跨度
+    coverage_hours: float = 0.0      # 有效区间总时长
     valid_days: int = 0              # 参与画像的有效天数
     truncated: bool = False          # 触达 max_horizon_days 积分上限（结果为下限值）
 
@@ -319,22 +320,18 @@ def _intervals(rows: Iterable[dict], s: dict[str, Any]) -> tuple[list[dict], lis
     prev: tuple[Decimal, datetime] | None = None
     for row in rows:
         stamp = row.get("_ts") or parse_ts(row.get("fetched_at"))
-        if stamp is None:
-            skipped_bad += 1
-            continue
-        unit = str(row.get("unit") or "").strip().lower()
-        if unit and unit not in CURRENCY_UNITS:
-            skipped_unit += 1
-            continue
-        try:
-            amount = Decimal(str(row.get("amount")))
-        except (InvalidOperation, TypeError, ValueError):
-            skipped_bad += 1
+        amount = row_amount(row)
+        if stamp is None or amount is None:
+            prev = None
+            if str(row.get("unit", "CNY")).strip().lower() not in CURRENCY_UNITS:
+                skipped_unit += 1
+            else:
+                skipped_bad += 1
             continue
         if prev is not None:
             gap = (stamp - prev[1]).total_seconds() / 3600.0
             delta = prev[0] - amount
-            if min_gap <= gap <= max_gap and delta >= 0:
+            if gap > 0 and min_gap <= gap <= max_gap and delta >= 0:
                 out.append({
                     "start": prev[1],
                     "end": stamp,
@@ -359,6 +356,7 @@ def _clean(intervals: list[dict], max_rate: float) -> list[dict]:
 def _daily_profile(
     intervals: list[dict],
     s: dict[str, Any],
+    notes: list[str] | None = None,
 ) -> tuple[float | None, float | None, list[float], int]:
     """从有效区间构造历史日消费与 24 小时画像。
 
@@ -378,10 +376,11 @@ def _daily_profile(
         touched: set[str] = set()
         for (day, hour), share in _bucket_shares(iv["start"], iv["end"], tz).items():
             slot = by_day.setdefault(
-                day, {"total": 0.0, "coverage": 0.0, "count": 0, "hours": [0.0] * 24},
+                day, {"total": 0.0, "coverage": 0.0, "count": 0, "hours": [0.0] * 24, "observed": [0.0] * 24},
             )
             slot["total"] += delta_f * share
             slot["hours"][hour] += delta_f * share
+            slot["observed"][hour] += iv["gap"] * share
             slot["coverage"] += iv["gap"] * share
             if day not in touched:
                 slot["count"] += 1
@@ -397,8 +396,12 @@ def _daily_profile(
             or slot["coverage"] < s["min_day_coverage_hours"]
         ):
             continue
-        daily.append(total)
-        shares.append([x / total for x in slot["hours"]])
+        mean = total / slot["coverage"]
+        daily.append(24 * mean)
+        rates = [x / h if h else mean for x, h in zip(slot["hours"], slot["observed"])]
+        if min(slot["observed"]) == 0 and notes is not None and "缺采小时按当日有效均速补估" not in notes:
+            notes.append("缺采小时按当日有效均速补估")
+        shares.append([x / sum(rates) for x in rates])
 
     if len(daily) < s["min_profile_days"]:
         return None, None, [1.0 / 24.0] * 24, len(daily)
@@ -412,7 +415,15 @@ def _daily_profile(
     for h in range(24):
         window = [flat[(h + o) % 24] for o in range(-half, half + 1)]
         smooth.append(sum(window) / len(window))
-    total = sum(smooth) or 1.0
+    total = sum(smooth)
+    if total <= 1e-12:
+        # 错峰扣费可能使逐小时中位数全部为零。改用有效日合并分布。
+        smooth = [sum(sh[h] * d for sh, d in zip(shares, daily)) for h in range(24)]
+        total = sum(smooth)
+        if notes is not None:
+            notes.append("小时扣费分散，按跨日合并占比估算")
+    if not math.isfinite(total) or total <= 0 or min(smooth) < 0:
+        return None, None, [1 / 24] * 24, len(daily)
     return d_hist, d_p75, [x / total for x in smooth], len(daily)
 
 
@@ -444,7 +455,7 @@ def _time_to_empty(
     profile: Sequence[float],
     scale: float,
     s: dict[str, Any],
-) -> float | None:
+) -> tuple[float | None, bool]:
     """求 T 使 ∫₀ᵀ daily × profile(hour) × scale dt = balance（小时）。
 
     返回 ``(T, truncated)``：
@@ -459,7 +470,9 @@ def _time_to_empty(
     """
     if balance <= 0:
         return 0.0, False
-    if daily <= 0 or scale <= 0:
+    if (not math.isfinite(daily) or daily <= 0 or not math.isfinite(scale) or scale <= 0
+            or len(profile) != 24 or any(not math.isfinite(x) or x < 0 for x in profile)
+            or not math.isclose(sum(profile), 1.0, abs_tol=1e-9)):
         return None, False
     tz = s["_tz"]
     horizon = s["max_horizon_days"] * 24.0
@@ -476,35 +489,10 @@ def _time_to_empty(
     return horizon, True
 
 
-def _profile_window_rate(
-    daily: float,
-    profile: Sequence[float],
-    now: datetime,
-    s: dict[str, Any],
-) -> float:
-    """历史画像在「最近 recent_hours 小时」窗口上的平均速率（元/小时）。
-
-    docs/14 §P1-6：``scale`` 的分子 ``r_recent`` 是近 ``recent_hours`` 小时的平均速率，
-    分母若用「当前单小时画像速率」，两者时间跨度不同，在昼夜周期场景下系统性错配
-    （18:00 时分母是峰值 0.35、分子是 6 小时均值 0.12 → scale=0.61 → 可用时长被高估
-    1.64 倍）。分母必须换成同一窗口上的画像平均速率。
-    """
-    tz = s["_tz"]
-    window_h = s["recent_hours"]
-    acc = 0.0
-    cursor = now - timedelta(hours=window_h)
-    while cursor < now:
-        nxt = min(
-            cursor.replace(minute=0, second=0, microsecond=0) + timedelta(hours=1),
-            now,
-        )
-        acc += profile[cursor.astimezone(tz).hour] * (nxt - cursor).total_seconds() / 3600.0
-        cursor = nxt
-    return daily * acc / window_h if window_h > 0 else 0.0
-
-
 def projected_spend(prep: "_Prepared", start: datetime, hours: float) -> float | None:
     """按融合速率投影 [start, start+hours) 的消费（元），供回测对比。"""
+    if prep.method == "recent" and prep.r_recent is not None:
+        return prep.r_recent * hours
     if prep.daily is None or prep.scale <= 0:
         return None
     tz = prep.s["_tz"]
@@ -566,10 +554,17 @@ def _prepare(store, room_code: str, now: datetime, s: dict[str, Any]) -> _Prepar
             0.0, 0.0, 1.0, 1.0, "fallback", notes,
         )
 
-    coverage = (intervals[-1]["end"] - intervals[0]["start"]).total_seconds() / 3600.0
+    coverage = sum(iv["gap"] for iv in intervals)
 
     recent_cutoff = now - timedelta(hours=s["recent_hours"])
-    recent = [iv for iv in intervals if iv["end"] >= recent_cutoff]
+    recent = []
+    for iv in intervals:
+        if iv["end"] <= recent_cutoff:
+            continue
+        if iv["start"] < recent_cutoff:
+            gap = (iv["end"] - recent_cutoff).total_seconds() / 3600
+            iv = dict(iv, start=recent_cutoff, gap=gap, delta=iv["delta"] * Decimal(str(gap / iv["gap"])))
+        recent.append(iv)
     recent_rates = [iv["rate"] for iv in recent]
     weights = [min(iv["gap"], 1.0) for iv in recent]
 
@@ -591,16 +586,21 @@ def _prepare(store, room_code: str, now: datetime, s: dict[str, Any]) -> _Prepar
         if sigma == 0 and len(recent) >= 3:
             # docs/14 §P2-1：sigma=0 不是「数据质量好」，而是 0.01 元量化把所有区间
             # 速率压成同一个值。此时 rel=0 会让 _confidence 只剩样本数条件，虚高成 high。
-            notes.append("近期区间速率全同（可能受 0.01 元量化限制），置信度降级为 medium")
+            notes.append("近期区间速率的 MAD 为零（可能受 0.01 元量化限制），置信度降级为 medium")
     elif recent_rates:
         notes.append(f"近期区间不足（{len(recent_rates)} < {s['min_intervals']}），仅用历史画像")
     else:
         notes.append(f"近期 {s['recent_hours']:.0f} 小时无消费区间")
 
-    daily, d_p75, profile, valid_days = _daily_profile(intervals, s)
+    daily, d_p75, profile, valid_days = _daily_profile(intervals, s, notes)
 
     r_hist_now = daily * profile[now.astimezone(s["_tz"]).hour] if daily is not None else None
-    r_hist_win = _profile_window_rate(daily, profile, now, s) if daily is not None else None
+    r_hist_win = None
+    if daily is not None and recent:
+        r_hist_win = daily * sum(
+            iv["gap"] * sum(profile[h] * share for h, share in _hour_shares(iv["start"], iv["end"], s["_tz"]).items())
+            for iv in recent
+        ) / sum(iv["gap"] for iv in recent)
     w, scale, scale_cons, method = 0.0, 1.0, 1.0, "hist"
 
     if daily is None:
@@ -648,7 +648,7 @@ def _prepare(store, room_code: str, now: datetime, s: dict[str, Any]) -> _Prepar
 
 
 def _confidence(prep: _Prepared) -> str:
-    if prep.method == "fallback":
+    if prep.method == "fallback" or any("缺采" in n or "分散" in n for n in prep.notes):
         return "low"
     if prep.sigma == 0 and len(prep.recent) >= 3:
         # docs/14 §P2-1：区间速率全同 → 受 0.01 元量化限制，不允许 high。
@@ -676,6 +676,7 @@ def estimate_time_to_empty(
     """估算余额还能用多久。返回完整结果对象；数据不足时 method=fallback、hours 为 None。"""
     s = settings(cfg)
     notes: list[str] = []
+    balance = number(balance)
     if balance is None:
         return RuntimeEstimate(method="fallback", notes=("余额缺失",), samples=0, intervals=0)
     if balance <= 0:
@@ -706,7 +707,10 @@ def estimate_time_to_empty(
     if method == "recent":
         t50 = float(balance) / prep.r_recent if prep.r_recent else None
         t_cons = t50
-        truncated = False
+        horizon = s["max_horizon_days"] * 24
+        truncated = t50 is not None and t50 > horizon
+        if truncated:
+            t50 = horizon
         rates = [iv["rate"] for iv in prep.recent]
         if rates and t50 is not None:
             # 保守值：按近期速率 P75（高消费情景，时间更短）

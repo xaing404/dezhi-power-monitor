@@ -1,0 +1,6 @@
+**
+!requirements-web.txt
+!dezhi/
+!dezhi/**
+**/__pycache__/
+**/*.pyc

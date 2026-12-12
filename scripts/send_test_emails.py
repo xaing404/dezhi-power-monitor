@@ -30,8 +30,7 @@ import json
 import re
 import sys
 import time
-from datetime import datetime, timedelta
-from decimal import Decimal
+from datetime import datetime
 from email import message_from_bytes
 from email.header import decode_header, make_header
 from pathlib import Path
@@ -40,24 +39,11 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "scripts"))
 
-import preview_emails as pv  # noqa: E402
+from preview_emails import build_cases  # noqa: E402
 
-from dezhi.alert import AlertDecision  # noqa: E402
 from dezhi.config import load_config  # noqa: E402
-from dezhi.errors import AuthError, NotifyError  # noqa: E402
-from dezhi.levels import KIND_RECOVERED  # noqa: E402
-from dezhi.notify import (  # noqa: E402
-    EmailNotifier,
-    render_alert,
-    render_auth_failure,
-    render_daily_summary,
-    render_level_alert,
-    render_repeat,
-    render_self_test,
-    render_spike,
-    render_weekly_summary,
-)
-from dezhi.stats import HourlyRate  # noqa: E402
+from dezhi.errors import NotifyError  # noqa: E402
+from dezhi.notify import EmailNotifier  # noqa: E402
 
 CID_RE = re.compile(r'src="cid:([^"]+)"')
 
@@ -65,95 +51,6 @@ CID_RE = re.compile(r'src="cid:([^"]+)"')
 def mask(address: str) -> str:
     name, _, domain = (address or "").partition("@")
     return f"{name[:4]}***@{domain}" if name else "-"
-
-
-def build_cases() -> list[dict]:
-    """12 类邮件：与 `preview_emails.py` 完全同一批脱敏数据。"""
-    charts = pv.build_charts(pv.fake_series())
-    chart_tuples = [c.as_tuple() for c in charts]
-
-    def alert_charts(end: str):
-        balance = pv.build_balance_chart(pv.fake_balance_points(end))
-        return [*charts, *([balance] if balance else [])]
-
-    cases: list[dict] = []
-
-    def add(name: str, kind: str, result, images=None) -> None:
-        if len(result) == 4:
-            subject, body, html, inline_images = result
-        else:
-            subject, body, html = result
-            inline_images = None
-        # 日报 / 周报的 render_* 只返回 HTML（cid 引用），图片由调用方另传给
-        # send(images=...)。漏传就会得到「HTML 有 cid、MIME 没图片」的破图邮件。
-        payload = inline_images if inline_images is not None else (images or [])
-        cases.append({
-            "name": name, "kind": kind, "subject": subject,
-            "body": body, "html": html, "images": list(payload),
-        })
-
-    add("01-level1-low", "四级预警 1 级（低余额）", render_level_alert(
-        pv.reading("1.76"), {}, pv.level_decision(1),
-        pv.digest(1, amount="1.76", charts=alert_charts("1.76")),
-    ))
-    add("02-level2-urgent", "四级预警 2 级（紧急）", render_level_alert(
-        pv.reading("0.85"), {}, pv.level_decision(2),
-        pv.digest(2, amount="0.85", charts=alert_charts("0.85")),
-    ))
-    add("03-level3-blackout", "四级预警 3 级（即将断电）", render_level_alert(
-        pv.reading("0.20"), {}, pv.level_decision(3),
-        pv.digest(3, amount="0.20", charts=alert_charts("0.20")),
-    ))
-    add("04-level4-exhausted", "四级预警 4 级（余额耗尽）", render_level_alert(
-        pv.reading("0.00"), {}, pv.level_decision(4),
-        pv.digest(4, amount="0.00", charts=alert_charts("0.00")),
-    ))
-    recovered = AlertDecision(
-        status="sent", reason="recharged", amount=Decimal("20.00"),
-        threshold=5.0, room_code=pv.CODE, room_name=pv.ROOM, at=pv.NOW,
-        kind=KIND_RECOVERED, email=True, level=0,
-    )
-    add("05-recovered", "充值恢复通知", render_level_alert(
-        pv.reading("20.00"), {}, recovered,
-        pv.digest(1, charts=alert_charts("20.00"), change={
-            "status": "ok", "previous": "0.80", "current": "20.00",
-            "delta": "19.20", "previous_at": "2026-12-09T20:00:00+08:00",
-            "recharged": True,
-        }),
-    ))
-    rate = HourlyRate(Decimal("0.50"), Decimal("0.50"), 60.0, "ok",
-                      pv.NOW - timedelta(hours=1), pv.NOW)
-    add("06-legacy-critical", "旧两级兜底告警", render_alert(
-        pv.reading("4.20"), {"alert": {"threshold": 10.0, "mail_threshold": 5.0}},
-        level="critical", rate=rate, days_left=3.2, hours_left=76.8,
-    ))
-    add("07-repeat", "低余额重复提醒", render_repeat(
-        pv.reading("2.50"), {"alert": {"repeat": {"threshold": 3.0}}},
-        usage=pv.usage("0.30", "0.55", samples=3, hours=1.08),
-        days_left=1.7, hours_left=40.4,
-        last_alert={"amount": "2.80", "at": pv.NOW - timedelta(minutes=30),
-                    "minutes": 30.0},
-    ))
-    spike_rate = HourlyRate(Decimal("4.50"), Decimal("4.50"), 60.0, "ok",
-                            pv.NOW - timedelta(hours=1), pv.NOW)
-    add("08-spike", "短时异常高耗", render_spike(
-        pv.reading("6.30"), {"alert": {"spike": {"threshold": 4.0}}}, spike_rate,
-        baseline={"avg_daily": Decimal("1.92"), "days": 7},
-    ))
-    add("09-daily", "每日用电报告",
-        render_daily_summary(pv.daily_report(), charts=charts), images=chart_tuples)
-    add("10-weekly", "每周用电分析",
-        render_weekly_summary(pv.weekly_report(), charts=charts), images=chart_tuples)
-    add("11-auth-failure", "Token 失效提醒", render_auth_failure(
-        AuthError(103, "请先登录", path="api/applet/user/bill/overview"),
-        {"room": {"name": pv.ROOM, "code": pv.CODE, "device_id": pv.DEVICE},
-         "gateway": {"base_url": "https://example.invalid"}},
-        when=pv.NOW,
-    ))
-    add("12-self-test", "邮件通道自检", render_self_test(
-        sender="demo-sender@qq.com", recipients=["demo-recipient@qq.com"], when=pv.NOW,
-    ))
-    return cases
 
 
 def inspect_message(msg, html: str) -> dict:
@@ -265,7 +162,7 @@ def inspect_delivered(message) -> dict:
 def verify_only(section: dict, path: Path) -> int:
     """对一份已有报告重跑 IMAP 回读（不重发），把结果写回原文件。"""
     report = json.loads(path.read_text(encoding="utf-8"))
-    notifier = EmailNotifier({"notify": {"email": section}})
+    notifier = EmailNotifier({"notify": {**cfg["notify"], "email": section}})
     subjects = {c["subject_sent"] for c in report["cases"] if c.get("status") == "SENT"}
     if not subjects:
         print("报告里没有已发送记录")
@@ -326,7 +223,13 @@ def main() -> int:
     parser.add_argument("--out", default="dist/email-test", help="报告输出目录")
     args = parser.parse_args()
 
-    cfg = load_config(args.config)
+    if args.dry_run and args.verify_only:
+        parser.error("--dry-run 不允许联网回读")
+    if args.dry_run:
+        cfg = {"notify": {"email": {"enabled": True, "username": "demo@example.invalid",
+                                    "auth_code": "unused", "recipients": ["to@example.invalid"]}}}
+    else:
+        cfg = load_config(args.config)
     section = dict((cfg.get("notify", {}) or {}).get("email", {}) or {})
 
     if args.verify_only:
@@ -336,7 +239,7 @@ def main() -> int:
         section["recipients"] = [args.to_address]
     elif args.to == "primary" and section.get("recipients"):
         section["recipients"] = [section["recipients"][0]]
-    notifier = EmailNotifier({"notify": {"email": section}})
+    notifier = EmailNotifier({"notify": {**cfg["notify"], "email": section}})
     ready, why = notifier.readiness()
     if not ready:
         print(f"邮件未就绪：{why}")
@@ -391,8 +294,10 @@ def main() -> int:
 
         started = time.monotonic()
         try:
-            notifier.send(subject, case["body"], case["html"],
-                          images=case["images"] or None)
+            receipt = notifier.send(subject, case["body"], case["html"],
+                                    images=case["images"] or None)
+            if receipt.state != "accepted":
+                raise NotifyError(f"未全部受理 {receipt.result}")
             entry["status"] = "SENT"
             entry["elapsed_ms"] = int((time.monotonic() - started) * 1000)
             sent_subjects.add(notifier.subject_line(subject))

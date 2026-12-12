@@ -232,7 +232,7 @@ def est_recent_ratio(store, sc, t, bal, hours: float) -> float | None:
 
 
 def est_dailyburn(store, sc, t, bal) -> float | None:
-    """A：daily_burn 7 天首尾净额斜率（report/trend/watch 现用口径）。"""
+    """A：历史口径，7 天首尾余额净额斜率。"""
     burn = store.daily_burn(ROOM, days=7, now=t)
     if not burn or burn <= 0:
         return None
@@ -240,18 +240,15 @@ def est_dailyburn(store, sc, t, bal) -> float | None:
 
 
 def est_avg7(store, sc, t, bal) -> float | None:
-    """B：window_usage ÷ 固定 7（日报/周报/3 元邮件日均行现用口径）。"""
+    """B：历史口径，窗口累计下降额除以固定 7 天。"""
     w = S.window(store, ROOM, t - timedelta(days=7), t)
-    avg = S._avg_per_day(w, 7)
+    avg = w.spend / 7 if w.sufficient and w.spend is not None else None
     return S.estimate_runtime(bal, avg)[1] if avg else None
 
 
 def est_avg_coverage(store, sc, t, bal) -> float | None:
-    """B'：window_usage ÷ 实际覆盖天数（P1-2 修法）。"""
-    w = S.window(store, ROOM, t - timedelta(days=7), t)
-    if not w.sufficient or w.spend is None or w.coverage_hours <= 0:
-        return None
-    avg = (w.spend / Decimal(str(w.coverage_hours / 24.0))).quantize(Decimal("0.01"))
+    """B'：按有效采样时长折算当前滚动日均。"""
+    avg = S.runtime_daily_average(S.runtime_window(store, ROOM, 7, t))
     return S.estimate_runtime(bal, avg)[1]
 
 

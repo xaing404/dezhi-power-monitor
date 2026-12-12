@@ -35,6 +35,8 @@ import threading
 import time
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
 CERT_DIR = Path(__file__).with_name("certs")
 CA_CRT = CERT_DIR / "ca.crt"
 CA_KEY = CERT_DIR / "ca.key"
@@ -231,12 +233,8 @@ class Handler(threading.Thread):
         log(f"[token] {token[:6]}...({len(token)}B)")
         log(f"[out] {self.args.out}")
         if self.args.token_file:
-            Path(self.args.token_file).parent.mkdir(parents=True, exist_ok=True)
-            Path(self.args.token_file).write_text(
-                json.dumps({"token": token, "saved_at": int(time.time()), "source": "mini_mitm"},
-                           ensure_ascii=False, indent=2),
-                encoding="utf-8",
-            )
+            from dezhi.auth import TokenStore
+            TokenStore(Path(self.args.token_file)).save(token, extra={"source": "mini_mitm"})
             log(f"[save] {self.args.token_file}")
         return True
 

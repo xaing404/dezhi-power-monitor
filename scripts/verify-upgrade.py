@@ -26,6 +26,9 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
+import os
+from pathlib import Path
 import subprocess
 import sys
 from datetime import datetime, timezone
@@ -37,14 +40,17 @@ from decimal import Decimal
 
 import dezhi
 from dezhi.config import load_config
-from dezhi.models import BalanceReading, Room
+from dezhi.models import BalanceReading, Room, row_amount
 from dezhi.notify import render_repeat
-from dezhi.store import ReadingStore
+from dezhi.dashboard import DashboardSnapshot
+from dezhi.store import parse_ts
 from dezhi.summary import repeat_context
 
 cfg = load_config("/app/config.yaml")
 db = "/app/.state/readings.db"
 con = sqlite3.connect("file:%s?mode=ro" % db, uri=True)
+con.row_factory = sqlite3.Row
+con.execute("BEGIN")
 cur = con.cursor()
 
 
@@ -62,33 +68,35 @@ out = {
     "max_id": cur.execute("select max(id) from readings").fetchone()[0],
     "max_at": cur.execute("select max(fetched_at) from readings").fetchone()[0],
     "alerts": cur.execute("select count(*) from alerts").fetchone()[0],
-    "meta": cur.execute("select key, value from meta order by key").fetchall(),
     "all_sha": digest("select id,room_code,amount,unit,fetched_at from readings order by id"),
     "alerts_sha": digest(
         "select id,room_code,amount,status,reason,kind,created_at,sent_at from alerts order by id"
     ),
 }
 
-row = cur.execute(
-    "select id, amount, fetched_at from readings order by id desc limit 1"
-).fetchone()
-out["last_amount"] = row[1]
-out["last_at"] = row[2]
-
 room_cfg = cfg.get("room") or {}
+target = room_cfg.get("code")
+if not target:
+    raise SystemExit("未指定目标房间")
+row = cur.execute(
+    "select * from readings where room_code=? order by julianday(fetched_at) desc, id desc limit 1",
+    (target,),
+).fetchone()
+if not row or row_amount(dict(row)) is None or parse_ts(row["fetched_at"]) is None:
+    raise SystemExit("目标房间缺少有效的最新读数")
+out["last_at"] = parse_ts(row["fetched_at"]).isoformat()
 price = cfg.get("stats", {}).get("unit_price")
 reading = BalanceReading(
-    amount=Decimal(str(row[1])),
+    amount=row_amount(dict(row)),
     room=Room(room_code=room_cfg.get("code"), room_id=room_cfg.get("id"),
               room_type=room_cfg.get("type"), name=room_cfg.get("name")),
-    fetched_at=datetime.fromisoformat(row[2]),
+    fetched_at=parse_ts(row["fetched_at"]),
     unit_price=Decimal(str(price)) if price else None,
 )
-ctx = repeat_context(ReadingStore(db), reading,
+ctx = repeat_context(DashboardSnapshot(con), reading,
                      unit_price=reading.unit_price, cfg=cfg)
 subject, body, _html = render_repeat(reading, cfg, **ctx)
-out["email_subject"] = subject
-out["email_body"] = body
+con.close()
 out["has_runtime_row"] = "预计可用" in body
 out["mode"] = (ctx.get("runtime") or {}).get("mode")
 
@@ -142,8 +150,11 @@ print(json.dumps({
 
 
 def run(cmd: list[str]) -> tuple[int, str]:
-    proc = subprocess.run(cmd, capture_output=True)
-    text = (proc.stdout + proc.stderr).decode("utf-8", errors="replace").strip()
+    try:
+        proc = subprocess.run(cmd, capture_output=True, timeout=120)
+    except (OSError, subprocess.TimeoutExpired):
+        return 1, "Docker 命令不可用或超时"
+    text = proc.stdout.decode("utf-8", errors="replace").strip()
     return proc.returncode, text
 
 
@@ -169,29 +180,40 @@ class Report:
 def main() -> int:
     ap = argparse.ArgumentParser(description="升级后自检：数据完整性 + 服务可用性")
     ap.add_argument("--container", default="dezhi-electricity")
-    ap.add_argument("--expect-image", default="dezhi-electricity:1.8.0-private")
-    ap.add_argument("--expect-version", default="1.8.0",
+    ap.add_argument("--expect-image", default=os.environ.get("DEZHI_IMAGE") or
+                    "dezhi-electricity:1.8.2-dashboard-private")
+    ap.add_argument("--expect-volume", default="dezhi-state")
+    ap.add_argument("--expect-id", default="", help="可选，核对实际镜像 sha256 ID")
+    ap.add_argument("--expect-version", default="1.8.2",
                     help="镜像内 dezhi.__version__ 期望值；传空串可跳过断言")
     ap.add_argument("--baseline", default="", help="升级前导出的 pre-state.json")
     ap.add_argument("--max-age-hours", type=float, default=3.0,
                     help="最新读数允许的最大年龄（小时）")
     args = ap.parse_args()
 
+    if not math.isfinite(args.max_age_hours) or args.max_age_hours <= 0:
+        ap.error("--max-age-hours 须为正数")
     rep = Report()
 
     # C1 容器与镜像
     code, out = run(["docker", "inspect", args.container, "--format",
-                     "{{.State.Status}}|{{.Config.Image}}|{{json .Mounts}}"])
+                     "{{.State.Status}}|{{.Config.Image}}|{{.Image}}|{{json .Mounts}}"])
     if code != 0:
         rep.add("C1 容器运行", "FAIL", out.splitlines()[0] if out else "docker inspect 失败")
         return rep.dump()
-    status, image, mounts = out.split("|", 2)
+    try:
+        status, image, image_id, mounts = out.split("|", 3)
+    except ValueError:
+        rep.add("C1 容器运行", "FAIL", "无法识别容器状态")
+        return rep.dump()
     if status != "running":
         rep.add("C1 容器运行", "FAIL", f"status={status}")
     elif args.expect_image and image != args.expect_image:
         rep.add("C1 容器运行", "FAIL", f"镜像 {image} ≠ 期望 {args.expect_image}")
     else:
         rep.add("C1 容器运行", "PASS", f"{image} / {status}")
+    rep.add("C1b 镜像摘要", "FAIL" if args.expect_id and image_id != args.expect_id else "PASS",
+            image_id if args.expect_id else f"{image_id}（仅记录）")
 
     # C3 卷挂载（容器层里的数据会随容器删除而消失，必须在命名卷上）
     try:
@@ -201,17 +223,26 @@ def main() -> int:
     state_mount = next((m for m in mount_list if m.get("Destination") == "/app/.state"), None)
     if not state_mount:
         rep.add("C3 数据卷挂载", "FAIL", "/app/.state 未挂载，数据会落在容器层")
-    elif state_mount.get("Type") != "volume":
-        rep.add("C3 数据卷挂载", "SKIP", f"{state_mount.get('Type')} → {state_mount.get('Source')}")
+    elif (state_mount.get("Type") != "volume" or state_mount.get("RW") is not True
+          or state_mount.get("Name") != args.expect_volume):
+        rep.add("C3 数据卷挂载", "FAIL", "采集服务须读写挂载指定的命名卷")
     else:
         rep.add("C3 数据卷挂载", "PASS", f"volume {state_mount.get('Name')}")
 
     # C2/C4/C5/C6/C7 一次性取回
     code, out = run(["docker", "exec", args.container, "python", "-c", SNIPPET])
     if code != 0:
-        rep.add("C2 容器内版本", "FAIL", out.splitlines()[-1] if out else "exec 失败")
+        rep.add("C2 容器内版本", "FAIL", "只读检查失败，请检查目标房间、读数与数据库")
         return rep.dump()
-    data = json.loads(out.splitlines()[-1])
+    try:
+        data = json.loads(out.splitlines()[-1])
+        if not isinstance(data, dict) or not all(k in data for k in (
+            "version", "integrity", "count", "alerts", "last_at", "has_runtime_row"
+        )):
+            raise ValueError
+    except (ValueError, IndexError):
+        rep.add("C2 容器内版本", "FAIL", "自检返回格式无效")
+        return rep.dump()
 
     rep.add("C2 容器内版本", "PASS", f"dezhi {data['version']}")
 
@@ -240,12 +271,22 @@ def main() -> int:
 
     if args.baseline:
         try:
-            base = json.loads(open(args.baseline, encoding="utf-8").read())
-        except OSError as exc:
-            rep.add("C5 历史数据比对", "SKIP", f"读不到基线：{exc}")
-        else:
+            base = json.loads(Path(args.baseline).read_text(encoding="utf-8-sig"))
+            for table in ("readings", "alerts"):
+                part = base[table]
+                if (type(part["count"]) is not int or part["count"] < 0
+                        or len(part["sha256"]) != 64 or not isinstance(part["sha256"], str)):
+                    raise ValueError
+                int(part["sha256"], 16)
+                if part["count"] == 0 and part["max_id"] is None:
+                    part["max_id"] = 0
+                if type(part["max_id"]) is not int or part["max_id"] < part["count"]:
+                    raise ValueError
             base_id = base["readings"]["max_id"]
-            base_alert_id = base.get("alerts", {}).get("max_id", base_id)
+            base_alert_id = base["alerts"]["max_id"]
+        except (OSError, ValueError, KeyError, TypeError):
+            rep.add("C5 历史数据比对", "FAIL", "基线缺失或格式无效")
+        else:
             code, hist = run(["docker", "exec", args.container, "python", "-c",
                               SNIPPET_HIST, str(base_id), str(base_alert_id)])
             hist = hist.splitlines()[-1] if hist else ""
@@ -254,8 +295,10 @@ def main() -> int:
             else:
                 try:
                     slices = json.loads(hist)
-                except json.JSONDecodeError:
-                    rep.add("C5 历史数据比对", "FAIL", f"历史切片输出无法解析：{hist[:60]}")
+                    if not all(isinstance(slices[k], str) for k in ("readings", "alerts")):
+                        raise ValueError
+                except (ValueError, TypeError, KeyError):
+                    rep.add("C5 历史数据比对", "FAIL", "历史切片输出无法解析")
                 else:
                     problems = []
                     if slices["readings"] != base["readings"]["sha256"]:
@@ -289,18 +332,18 @@ def main() -> int:
         age = None
     if age is None:
         rep.add("C6 读数新鲜度", "FAIL", "无法解析最新读数时间")
+    elif age < 0:
+        rep.add("C6 读数新鲜度", "FAIL", "目标房间最新读数来自未来")
     elif age > args.max_age_hours:
         rep.add("C6 读数新鲜度", "FAIL",
                 f"最新读数 {last:%Y-%m-%d %H:%M:%S}，已 {age:.1f}h 未更新")
     else:
         rep.add("C6 读数新鲜度", "PASS",
-                f"最新 {data['last_amount']} 元 @ {last:%H:%M:%S}（{age * 60:.0f} 分钟前）")
+                f"最新 {last:%H:%M:%S}（{age * 60:.0f} 分钟前）")
 
     # C7 邮件渲染冒烟
     if data["has_runtime_row"]:
-        line = next((ln for ln in data["email_body"].splitlines() if ln.startswith("预计可用")),
-                    "")
-        rep.add("C7 邮件字段", "PASS", line or "含「预计可用」")
+        rep.add("C7 邮件字段", "PASS", "含「预计可用」")
     else:
         rep.add("C7 邮件字段", "FAIL", "3 元提醒正文仍缺「预计可用」")
 

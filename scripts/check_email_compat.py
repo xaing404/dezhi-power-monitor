@@ -2,7 +2,7 @@
 
 检查项对应任务书的「六、重点保证 QQ 邮箱兼容性」：
     1. 标准 HTML 邮件结构（完整文档类必须有 DOCTYPE / charset / viewport）；
-    2. CSS 内联——不允许 ``<style>`` 块、不允许 ``class=`` 依赖外部样式；
+    2. CSS 内联，不依赖样式块或 class；
     3. 不依赖 Flexbox / Grid / ``position`` / ``float`` / CSS 变量 / 媒体查询；
     4. 不含 JavaScript、Canvas、SVG、外链资源（http(s) 图片 / 外链字体）；
     5. 图片只用 ``cid:`` 内嵌，且宽度有 ``width`` 属性兜底；
@@ -18,8 +18,9 @@
 from __future__ import annotations
 
 import argparse
+from collections import Counter
+from html import unescape
 import re
-import sys
 from pathlib import Path
 
 # 邮件客户端会剥离或不可靠支持的特性
@@ -27,15 +28,15 @@ FORBIDDEN_PATTERNS: list[tuple[str, str]] = [
     (r"<script", "含 <script>（QQ 邮箱会剥离，且属安全风险）"),
     (r"<canvas", "含 <canvas>（邮件客户端不执行）"),
     (r"<svg", "含 <svg>（QQ 邮箱 / Outlook 兼容性差）"),
-    (r"<style", "含 <style> 样式块（应全部内联）"),
-    (r"\bclass\s*=", "含 class 属性（依赖外部 CSS，邮件中不可靠）"),
+    (r"<style", "含 <style> 样式块（基础版式应使用内联样式）"),
+    (r"\bclass\s*=", "含 class 属性（邮件客户端可能过滤）"),
     (r"display\s*:\s*flex", "使用 Flexbox（Outlook / QQ 邮箱会塌陷）"),
     (r"display\s*:\s*grid", "使用 Grid（邮件客户端不支持）"),
     (r"display\s*:\s*inline-flex", "使用 inline-flex（邮件客户端不支持）"),
     (r"position\s*:\s*(absolute|fixed|relative)", "使用 position 定位（邮件中不可靠）"),
     (r"float\s*:", "使用 float（Outlook 下会错位）"),
     (r"var\(--", "使用 CSS 变量（Outlook 不支持）"),
-    (r"@media", "含媒体查询（部分客户端剥离，应靠 max-width 自适应）"),
+    (r"@media", "含媒体查询（部分客户端会过滤）"),
     (r"@font-face", "含自定义字体（依赖外部字体服务）"),
     (r"onclick|onmouseover|onload", "含内联事件（邮件客户端不执行）"),
     (r"<form|<input|<button", "含表单元素（邮件中不可交互）"),
@@ -63,11 +64,17 @@ SENSITIVE_PATTERNS: list[tuple[str, str]] = [
 GUIDE_RE = re.compile(r"<(code|pre)\b.*?</\1>", re.IGNORECASE | re.DOTALL)
 
 # 用于核对纯文本 / HTML 一致性的关键数字
-NUMBER_RE = re.compile(r"\d+\.\d{2}")
+NUMBER_RE = re.compile(
+    r"[+−-]?(?:\d+\.\d+|\d+(?=\s*(?:元|kWh|%|度|倍)))"
+    r"(?:\s*(?:元/小时|元/kWh|元/天|元|小时|天|kWh/天|kWh|%|度|倍))?"
+)
+HIDDEN = re.compile(r'<div\b[^>]*display:\s*none[^>]*>.*?</div>', re.I | re.S)
 IMG_RE = re.compile(r"<img[^>]*src=\"([^\"]+)\"[^>]*>", re.IGNORECASE)
 # 比对数值前先剥掉 style 属性：line-height:1.35、padding:0.50 这类样式值不是数据，
 # 不剥的话每封邮件都会误报「纯文本缺少 1.35」。
 STYLE_RE = re.compile(r"\sstyle\s*=\s*\"[^\"]*\"", re.IGNORECASE)
+# 纵轴数值属于刻度，真实余额的两个端点仍需与纯文本对齐。
+TICK_RE = re.compile(r'<td aria-hidden="true"[^>]*>[-\d.]+</td>', re.IGNORECASE)
 TAG_RE = re.compile(r"<[^>]+>")
 # 机器时间戳（2026-12-09T22:00:00+08:00）不该出现在正文里，读者要的是「几点」
 ISO_STAMP_RE = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}")
@@ -75,7 +82,47 @@ ISO_STAMP_RE = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}")
 
 def visible_text(html: str) -> str:
     """去掉标签与内联样式后的可见文本，用于数值比对。"""
-    return TAG_RE.sub(" ", STYLE_RE.sub(" ", html))
+    return unescape(TAG_RE.sub(" ", STYLE_RE.sub(" ", TICK_RE.sub(" ", HIDDEN.sub(" ", html)))))
+
+
+def numeric_problems(rendered: str, plain: str) -> list[str]:
+    """去掉预览标题，核对正文数字的符号、精度、单位、次数和字段归属。"""
+    text = re.sub(r"^主题：.*(?:\n|$)", "", plain)
+    def normalize(s):
+        return re.sub(r"\s+", " ", s.replace("−", "-")).strip()
+
+    def tokens(s):
+        return Counter(x.replace(" ", "") for x in NUMBER_RE.findall(s))
+
+    html, body = normalize(rendered), normalize(text)
+    # 高耗卡片在两处复述相同速率，传统模板也会重复展示可用时长。
+    # 只有相同值已在主字段出现时，才折叠这些确定的展示副本。
+    for pattern in (r"(?:折合|本次异常速率|超出阈值) ([+-]?\d+\.\d+ 元/小时)",
+                    r"预计可用 (\d+\.\d+ 小时) （ (\d+\.\d+ 天) ）"):
+        for match in reversed(list(re.finditer(pattern, html))):
+            if all(value in html[:match.start()] for value in match.groups()):
+                html = html[:match.start()] + html[match.end():]
+    problems = []
+    if tokens(html) != tokens(body):
+        problems.append("两种正文的数值、符号、单位或出现次数不同")
+
+    def fields(s):
+        for alias, canonical in (("当前电费余额", "当前余额"), ("今日用电量", "今日累计用电"),
+                                 ("本次余额变化", "余额变化"), ("预计剩余可用", "预计可用"),
+                                 ("窗口内花费", "窗口花费"), ("异常用电速率", "异常速率"),
+                                 ("环比变化", "环比"), ("24 小时电费", "24 小时"),
+                                 ("近 7 天累计电费", "近 7 天"), ("前 7 天电费", "前 7 天")):
+            s = s.replace(alias, canonical)
+        labels = ("当前余额", "上一次余额", "余额变化", "预计可用", "今日累计电费", "今日累计用电",
+                  "告警阈值", "触发阈值", "窗口花费", "异常速率", "最近 24 小时", "前 24 小时",
+                  "较前 24 小时", "近 7 天", "前 7 天", "环比", "每日平均", "近 7 天平均日消费",
+                  "近 7 天日均用电", "较上次提醒", "电价")
+        pattern = (r"(" + "|".join(labels) + r")[：: ]+约?\s*("
+                   + NUMBER_RE.pattern + r"|数据不足|已过期|暂不预测|暂无历史数据|未配置)")
+        return Counter((k, v.replace(" ", "")) for k, v in re.findall(pattern, s))
+    if fields(html) != fields(body):
+        problems.append("两种正文的数值与字段对应关系不同")
+    return problems
 
 
 def check_bare_td(html: str) -> list[str]:
@@ -194,16 +241,12 @@ def check_html(path: Path, text_path: Path | None) -> list[str]:
         if "<html" in lowered:
             problems.append("片段不应包含 <html> 外壳（前后端契约不一致）")
 
-    # --- 纯文本一致性：HTML 里可见的金额数字，纯文本必须都有
+    # --- 纯文本与 HTML 的主要字段、缺失状态及带单位的数值双向核对
     if text_path and text_path.exists():
         text = text_path.read_text(encoding="utf-8")
-        html_numbers = set(NUMBER_RE.findall(visible_text(html)))
-        text_numbers = set(NUMBER_RE.findall(text))
-        missing = html_numbers - text_numbers
-        if missing:
-            problems.append(
-                "纯文本缺少 HTML 中的数值：" + ", ".join(sorted(missing)[:8])
-            )
+        problems.extend(numeric_problems(visible_text(html), text))
+    else:
+        problems.append("缺少配对的纯文本邮件")
     return problems
 
 

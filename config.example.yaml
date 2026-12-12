@@ -25,15 +25,13 @@ auth:
   token_ttl_hours: 12
   extra_login_params: {}   # 例如 {"companyCode": "xxx"}
 
-# 房间三要素。填了 id/type 就能跳过 overview，每次查询从 2 次请求降到 1 次。
+# 填齐 code/id/type 并且详情回显通信编码可直接核对，否则要经 overview 唯一匹配。
 room:
   code: ""                 # 页面「编码」= communicationCode，如 YOUR_ROOM_CODE
   id: ""                   # roomId，如 YOUR_ROOM_ID
   type: ""                 # roomType，如 PROPERTY
   name: ""                 # 展示名，如 YOUR_ROOM_NAME
-  # 电表编号（deviceId）。填了 room.id + room.type 后余额查询走快路径，不再请求
-  # overview 房间列表，因此 device_id 不会由接口补全——邮件里的「电表」字段靠这里。
-  # 留空则邮件显示「-」。可用 `python cli.py rooms` 查看接口返回的 deviceId。
+  # 电表编号 deviceId 供展示，不参与通信编码匹配。详情缺少通信编码时需核对列表。
   device_id: ""
 
 endpoints:
@@ -50,28 +48,25 @@ params:
   room_id: "roomId"
   room_type: "roomType"
   device_id: "deviceId"
-  room_code: ""            # C 端不作为请求参数，仅用于本地匹配 electricNumber
+  room_code: ""            # C 端不作为请求参数，仅用于本地匹配 communicationCode
   page_num: "pageNum"
   page_size: "pageSize"
   page_size_value: 50
   time_granularity: "timeGranularity"
 
 parse:
-  # 按 roomChargeType 三选一，顺序即优先级
+  # 只配置确认过的人民币余额路径。分字段自动除以 100。BILL 和 BUY_ELEC 不作余额告警。
   amount_paths:
-    - "chargeTypeDetail.balance"          # CHARGE 类型：剩余金额(元)
-    - "buyElecTypeDetail.electricBalance" # BUY_ELEC 类型：剩余电量/余额
-    - "billTypeDetail.fee"                # BILL 类型：应缴费用
-    - "electricBalance"
+    - "chargeTypeDetail.balance"
+    - "chargeTypeDetail.balanceFen"
     - "balance"
+    - "balanceFen"
+    - "remainingAmount"
     - "surplusMoney"
     - "remainMoney"
-    - "money"
-    - "amount"
   # 今日已花费 = todayElectricUsed × 电价（平台随余额响应免费带回）
   today_kwh_paths:
     - "chargeTypeDetail.todayElectricUsed"
-    - "buyElecTypeDetail.todayElectricUsed"
   status_paths: ["state", "status", "meterState", "roomState", "deviceState"]
   unit: "CNY"
 
@@ -100,14 +95,14 @@ alert:
     max_gap_minutes: 90    # 间隔太长，错过巡检，不判
     ignore_quiet_hours: true  # 安全告警，默认突破静默
 
-  # ── 四级余额预警（推荐开启）────────────────────────────────
+  # ── 四级余额预警（本模板开启，无配置时关闭）────────────────────────────────
   # 开启后接管 threshold / mail_threshold / repeat 的「余额」判定：
   #   1 级 ≤ low      低余额提醒
   #   2 级 ≤ urgent   紧急提醒
   #   3 级 ≤ blackout 即将断电
   #   4 级 ≤ exhausted 余额耗尽
   # 同一读数只命中最高等级；命中即发（同级 / 降级都不再抑制）；
-  # 充值回到 recovery_threshold 以上才发恢复通知。
+  # 已触发等级且余额达到 recovery_threshold 并离开预警区才发恢复通知。
   # 短时高耗 spike 不受影响，仍独立判定。
   levels:
     enabled: true
@@ -133,7 +128,7 @@ notify:
     recipients: []         # 收件人列表，走 .env 的 DEZHI_MAIL_TO（逗号分隔）
     subject_prefix: "[德智用电]"
     timeout: 15
-    max_retries: 2             # 网络类失败重试次数；认证失败不重试
+    max_retries: 2             # 仅重试明确未受理的临时故障，提交未知时不重发
     retry_delay_seconds: 1.0   # 第 n 次重试等待 n 倍
 
 stats:
@@ -155,10 +150,10 @@ stats:
     weekday: 6             # 0=周一 … 6=周日
     at: "22:00"            # 周日 22:00 发送滚动 7 天周报
   # 3 元告警「预计可用时长」的优化估算（算法与参数依据见 docs/12）
-  # mode: off 不计算 / shadow 只算并记日志、邮件仍显示旧结果（默认，先观察）
+  # mode: "off" 不计算，"shadow" 默认优先滚动日均，缺少滚动结果时传统提醒可用备用预测
   #       on 邮件展示新算法 P50 + 保守值；新算法数据不足时自动回退旧结果
   runtime:
-    mode: shadow
+    mode: "shadow"
     recent_hours: 6          # 近期速率窗口（小时）
     history_days: 7          # 历史画像窗口（天）
     min_gap_minutes: 10      # 有效区间的最小间隔（更近的读数对丢弃）

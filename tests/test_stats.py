@@ -263,7 +263,9 @@ def test_fetch_trend_empty_or_malformed_returns_empty():
 # ------------------------------------------------------------------- 报表
 def test_build_report_assembles_all_sections(store):
     now = NOW
-    save(store, "11.00", now - timedelta(days=3))
+    for hours_ago in range(144, 0, -2):
+        amount = Decimal("10.50") + Decimal("1.50") * (hours_ago - 1) / 143
+        save(store, amount, now - timedelta(hours=hours_ago))
     save(store, "10.50", now - timedelta(hours=1))
     current = reading("10.00", now)
     current.today_kwh = Decimal("3.86")

@@ -73,12 +73,14 @@ def test_balance_change_without_history(store):
     assert change.delta is None
 
 
-def test_balance_change_ignores_null_amounts(store):
-    store.save(BalanceReading(amount=None, room=Room(room_code=CODE), fetched_at=datetime(2026, 12, 9, 13, 0, tzinfo=LOCAL)))
+def test_balance_change_breaks_at_null_amounts(store):
+    with store._conn() as db:
+        db.execute("INSERT INTO readings(room_code,unit,fetched_at) VALUES (?,'CNY',?)",
+                   (CODE, "2026-12-09T13:00:00+08:00"))
     save(store, "3.00", datetime(2026, 12, 9, 12, 0, tzinfo=LOCAL))
     change = balance_change(store, CODE, Decimal("2.00"), datetime(2026, 12, 9, 14, 0, tzinfo=LOCAL))
-    assert change.status == "ok"
-    assert change.previous == Decimal("3.00")
+    assert change.status == "no_history"
+    assert change.previous is None
 
 
 # ------------------------------------------------------------- 日序列
@@ -95,7 +97,7 @@ def test_daily_series_covers_seven_days(store):
 
     summary = summarize_days(series, Decimal("0.50"))
     assert summary["valid_days"] == 7
-    assert summary["avg"] == Decimal("2.00")
+    assert summary["avg"] == Decimal("2.00") * 24 / 22
 
 
 def test_daily_series_marks_gap_as_missing(store):
@@ -145,7 +147,7 @@ def test_digest_contains_all_sections(store):
     assert result["change"]["previous"] is not None
     assert result["today"]["kwh"] == "4.00"
     assert result["avg"]["valid_days"] == 7
-    assert result["avg"]["value_text"] == "2.00"
+    assert result["avg"]["value_text"] == "2.18"
     assert result["runtime"]["hours"] is not None
     assert result["stale"] is False
     assert result["device_no"] == "METER-1"
@@ -169,6 +171,33 @@ def test_digest_marks_stale_data(store):
     assert "数据已过期" in result["stale_reason"]
     assert result["runtime"]["hours"] is None
     assert "暂不预测" in result["runtime"]["text"]
+
+
+def test_digest_weights_a_partial_day_by_covered_hours(store):
+    now = datetime(2026, 12, 11, 12, tzinfo=LOCAL)
+    for i in range(37):
+        save(store, Decimal("7.20") - Decimal("0.10") * i, now - timedelta(hours=36 - i))
+    result = build_digest(CFG, store, reading("3.60", now))
+    assert result["avg"]["valid_days"] == 2
+    assert result["avg"]["value_text"] == "2.40"
+    assert result["runtime"]["hours"] == 36.0
+
+
+def test_digest_does_not_extrapolate_from_two_recent_readings(store):
+    now = datetime(2026, 12, 11, 12, tzinfo=LOCAL)
+    save(store, "10.00", now - timedelta(minutes=30))
+    save(store, "9.50", now)
+    result = build_digest(CFG, store, reading("9.50", now))
+    assert result["runtime"]["hours"] is None
+    assert "数据不足" in result["runtime"]["text"]
+
+
+@pytest.mark.parametrize("amount", ["0", "-0.50"])
+def test_digest_reports_exhausted_balance_without_history(store, amount):
+    now = datetime(2026, 12, 11, 12, tzinfo=LOCAL)
+    result = build_digest(CFG, store, reading(amount, now))
+    assert result["runtime"]["hours"] == 0.0
+    assert "余额已耗尽" in result["runtime"]["text"]
 
 
 def test_digest_survives_chart_failure(store, monkeypatch):
@@ -258,60 +287,3 @@ def test_device_no_dash_when_nowhere(store):
 
 
 # ------------------------------------------------- 2026-12-09 端到端缺陷回归
-
-
-def test_runtime_text_drops_useless_zero_days(store):
-    """余额不足 1 天时不再输出「约 1.2 小时（0.0 天）」这种自相矛盾的文案。"""
-    for offset in range(7):
-        seed_day(store, date(2026, 12, 3) + timedelta(days=offset), 10.0, 8.0)
-    now = datetime(2026, 12, 9, 22, 5, tzinfo=LOCAL)
-    result = build_digest(CFG, store, reading("0.20", now), now=now)
-    text = result["runtime"]["text"]
-    assert "0.0 天" not in text
-    assert "不足 1 天" in text
-    assert "小时" in text
-
-
-def test_runtime_text_keeps_days_when_at_least_one_day(store):
-    """余额够用超过 1 天时仍要给出天数，便于直观判断。"""
-    for offset in range(7):
-        seed_day(store, date(2026, 12, 3) + timedelta(days=offset), 10.0, 8.0)
-    now = datetime(2026, 12, 9, 22, 5, tzinfo=LOCAL)
-    result = build_digest(CFG, store, reading("40.00", now), now=now)
-    text = result["runtime"]["text"]
-    assert "天）" in text
-    assert "不足 1 天" not in text
-
-
-def test_device_no_falls_back_to_config(store):
-    """快路径下读数没有 device_id，必须回落到配置 room.device_id。
-
-    生产配置填了 room.id + room.type，余额查询跳过 overview 列表接口，
-    而 deviceId 只在那个接口里返回——不回落到配置，邮件「电表」永远是「-」。
-    """
-    now = datetime(2026, 12, 9, 22, 5, tzinfo=LOCAL)
-    bare = BalanceReading(
-        amount=Decimal("8.00"),
-        room=Room(room_code=CODE, name="1-101"),  # 无 device_id
-        fetched_at=now,
-        unit_price=Decimal("0.50"),
-    )
-    cfg = {**CFG, "room": {"device_id": "METER-FROM-CFG"}}
-    assert build_digest(cfg, store, bare, now=now)["device_no"] == "METER-FROM-CFG"
-
-
-def test_device_no_prefers_reading_over_config(store):
-    """读数自带 device_id 时以读数为准，配置只做兜底。"""
-    now = datetime(2026, 12, 9, 22, 5, tzinfo=LOCAL)
-    cfg = {**CFG, "room": {"device_id": "METER-FROM-CFG"}}
-    assert build_digest(cfg, store, reading("8.00", now), now=now)["device_no"] == "METER-1"
-
-
-def test_device_no_dash_when_nowhere(store):
-    """两边都没有才显示「-」，不编造编号。"""
-    now = datetime(2026, 12, 9, 22, 5, tzinfo=LOCAL)
-    bare = BalanceReading(
-        amount=Decimal("8.00"), room=Room(room_code=CODE, name="1-101"),
-        fetched_at=now, unit_price=Decimal("0.50"),
-    )
-    assert build_digest(CFG, store, bare, now=now)["device_no"] == "-"

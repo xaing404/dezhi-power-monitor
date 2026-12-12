@@ -4,6 +4,7 @@
 用法::
 
     python scripts/acceptance.py              # 离线项（不需要 token、不消耗接口）
+    python scripts/acceptance.py --strict     # 要求本机资料并检查本机凭证就绪状态
     python scripts/acceptance.py --online     # 追加真实接口项（约 4 次请求）
     python scripts/acceptance.py -v           # 打印每项证据
 
@@ -11,13 +12,14 @@
 
 约定：
     * 所有会写盘或写库的检查都用临时目录，绝不碰 `.state/readings.db`；
-    * SKIP 只用于「需要真实 token / 需要人工观察」的项，不算失败；
+    * SKIP 标识未执行的本地资料、凭证、网络或人工观察项，不算失败；
     * 每项都能单独定位到验收标准里的编号。
 """
 
 from __future__ import annotations
 
 import argparse
+from unittest.mock import patch
 import json
 import os
 import re
@@ -26,7 +28,7 @@ import sys
 import tempfile
 import time
 import unicodedata
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from decimal import Decimal
 from pathlib import Path
 from typing import Callable
@@ -46,18 +48,16 @@ from dezhi.store import ReadingStore  # noqa: E402
 from dezhi.summary import (  # noqa: E402
     build_daily_summary,
     build_weekly_summary,
+    claim_summary,
     daily_due,
     mark_sent,
     next_summary_wake,
+    release_summary,
 )
 
 FIXTURES = ROOT / "tests" / "fixtures"
-_BOOT_CFG = load_config(None)
-LIVE_ROOM = str(_BOOT_CFG.get("room", {}).get("code") or "").strip()
-LIVE_ROOM_NAME = str(_BOOT_CFG.get("room", {}).get("name") or "").strip()
-# 离线检查用固定假房间；真实接口检查必须显式配置房间编码
-ROOM = LIVE_ROOM or "TEST000000001"
-ROOM_NAME = LIVE_ROOM_NAME or "1-101"
+ROOM = "TEST000000001"
+ROOM_NAME = "1-101"
 
 
 class Skip(Exception):
@@ -176,7 +176,7 @@ def p0_2() -> str:
 @check("P0-3", "真实查询返回金额且端点与配置一致", online=True)
 def p0_3() -> str:
     svc = live_service()
-    reading_ = svc.balance(room_code=LIVE_ROOM or None, save=False)
+    reading_ = svc.balance(save=False)
     assert reading_.amount is not None, "amount 为空"
     assert reading_.endpoint, "endpoint 为空"
     assert reading_.source_path, "source_path 为空"
@@ -200,21 +200,22 @@ def p1_1() -> str:
 
 @check("P1-2", "rooms 返回含目标房间编码", online=True)
 def p1_2() -> str:
-    if not LIVE_ROOM:
+    target = str(load_config().get("room", {}).get("code") or "").strip()
+    if not target:
         raise Skip("未配置真实房间编码（DEZHI_ROOM_CODE）")
     svc = live_service()
     rooms = svc.rooms()
     assert rooms, "房间列表为空"
     codes = {r.room_code for r in rooms if r.room_code}
-    assert LIVE_ROOM in codes, f"未找到 {LIVE_ROOM}，实际：{sorted(codes)}"
-    return f"{len(rooms)} 个房间，含 {LIVE_ROOM}"
+    assert target in codes, "房间列表未包含目标"
+    return "房间列表包含目标"
 
 
 @check("P1-3", "balance 四项字段齐全", online=True)
 def p1_3() -> str:
     svc = live_service()
     started = time.perf_counter()
-    reading_ = svc.balance(room_code=LIVE_ROOM or None, save=False)
+    reading_ = svc.balance(save=False)
     elapsed = time.perf_counter() - started
     missing = [k for k, v in {
         "amount": reading_.amount,
@@ -235,7 +236,8 @@ def p1_4() -> str:
             "alert:\n  threshold: 12.5\n",
             encoding="utf-8",
         )
-        cfg = load_config(cfg_path)
+        with patch.dict(os.environ, {"DEZHI_ENV_FILE": str(Path(tmp) / "empty.env")}, clear=True):
+            cfg = load_config(cfg_path)
     assert cfg["endpoints"]["balance"] == "api/applet/__acceptance__", "端点未被配置覆盖"
     assert cfg["alert"]["threshold"] == 12.5, "阈值未被配置覆盖"
     assert cfg["gateway"]["base_url"] == DEFAULTS["gateway"]["base_url"], "默认值应保留"
@@ -263,7 +265,8 @@ def p2_1() -> str:
     )
     tail = (proc.stdout or proc.stderr).strip().splitlines()
     summary = tail[-1] if tail else "(无输出)"
-    assert proc.returncode == 0, f"pytest 失败：{summary}"
+    failed_nodes = [line.split(" - ", 1)[0] for line in tail if line.startswith("FAILED ")]
+    assert proc.returncode == 0, f"pytest 失败 {summary} {failed_nodes[:4]}"
     match = re.search(r"(\d+) passed", summary)
     assert match, f"无法解析用例数：{summary}"
     count = int(match.group(1))
@@ -281,14 +284,14 @@ def p2_2() -> str:
     return f"source_path={reading_.source_path} amount={reading_.amount}"
 
 
-@check("P2-3", "字段改名后 L2 语义兜底仍命中")
+@check("P2-3", "兼容明确的 remainingAmount 字段")
 def p2_3() -> str:
     with tempfile.TemporaryDirectory() as tmp:
         svc = balance_service(Path(tmp))
         reading_ = svc.parse(load_fixture("renamed"))
     assert reading_.amount == Decimal("7.20"), f"金额错误：{reading_.amount}"
     assert reading_.source_path == "remainingAmount", reading_.source_path
-    return f"L2 命中 {reading_.source_path} = {reading_.amount}"
+    return f"允许路径命中 {reading_.source_path} = {reading_.amount}"
 
 
 @check("P2-4", "畸形响应抛 ParseError，不返回 0")
@@ -304,7 +307,7 @@ def p2_4() -> str:
     return "empty / malformed 均抛 ParseError"
 
 
-@check("P2-5", "ParseError 时原始响应落盘")
+@check("P2-5", "ParseError 时仅落盘脱敏诊断")
 def p2_5() -> str:
     with tempfile.TemporaryDirectory() as tmp:
         svc = balance_service(Path(tmp))
@@ -618,7 +621,7 @@ def p7_1() -> str:
     return "三次命中各发一封（无间隔上限），回升后退出高频档"
 
 
-@check("P7-2", "日报 22:00 字段齐全且不再按天去重")
+@check("P7-2", "日报 22:00 字段齐全且按天去重（不重复发送）")
 def p7_2() -> str:
     from datetime import datetime, timedelta, timezone
 
@@ -626,14 +629,19 @@ def p7_2() -> str:
     now = datetime(2026, 12, 8, 22, 0, tzinfo=local)
     with tempfile.TemporaryDirectory() as tmp:
         store = temp_store(Path(tmp))
-        for amount, when in (
+        checkpoints = (
             ("60.00", now - timedelta(days=7)),
             ("50.00", now - timedelta(days=2)),
             ("40.00", now - timedelta(days=1)),
             ("39.00", now - timedelta(hours=1)),
             ("38.80", now),
-        ):
-            store.save(reading(amount, when))
+        )
+        for (first, start), (last, end) in zip(checkpoints, checkpoints[1:]):
+            hours = (end - start) // timedelta(hours=1)
+            for i in range(hours):
+                amount = Decimal(first) + (Decimal(last) - Decimal(first)) * i / hours
+                store.save(reading(str(amount), start + timedelta(hours=i)))
+        store.save(reading("38.80", now))
         report = build_daily_summary(
             store, reading("38.80", now), unit_price=Decimal("0.55"), now=now
         )
@@ -642,15 +650,30 @@ def p7_2() -> str:
         due = daily_due(cfg, now, store)
         mark_sent("daily", store, now)
         after = daily_due(cfg, now, store)
+        after_next_day = daily_due(cfg, now + timedelta(days=1), store)
+        # 原子占位：同一周期只放行一次，失败可释放重试
+        with tempfile.TemporaryDirectory() as tmp2:
+            store2 = temp_store(Path(tmp2))
+            first = claim_summary("daily", store2, now)
+            second = claim_summary("daily", store2, now)
+            released = release_summary("daily", store2, now)
+            retry = claim_summary("daily", store2, now)
 
     assert report["usage"]["spend_text"] == "1.20", report["usage"]
     assert report["prev_usage"]["spend_text"] == "10.00", report["prev_usage"]
     assert report["avg7_text"] == "3.03", report["avg7_text"]
     assert report["days_left"] == 12.8, report["days_left"]
-    assert report["runtime_text"] == "307.3 小时（12.8 天）", report["runtime_text"]
-    # 已取消按天去重：mark_sent 后仍然 due
-    assert before is False and due is True and after is True, (before, due, after)
-    return "24h=1.20，前24h=10.00，日均=3.03，可用=307.3 小时（12.8 天）；到点后每次轮询都发"
+    assert report["runtime_text"] == "307.5 小时（12.8 天）", report["runtime_text"]
+    # 按天去重：到点可发，发过后当天不再 due，次日重新可发
+    assert before is False and due is True and after is False, (before, due, after)
+    assert after_next_day is True, after_next_day
+    assert (first, second, released, retry) == (True, False, True, True), (
+        first, second, released, retry,
+    )
+    return (
+        "24h=1.20，前24h=10.00，日均=3.03，可用=307.5 小时（12.8 天）；"
+        "当天只发一封，次日重新可发，占位原子且失败可重试"
+    )
 
 
 @check("P7-3", "周报滚动 7 天对比前 7 天")
@@ -661,9 +684,12 @@ def p7_3() -> str:
     now = datetime(2026, 12, 15, 22, 0, tzinfo=local)
     with tempfile.TemporaryDirectory() as tmp:
         store = temp_store(Path(tmp))
-        store.save(reading("100.00", now - timedelta(days=14)))
-        store.save(reading("80.00", now - timedelta(days=7)))
-        store.save(reading("70.00", now))
+        for step in range(56):
+            amount = Decimal("100.00") - Decimal("20.00") * step / 56
+            store.save(reading(str(amount), now - timedelta(hours=336 - step * 3)))
+        for step in range(57):
+            amount = Decimal("80.00") - Decimal("10.00") * step / 56
+            store.save(reading(str(amount), now - timedelta(hours=168 - step * 3)))
         report = build_weekly_summary(
             store, reading("70.00", now), unit_price=Decimal("0.55"), now=now
         )
@@ -710,13 +736,20 @@ def _pad(text: str, width: int) -> str:
     return text + " " * max(0, width - _width(text))
 
 
-def run(online: bool, verbose: bool) -> int:
+def run(online: bool, verbose: bool, strict: bool = False) -> int:
     results: list[Result] = []
     print(f"验收基线：docs/04-验收标准.md v1.10   项目：{ROOT}")
     print(f"模式：{'含真实接口' if online else '离线'}    Python {sys.version.split()[0]}")
     print()
 
     for item in CHECKS:
+        material = {"P0-1": "recon_report.md", "P0-2": "candidates.txt"}.get(item.item)
+        if material and not strict and not (ROOT / material).is_file():
+            results.append(Result(item.item, item.title, "SKIP", f"未提供私有资料 {material}"))
+            continue
+        if item.item in {"P3-6", "AC-3"} and not (online or strict):
+            results.append(Result(item.item, item.title, "SKIP", "公开离线模式不读取本机凭证"))
+            continue
         if item.online and not online:
             results.append(Result(item.item, item.title, "SKIP", "未加 --online"))
             continue
@@ -751,16 +784,17 @@ def run(online: bool, verbose: bool) -> int:
         for res in failed:
             print(f"  {res.item} {res.title} -> {res.detail}")
         return 1
-    print("\n结论：无 FAIL，可交付。")
+    print("\n本次已执行检查均通过，跳过项未验证。")
     return 0
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="德智用电项目一键验收")
+    parser.add_argument("--strict", action="store_true", help="要求本地审查资料，允许检查本机配置")
     parser.add_argument("--online", action="store_true", help="追加真实接口检查（消耗约 4 次请求）")
     parser.add_argument("-v", "--verbose", action="store_true", help="完整打印每项证据")
     args = parser.parse_args()
-    return run(args.online, args.verbose)
+    return run(args.online, args.verbose, args.strict)
 
 
 if __name__ == "__main__":

@@ -1,16 +1,18 @@
 # dezhi-power-monitor
 
-> 德智用电小程序宿舍电费余额监控与告警工具：余额查询、三级阈值告警、
+> 德智用电小程序宿舍电费余额监控与告警工具：余额查询、传统或四级余额预警、
 > 3 元高频提醒、短时高耗检测、每日/每周汇总、QQ 邮箱通知，全部配置化，
 > 可本机运行或 Docker 部署。
 
 > **示例说明**：仓库中的房间编码、roomId、设备 ID、姓名/地址、邮箱、token、网关域名、
 > 本机路径均已脱敏为占位符（如 `YOUR_ROOM_CODE`、`dm.example-electric.com`）。
 > 使用前请替换为你本人账号的真实值：`gateway.base_url` 或 `DEZHI_BASE_URL`
-> 必须填你自己平台的网关主机根（不带 `/api`），否则请求会打到占位域名。
+> 必须填你自己平台的网关主机根（不带 `/api`），认证请求要求 HTTPS 同源并拒绝示例域名。
 > 不要把 `config.yaml`、`.env`、`.state/` 提交到版本库。
 
 ---
+
+本次修复的验收目标、可复现用例、升级注意事项与验证范围见 [第 18 号审查修复与验收](docs/19-审查修复与验收.md)。
 
 ## 1. 项目用途
 
@@ -34,10 +36,10 @@
 
 | 功能 | 说明 |
 |---|---|
-| 余额查询 | `balance`，房间三要素缓存后每次 1 次请求，否则 2 次 |
+| 余额查询 | `balance`，身份完整并且详情回显通信编码时可直接核对，其余情况通过 overview 唯一匹配 |
 | 房间列表 | `rooms`，返回房间编码、名称、roomId、roomType |
-| 三层解析 | L1 显式路径 → L2 语义键名 → L3 数值兜底，命中路径写入 `source_path` |
-| 解析失败保护 | 抛 `ParseError`，原始响应脱敏落盘到 `.state/failed/`，不会把失败当 0 元 |
+| 余额解析 | 仅接受确认过的人民币余额路径。按字段把分换成元，保留命中路径 `source_path` |
+| 解析失败保护 | 身份冲突、字段缺失、金额歧义、离线或单位不符时不入库。`.state/failed/` 只留结构诊断，保留 7 天内最多 100 份 |
 | 今日已花费 | `todayElectricUsed × 电价`，费用保留 2 位小数 |
 | 电价 | 支持 `stats.unit_price` 固定电价（如 `0.5500`）；留空则调用接口并缓存 24h |
 | 每日趋势 | `deviceElectricTrending(MONTH)`，按日返回 kWh 与费用 |
@@ -48,28 +50,35 @@
 
 ### 2.2 告警与通知
 
+**先确认生效策略。** 直接使用内置默认值时 `alert.levels.enabled=false`。复制 `config.example.yaml` 后会启用四级预警，分别在余额 ≤3、≤1、≤0.30、≤0 元时触发，每次只取最严重的命中等级。预警后回升到 5 元触发恢复。该模式接管下表的传统余额规则，高耗仍独立判定。`python cli.py doctor` 可显示实际模式、阈值与汇总时区。
+
+
 | 功能 | 说明 |
 |---|---|
-| 三级余额告警 | ≤10 元写 `ALERT`（仅日志）；≤5 元写 `ALERT` + 邮件；≤3 元进入高频提醒 |
-| 3 元高频提醒 | 每次命中即发一封邮件，含余额、最近采样窗口用电、预计可用小时（天数）；突破静默 |
+| 传统余额告警 | ≤10 元写 `ALERT`（仅日志）；≤5 元写 `ALERT` + 邮件；≤3 元进入高频提醒 |
+| 传统 3 元高频提醒 | 每次命中即发一封邮件，含余额、最近采样窗口用电、预计可用小时（天数）；突破静默 |
 | 动态轮询 | 默认每 30 分钟一次；**日请求次数与邮件条数无上限**（1.8.0 起不设频率下限） |
 | 发送上限 | **已全部取消**（1.5.0）：不做同金额去重、不设最小间隔、不设冷却，每次命中阈值都发 |
+| 日报 / 周报 | 每天 22:00 / 每周日 22:00 **各发一封**（1.8.1 恢复按天 / ISO 周去重）；告警类不受此约束 |
 | 静默时段 | 默认 23:00–07:00；5 元/10 元档挂起 `DEFER`，次日补记；3 元档夜间照发 |
 | 短时高耗 | 最近 1 小时速率 >4 元/小时触发；无冷却；默认突破静默 |
 | 速率保护 | 两条读数间隔 <20 或 >90 分钟返回 `too_close/stale`，不猜 |
 | 邮件通知 | QQ 邮箱 SMTP，465 SSL / 587 STARTTLS；授权码认证失败单独提示 |
-| 邮件视觉 | 12 类通知统一卡片式模板（品牌头 / Hero 数字 / 统计卡片 / CID 图表 / 页脚），标题统一 `【德智用电】房间 类型（关键数字）` |
+| 邮件视觉 | 12 类通知统一紧凑版式。余额类邮件先显示余额及关联指标，有足够读数时在分隔线上方用正文表格绘制带刻度的 24 小时余额折线，无需加载图片。 |
+| 邮件自适应 | 12 类通知共用深色标题栏、状态标签和浅底摘要。窄屏下长金额与时长可上下排列。系统异常和自检的摘要显示通道状态。 |
 | 邮件脱敏 | `doctor`、`watch`、发送日志只显示 `1234***@qq.com`；仅 `notify-test` 显示完整收发地址 |
 | Webhook（可选） | 企业微信、钉钉、Server酱、通用 JSON |
-| 每日汇总 | 每天 22:00 发今日电费（Hero）、今日用电、最近 24 小时对比、近 7 天日均与两张趋势图 |
+| 每日汇总 | 每天 22:00 发余额、预计可用时间、今日用电、最近 24 小时对比和近 7 天趋势 |
 | 每周汇总 | 周日 22:00 发滚动 7 天 vs 前 7 天、环比（按方向着色）、每日趋势图与文字结论 |
-| 数据不足保护 | 窗口覆盖不足 75% 时明确标注“数据不足”，不把部分数据当完整周期 |
+| 数据不足保护 | 覆盖不足仍可按计划发送汇总。两期有效覆盖均达到 75% 才比较，前期为零时不报百分比 |
+
+`alerts.status=sent` 表示策略已触发。用 `python cli.py alerts` 查看邮件与 Webhook 各自结果。`accepted` 代表通道受理，最终到达情况需到收件端确认。`partial` 表示部分收件人受理，`unknown` 表示提交后未取得明确回执。
 
 ### 2.3 存储与运维
 
 | 功能 | 说明 |
 |---|---|
-| SQLite 存储 | `readings`、`alerts(kind/detail)`、`meta` 三表，老库自动补列迁移 |
+| SQLite 存储 | 读数、告警、元数据、同秒差异及投递记录。读写端启动时迁移 |
 | 告警查询 | `alerts`，支持 `--kind` / `--status` / `--room` / `--limit` |
 | 数据清理 | `maintenance --days 90`，保留 `deferred` 告警 |
 | 健康自检 | `doctor`：连通性、配置、token 年龄、告警策略、邮件就绪度 |
@@ -148,10 +157,10 @@ cp .env.example .env                     # Windows: copy .env.example .env
 # 3. 自检
 python cli.py doctor
 
-# 4. 跑测试（应 200 passed）
+# 4. 离线跑测试
 python -m pytest -q
 
-# 5. 查余额（房间已缓存时 1 次请求）
+# 5. 查余额（仅限已授权的目标房间）
 python cli.py balance --room YOUR_ROOM_CODE
 ```
 
@@ -163,8 +172,8 @@ python cli.py balance --room YOUR_ROOM_CODE
 > ```
 >
 > 然后在电脑版微信打开小程序、首页下拉刷新一次。token 过期报 `103`，需重新抓包。
-> `watch` 检测到 `103` 会按 `alert.auth_failure` 发提醒邮件（默认每 6 小时最多一封），
-> 抓包更新 token 后监控自动恢复。
+> `watch` 检测到 `103` 会按 `alert.auth_failure` 在每次失效时尝试提醒。
+> 更新令牌后需保证常驻进程已加载新配置。
 
 ---
 
@@ -305,6 +314,12 @@ python cli.py trend --days 7
 `report` 输出房间、当前余额、今日已花费、最近一小时、日均消耗、预计可用和每日趋势。
 「最近一小时」不可用时会显示 `too_close / stale / recharge / insufficient_data` 及中文原因。
 
+预计可用时长按有效采样区间的历史消费估算。超过默认 3 小时的断档和可见充值区间
+不计入预测的消费及时长。日报、周报、CLI 和看板的滚动预测要求窗口有效覆盖至少
+75%，四级预警按通过覆盖检查的自然日实际采样时长加权。最新数据过期时暂停预测，
+零或负余额显示已耗尽。两次采样间净余额仍下降的充值无法从余额读数识别，
+用电习惯突变也会影响估算。
+
 ### 7.4 告警记录
 
 ```bash
@@ -334,9 +349,9 @@ python cli.py watch --interval 1800 --low-interval 1800
 - **1.8.0 起 `--interval` / `--low-interval` 不设下限**，日请求次数不受任何上限约束；
   需要自我保护时在配置里设 `watch.min_interval_seconds`（如 300 / 1800）；
 - 风险：高频轮询可能触发平台风控（token 返回 103），届时是「查不到」而非「查更多」；
-- 每天 22:00 的日报/周报会把下一次轮询提前到点，不额外增加常规请求；
-- 查询返回 `103` 时打印 `token 失效`，并按 `alert.auth_failure` 发提醒邮件 /
-  webhook（同一失效状态默认 6 小时一次）；恢复查询成功后自动重置提醒节流；
+- 轮询按起始时刻计算，扣除本轮处理时间。设置正的 `watch.min_interval_seconds` 后，到点汇总也遵守下限，可能顺延至下一轮。
+- 自动日报按自然日、周报按 ISO 周占位。构建中断 15 分钟后可接管，明确失败可重试。提交后状态未知或部分受理时保留记录，避免重复群发。
+- `103` 每次可提醒。其他采集错误连续两轮时尝试通知，恢复后再通知一次。外部可调用 `python cli.py health`，仅读本地库，失败或超过两个采集周期未更新时返回非零。
 - 按 `Ctrl+C` 停止。
 
 ### 7.7 日报与周报
@@ -373,21 +388,52 @@ python cli.py probe
 
 ## 8. Docker（可选）
 
-```bash
-cp .env.example .env
-# 填写 token / 房间 / 邮箱
+公开构建只包含示例配置。在 PowerShell 7 设置镜像标签并填写自己的 `.env`，包括 `DEZHI_BASE_URL`、房间三要素和凭证。私有构建见下方说明。已有数据的升级先备份并核对原卷。只有首次全新部署才创建外部命名卷。
 
-# Windows PowerShell
+```powershell
 .\scripts\build-image.ps1
-
+$env:DEZHI_IMAGE = "dezhi-electricity:1.8.2"
+docker volume inspect dezhi-state
+# 仅首次部署且确认从空库开始时运行 docker volume create dezhi-state
 docker compose up -d
-docker compose logs -f
+docker compose logs --tail 50
+python scripts/verify-upgrade.py
 ```
 
-- 容器默认执行 `watch --interval 1800`；
-- `.state/` 挂载到宿主机，`readings.db` 与告警记录不随容器删除；
-- 容器内固定 `TZ=Asia/Shanghai`；
-- Windows 的 DPAPI token 不能跨系统使用，容器内请用 `.env` 的 `DEZHI_TOKEN`。
+两种采集镜像均默认运行 `watch --interval 1800`，时区为 `Asia/Shanghai`。`docker-compose.yaml` 与自检共用进程环境变量 `DEZHI_IMAGE`。私有部署省略该变量时使用 `dezhi-electricity:1.8.2-dashboard-private`。升级可传 `--expect-id` 和 `--baseline` 核对镜像摘要与历史数据。Windows DPAPI 密文无法在 Linux 容器内解密。
+
+### 本机与可信内网 Web 看板
+
+Web 看板使用独立容器，只读 `dezhi-state` 中现有的宿舍数据。桌面端可在右上角进入全屏，手机端自动纵向排列。页面每 60 秒读取一次本地数据，点击刷新不会向德智网关发起采集。数据过期时保留最后一笔余额并暂停正余额的时长预测。
+
+| 大屏区域 | 读数与操作 |
+|---|---|
+| 概况 | 当前余额及较上次变化、预计可用时间、今日估算电费、近 24 小时估算电费及环比、近 7 天日均电费 |
+| 余额走势 | 切换 24 小时、7 天或 30 天。采集断档处断线，余额回升保留跳变。 |
+| 近 7 天花费 | 按北京时间的自然日展示，末日截至最后一次采样。数值过长时转为逐日明细。 |
+| 分时电费 | 从最后一次采样向前分为 24 个一小时区间。悬停、轻点或用左右键查看时段和金额。下方显示读数条数与有效覆盖率。 |
+| 最近告警 | 可翻页查看最近 10 条。已触发表示系统产生告警，不能据此确认邮件已送达。 |
+
+今日及分时电费按有效采样区间与统计时段重合的时长分摊，排除余额上涨和超过 3 小时的断档。覆盖不足 75% 时不报金额。今日从北京时间零点算起，昨天的最后一笔读数不作为今日余额变化的终点。近 24 小时卡片沿用日报口径，按窗口内首尾读数的跨度判定覆盖，仅累计下降金额。两期覆盖都足够、前期金额大于零才展示环比。分时数据会跳过无效区间并逐项舍入，合计可能与卡片有差异。
+
+页脚显示当前数据卷最早保留的有效读数。七天花费图隐藏首次采集前的日期，保留后续的缺测日。有效采样时长未达到近七天的 75%（126 小时）时，七天日均和正余额时长预测显示「数据不足」。
+
+在余额走势上移动鼠标或轻点，可在图下查看采集时间、余额和与前一图点的变化。横向拖动框选时段，松开后查看该范围，点击「恢复完整范围」返回。键盘可用左右方向键查看读数，按住 Shift 移动方向键再松开 Shift 可框选时段。
+
+1. 复制 `.env.web.example` 为 `.env.web`，把 `DEZHI_WEB_ROOM_CODE` 设成采集服务的房间编码。若采集间隔与 30 分钟不同，同时调整 `DEZHI_WEB_INTERVAL_MINUTES`。
+2. 启动看板，浏览器打开 `http://127.0.0.1:8081`。
+
+   ```powershell
+   docker compose --env-file .env.web -p dezhi-web -f compose.web.yaml up -d --build dezhi-web
+   ```
+
+3. 可信内网访问时，把 `.env.web` 的绑定地址设为宿主机该网络的 IPv4。对该地址与 TCP 端口配置 Windows 专用网络的入站规则，来源限定为可信子网。重新执行启动命令后，宿主机和同网设备都可通过 `http://<宿主机内网IP>:8081` 访问。
+
+停止看板时执行 `docker compose --env-file .env.web -p dezhi-web -f compose.web.yaml stop dezhi-web`。详细口径、内网设置和验收项见 [实施方案](docs/15-Web看板实施方案.md)与[验收标准](docs/16-Web看板验收标准.md)。
+
+职航在微信开发者工具中预览电费页时，通过本机 `http://127.0.0.1:8081/api/electricity` 读取真实余额、采样时间和消费估算。日期以北京时间为准，跨午夜的有效采样区间按时长分摊。估算跳过可识别的充值和超过 3 小时的采集断档，覆盖不足 75% 时显示数据不足。
+
+本机运行看板单测时，先用 `python -m pip install -r requirements.txt -r requirements-web.txt` 安装测试和 Web 依赖，再执行 `python -m pytest -q tests/test_dashboard.py`。
 
 ### 公开镜像（GitHub Releases）
 
@@ -395,7 +441,7 @@ docker compose logs -f
 `dezhi-electricity-1.2.2.tar` 与对应 `.sha256`，镜像内只有示例配置（`config.example.yaml`），
 **不含** 任何真实房间、token 或邮箱凭证，通过环境变量注入：
 
-> 最新 Release：`v1.2.2`（2026-12-08）；本机当前运行 `1.3.3-private`（2026-12-09 15:10 构建并切换）
+> 公开 Release `v1.2.2` 发布于 2026-12-08。
 > 公开镜像 SHA256：`4e21207df3caf09f14ac465c7f7034f5d0915b61995e63e8f05d198d43b5e817`
 
 ```powershell
@@ -421,12 +467,12 @@ docker run -d --name dezhi-electricity --restart unless-stopped `
 需要把当前 `config.yaml` / `.env` 一起打进镜像、导出成离线 tar 时：
 
 ```powershell
-.\scripts\build-private-image.ps1 -IncludeToken
+.\scripts\build-private-image.ps1
 ```
 
-产物为 `dist/dezhi-electricity-<版本>-private.tar` 与 `.sha256`（默认标签 `1.3.3-private`）。
-当前运行 `dezhi-electricity:1.3.3-private`（修复 3 元邮件「预计可用」缺字段）；
-`stats.runtime.mode` 仍为 `shadow`。
+默认生成 `dist/dezhi-electricity-1.8.2-dashboard-private.tar` 和 `.sha256`。
+采集服务和看板的默认标签分别为 `dezhi-electricity:1.8.2-dashboard-private` 与 `dezhi-electricity-web:1.8.2-dashboard`。
+两者复用 `dezhi-state`，看板以只读方式挂载。
 目标机升级时复用原命名卷 `dezhi-state`，按「停容器 → 备份 → `docker load` →
 删旧容器 → 同卷启动新容器」执行，完整命令见
 [docs/09-私有镜像打包与导入.md](docs/09-私有镜像打包与导入.md) 第 7.4 节。
@@ -442,21 +488,34 @@ docker run -d --name dezhi-electricity --restart unless-stopped `
 - token 在 Windows 使用 DPAPI 加密；日志只显示前 6 位；
 - 邮箱地址在日志中脱敏为 `1234***@qq.com`；
 - `config.yaml`、`.env`、`.state/`、抓包产物、CA 私钥均已 gitignore；
-- 日请求次数与邮件条数无上限（1.8.0）；不并发、不遍历房间。高频可能触发风控（103）。
+- 日请求次数与告警邮件条数无上限（1.8.0）；不并发、不遍历房间。高频可能触发风控（103）。
+  日报 / 周报是定时任务，按天 / ISO 周各发一封（1.8.1），不受「无上限」影响。
+- **不要让多个容器挂同一个 `dezhi-state` 卷同时跑 `watch`**：1.8.1 的原子占位能保证
+  只发一封，但 60 秒轮询会把读数密度拉高，污染采样间隔与「数据充分」判定。
+  验收用的临时容器用完务必 `docker rm`。
 
 ---
 
 ## 10. 测试与验收
 
 ```bash
-python -m pytest -q                      # 200 passed
-python scripts/acceptance.py             # 离线验收 31 PASS / 0 FAIL / 6 SKIP
+python -m pytest -q
+python scripts/verify_daily_once.py      # 5 轮，每轮 8 个进程
+python scripts/acceptance.py             # 公开副本缺私有资料时明确跳过
+python scripts/acceptance.py --strict    # 要求本机审查资料，无需访问网关
 python scripts/acceptance.py --online    # 含真实接口（需要 token）
 ```
 
-覆盖：解析三层、告警三级/去重/静默、3 元高频提醒、日报/周报口径与调度、
+覆盖余额白名单、房间身份、传统与四级告警、恢复投递、静默、3 元高频提醒、日报/周报口径与调度、
 邮件 465/587、高耗、统计口径、429、熔断、无效 token、90 天清理、SQLite 迁移、
 Docker 静态校验。
+
+### 邮件排版验收
+
+1. 运行 `python scripts/preview_emails.py` 和 `python scripts/check_email_compat.py dist/preview`，检查 12 类模板的结构和纯文本字段。运行 `python scripts/send_test_emails.py --dry-run` 核对内嵌图片和 MIME 的对应关系。
+2. 安装可选的 Python `playwright` 和本机 Chromium、Edge 或 Chrome 后，运行 `python scripts/screenshot_emails.py --check-layout`。脚本离线渲染 320、375、430、560、760 px 共 60 张截图到 `dist/shots/`，检查页面溢出、文字裁切与图片缺失。原命令不加参数仍可生成两种宽度的预览。
+3. 检查余额折线及金额、时间刻度位于分隔线上方，并在内嵌图片未加载时仍能显示。覆盖长数值、读数不足、正负环比和充值回升，核对小图的端点与纯文本、数值与单位的换行。
+4. 实发验收时，在目标手机阅读入口和电脑邮箱各检查一次，切换浅色与深色模式，确认正文、数值和辅助说明可读。
 
 ---
 

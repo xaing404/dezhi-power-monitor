@@ -9,7 +9,7 @@
 
     流程：
       1. 校验 Docker 与必需文件；
-      2. 只把运行所需文件复制到 dist/private-context（白名单，不整仓打包）；
+      2. 只把运行所需文件复制到 dist/private-context-<随机值>（白名单，不整仓打包）；
       3. 可选 -IncludeToken：从 .state/token.json 解出 token 写入镜像内 .env；
       4. docker build → 启动自检 → docker save 导出 tar + SHA256。
 
@@ -30,7 +30,7 @@
     .\scripts\build-private-image.ps1 -Platform linux/arm64 -PipIndexUrl https://pypi.tuna.tsinghua.edu.cn/simple
 #>
 param(
-    [string]$Tag = "dezhi-electricity:1.8.0-private",
+    [string]$Tag = "dezhi-electricity:1.8.2-dashboard-private",
     [string]$OutputDir = "dist",
     [string]$Platform = "",
     [string]$PipIndexUrl = "",
@@ -95,44 +95,36 @@ Write-Host "      docker: $docker"
 
 # ---------------------------------------------------------------- 2. 组装上下文
 $outputPath = if ([System.IO.Path]::IsPathRooted($OutputDir)) { $OutputDir } else { Join-Path $root $OutputDir }
-$staging = Join-Path $outputPath "private-context"
-if (Test-Path -LiteralPath $staging) { Remove-Item -LiteralPath $staging -Recurse -Force }
-New-Item -ItemType Directory -Path $staging -Force | Out-Null
+New-Item -ItemType Directory -Path $outputPath -Force | Out-Null
+$outputPath = (Resolve-Path -LiteralPath $outputPath).ProviderPath
+$stageName = "private-context-" + [guid]::NewGuid().ToString("N")
+$staging = Join-Path $outputPath $stageName
+New-Item -ItemType Directory -Path $staging | Out-Null
+try {
+    Copy-Item -LiteralPath "cli.py" -Destination $staging
+    Copy-Item -LiteralPath "requirements.txt" -Destination $staging
+    Copy-Item -LiteralPath "config.yaml" -Destination $staging
+    Copy-Item -LiteralPath ".env" -Destination $staging
+    Copy-Item -LiteralPath "Dockerfile.private" -Destination (Join-Path $staging "Dockerfile")
+    $stagedPkg = Join-Path $staging "dezhi"
+    New-Item -ItemType Directory -Path $stagedPkg | Out-Null
+    Get-ChildItem -LiteralPath "dezhi" -File -Filter "*.py" | Copy-Item -Destination $stagedPkg
+    Write-Host "[2/6] 构建上下文已生成：$staging（白名单：cli.py / dezhi/ / requirements.txt / config.yaml / .env）"
 
-Copy-Item -LiteralPath "cli.py" -Destination $staging
-Copy-Item -LiteralPath "requirements.txt" -Destination $staging
-Copy-Item -LiteralPath "config.yaml" -Destination $staging
-Copy-Item -LiteralPath ".env" -Destination $staging
-Copy-Item -LiteralPath "Dockerfile.private" -Destination (Join-Path $staging "Dockerfile")
-Copy-Item -LiteralPath "dezhi" -Destination $staging -Recurse
-
-$stagedPkg = Join-Path $staging "dezhi"
-# PowerShell 5.1 下 DirectoryInfo 管道直连 Remove-Item 可能绑定失败，用显式路径循环
-$pycacheDirs = @(Get-ChildItem -LiteralPath $stagedPkg -Recurse -Force -Directory -Filter "__pycache__" -ErrorAction SilentlyContinue)
-foreach ($d in $pycacheDirs) {
-    Remove-Item -LiteralPath $d.FullName -Recurse -Force -ErrorAction SilentlyContinue
-}
-$pycFiles = @(Get-ChildItem -LiteralPath $stagedPkg -Recurse -Force -File -ErrorAction SilentlyContinue |
-    Where-Object { $_.Extension -eq ".pyc" })
-foreach ($f in $pycFiles) {
-    Remove-Item -LiteralPath $f.FullName -Force -ErrorAction SilentlyContinue
-}
-Write-Host "[2/6] 构建上下文已生成：$staging（白名单：cli.py / dezhi/ / requirements.txt / config.yaml / .env）"
-
-# ---------------------------------------------------------------- 3. 可选内置 token
-$stagedEnv = Join-Path $staging ".env"
-$includedToken = $false
-if ($IncludeToken) {
-    $tokenFile = ".state/token.json"
-    $token = ""
-    if (Test-Path -LiteralPath $tokenFile -PathType Leaf) {
-        $pythonExe = (Get-Command python -ErrorAction SilentlyContinue).Source
-        if (-not $pythonExe) { $pythonExe = (Get-Command py -ErrorAction SilentlyContinue).Source }
-        if (-not $pythonExe) {
-            Write-Warning "未找到 python，跳过 token 内置；请在运行时通过 -e DEZHI_TOKEN=... 注入。"
-        } else {
-            $helper = Join-Path $outputPath "_extract_token.py"
-            $code = @'
+    # ---------------------------------------------------------------- 3. 可选内置 token
+    $stagedEnv = Join-Path $staging ".env"
+    $includedToken = $false
+    if ($IncludeToken) {
+        $tokenFile = ".state/token.json"
+        $token = ""
+        if (Test-Path -LiteralPath $tokenFile -PathType Leaf) {
+            $pythonExe = (Get-Command python -ErrorAction SilentlyContinue).Source
+            if (-not $pythonExe) { $pythonExe = (Get-Command py -ErrorAction SilentlyContinue).Source }
+            if (-not $pythonExe) {
+                Write-Warning "未找到 python，跳过 token 内置；请在运行时通过 -e DEZHI_TOKEN=... 注入。"
+            } else {
+                $helper = Join-Path $outputPath "_extract_token.py"
+                $code = @'
 import base64
 import json
 import os
@@ -154,84 +146,91 @@ if not token:
     sys.exit(3)
 print(token)
 '@
-            Write-Utf8NoBom -Path $helper -Lines ($code -split "`r?`n")
-            try {
-                # 必须走 Invoke-Native：PowerShell 5.1 在 $ErrorActionPreference="Stop" 下
-                # 会把 python 写到 stderr 的任意一行当 NativeCommandError 抛出，
-                # 于是「DPAPI 解不出 → sys.exit(3)」这种正常分支也会中断整个构建。
-                $res = Invoke-Native $pythonExe @($helper) -Capture
-                if ($res.Code -eq 0) {
-                    $token = ($res.Output -split "`n" | Select-Object -First 1)
-                    if ($token) { $token = $token.Trim() }
+                Write-Utf8NoBom -Path $helper -Lines ($code -split "`r?`n")
+                try {
+                    # 必须走 Invoke-Native：PowerShell 5.1 在 $ErrorActionPreference="Stop" 下
+                    # 会把 python 写到 stderr 的任意一行当 NativeCommandError 抛出，
+                    # 于是「DPAPI 解不出 → sys.exit(3)」这种正常分支也会中断整个构建。
+                    $res = Invoke-Native $pythonExe @($helper) -Capture
+                    if ($res.Code -eq 0) {
+                        $token = ($res.Output -split "`n" | Select-Object -First 1)
+                        if ($token) { $token = $token.Trim() }
+                    }
+                } finally {
+                    Remove-Item -LiteralPath $helper -Force -ErrorAction SilentlyContinue
                 }
-            } finally {
-                Remove-Item -LiteralPath $helper -Force -ErrorAction SilentlyContinue
             }
+        } else {
+            Write-Warning "未找到 .state/token.json，跳过 token 内置；请在运行时通过 -e DEZHI_TOKEN=... 注入。"
+        }
+
+        $token = "$token".Trim()
+        if ($token.Length -ge 8) {
+            $lines = @(Get-Content -LiteralPath $stagedEnv -Encoding UTF8 |
+                Where-Object { $_ -notmatch '^\s*DEZHI_TOKEN\s*=' })
+            $lines += ""
+            $lines += "DEZHI_TOKEN=$token"
+            Write-Utf8NoBom -Path $stagedEnv -Lines $lines
+            $includedToken = $true
+            Write-Host "[3/6] 已内置 token：$($token.Substring(0, 6))...（长度 $($token.Length)）"
+        } else {
+            Write-Warning "[3/6] token 解出失败（可能是其他 Windows 用户加密的 DPAPI 密文）。镜像仍会构建，但首次运行需 -e DEZHI_TOKEN=..."
         }
     } else {
-        Write-Warning "未找到 .state/token.json，跳过 token 内置；请在运行时通过 -e DEZHI_TOKEN=... 注入。"
+        Write-Host "[3/6] 未指定 -IncludeToken：不内置 token，运行时需通过 -e DEZHI_TOKEN=... 注入"
     }
 
-    $token = "$token".Trim()
-    if ($token.Length -ge 8) {
-        $lines = @(Get-Content -LiteralPath $stagedEnv -Encoding UTF8 |
-            Where-Object { $_ -notmatch '^\s*DEZHI_TOKEN\s*=' })
-        $lines += ""
-        $lines += "DEZHI_TOKEN=$token"
-        Write-Utf8NoBom -Path $stagedEnv -Lines $lines
-        $includedToken = $true
-        Write-Host "[3/6] 已内置 token：$($token.Substring(0, 6))...（长度 $($token.Length)）"
+    $hasTokenInEnv = (Get-Content -LiteralPath $stagedEnv -Encoding UTF8 |
+        Where-Object { $_ -match '^\s*DEZHI_TOKEN\s*=\s*\S' } | Select-Object -First 1) -ne $null
+    if ($hasTokenInEnv -and -not $includedToken) {
+        Write-Host "      检测到 .env 已包含 DEZHI_TOKEN，将随镜像一并打入"
+    }
+
+    # ---------------------------------------------------------------- 4. 构建
+    $buildArgs = @("build", "-t", $Tag)
+    if ($Platform) { $buildArgs += @("--platform", $Platform) }
+    if ($PipIndexUrl) { $buildArgs += @("--build-arg", "PIP_INDEX_URL=$PipIndexUrl") }
+    if ($NoCache) { $buildArgs += "--no-cache" }
+    $buildArgs += $staging
+
+    Write-Host "[4/6] docker $($buildArgs -join ' ')"
+    $build = Invoke-Native $docker $buildArgs
+    if ($build.Code -ne 0) {
+        throw "docker build 失败（exit $($build.Code)）。"
+    }
+
+    # 启动自检：只跑 --help，不访问网络、不落库。
+    # 交叉架构（如 amd64 机器构建 arm64 镜像）可能因缺少模拟器失败，故只告警不阻断导出。
+    $smoke = Invoke-Native $docker @("run", "--rm", $Tag, "--help") -Capture
+    if ($smoke.Code -ne 0) {
+        Write-Warning "[5/6] 启动自检未通过（exit $($smoke.Code)），常见原因是目标架构与当前机器不一致："
+        Write-Warning $smoke.Output
     } else {
-        Write-Warning "[3/6] token 解出失败（可能是其他 Windows 用户加密的 DPAPI 密文）。镜像仍会构建，但首次运行需 -e DEZHI_TOKEN=..."
+        Write-Host "[5/6] 启动自检通过：docker run --rm $Tag --help"
     }
-} else {
-    Write-Host "[3/6] 未指定 -IncludeToken：不内置 token，运行时需通过 -e DEZHI_TOKEN=... 注入"
-}
 
-$hasTokenInEnv = (Get-Content -LiteralPath $stagedEnv -Encoding UTF8 |
-    Where-Object { $_ -match '^\s*DEZHI_TOKEN\s*=\s*\S' } | Select-Object -First 1) -ne $null
-if ($hasTokenInEnv -and -not $includedToken) {
-    Write-Host "      检测到 .env 已包含 DEZHI_TOKEN，将随镜像一并打入"
-}
+    # ---------------------------------------------------------------- 5. 导出
+    $tarName = (($Tag -replace '[:/\\]', '-') + ".tar")
+    $tarPath = Join-Path $outputPath $tarName
+    if (Test-Path -LiteralPath $tarPath) { Remove-Item -LiteralPath $tarPath -Force }
+    Write-Host "[6/6] docker save -o $tarPath $Tag"
+    $save = Invoke-Native $docker @("save", "-o", $tarPath, $Tag)
+    if ($save.Code -ne 0) { throw "docker save 失败（exit $($save.Code)）" }
 
-# ---------------------------------------------------------------- 4. 构建
-$buildArgs = @("build", "-t", $Tag)
-if ($Platform) { $buildArgs += @("--platform", $Platform) }
-if ($PipIndexUrl) { $buildArgs += @("--build-arg", "PIP_INDEX_URL=$PipIndexUrl") }
-if ($NoCache) { $buildArgs += "--no-cache" }
-$buildArgs += $staging
+    $hash = (Get-FileHash -LiteralPath $tarPath -Algorithm SHA256).Hash.ToLower()
+    $hashFile = "$tarPath.sha256"
+    [System.IO.File]::WriteAllText($hashFile, "$hash  $tarName`n", (New-Object System.Text.ASCIIEncoding))
+    $sizeMb = [math]::Round((Get-Item -LiteralPath $tarPath).Length / 1MB, 1)
 
-Write-Host "[4/6] docker $($buildArgs -join ' ')"
-$build = Invoke-Native $docker $buildArgs
-if ($build.Code -ne 0) {
-    throw "docker build 失败（exit $($build.Code)）。构建上下文保留在 $staging 供排查。"
-}
-
-# 启动自检：只跑 --help，不访问网络、不落库。
-# 交叉架构（如 amd64 机器构建 arm64 镜像）可能因缺少模拟器失败，故只告警不阻断导出。
-$smoke = Invoke-Native $docker @("run", "--rm", $Tag, "--help") -Capture
-if ($smoke.Code -ne 0) {
-    Write-Warning "[5/6] 启动自检未通过（exit $($smoke.Code)），常见原因是目标架构与当前机器不一致："
-    Write-Warning $smoke.Output
-} else {
-    Write-Host "[5/6] 启动自检通过：docker run --rm $Tag --help"
-}
-
-# ---------------------------------------------------------------- 5. 导出
-$tarName = (($Tag -replace '[:/\\]', '-') + ".tar")
-$tarPath = Join-Path $outputPath $tarName
-if (Test-Path -LiteralPath $tarPath) { Remove-Item -LiteralPath $tarPath -Force }
-Write-Host "[6/6] docker save -o $tarPath $Tag"
-$save = Invoke-Native $docker @("save", "-o", $tarPath, $Tag)
-if ($save.Code -ne 0) { throw "docker save 失败（exit $($save.Code)）" }
-
-$hash = (Get-FileHash -LiteralPath $tarPath -Algorithm SHA256).Hash.ToLower()
-$hashFile = "$tarPath.sha256"
-[System.IO.File]::WriteAllText($hashFile, "$hash  $tarName`n", (New-Object System.Text.ASCIIEncoding))
-$sizeMb = [math]::Round((Get-Item -LiteralPath $tarPath).Length / 1MB, 1)
-
-if (-not $KeepContext) {
-    Remove-Item -LiteralPath $staging -Recurse -Force
+} finally {
+    if (-not $KeepContext -and (Test-Path -LiteralPath $staging)) {
+        $resolved = (Resolve-Path -LiteralPath $staging).ProviderPath
+        if (($resolved -ne (Join-Path $outputPath $stageName)) -or
+            ((Get-Item -LiteralPath $resolved).Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+            throw "暂存路径异常，已跳过清理"
+        }
+        Remove-Item -LiteralPath $resolved -Recurse -Force
+    }
 }
 
 Write-Host ""

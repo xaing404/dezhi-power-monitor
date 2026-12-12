@@ -1,10 +1,11 @@
 #!/usr/bin/env python
 """滚动回测：3 元告警「预计可用时长」旧口径 vs 新口径（docs/12 Phase 1 第 5 步）。
 
-对最近 ``--days`` 天内的每个评估时刻 t（按 ``--step-hours`` 网格遍历）：
+对最近 ``--days`` 天内的每个评估时刻 t（按 ``--step`` 网格遍历）：
 
     实际消费 = t → t+H 之间的余额下降（区间内出现充值则跳过该窗口）
-    旧预测 = daily_burn(7 天首尾割线) × H/24        （summary.estimate_runtime 的速率口径）
+    旧预测 = daily_burn(7 天首尾割线) × H/24        （历史对照）
+    现行预测 = 有效区间滚动日均 × 实测时长/24，覆盖不足时缺测
     新预测 = projected_spend(近期速率 × 小时画像融合) （dezhi.runtime 的口径）
 
 指标：
@@ -27,10 +28,11 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
+import sqlite3
 import statistics
 import sys
 from datetime import datetime, timedelta
-from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
@@ -38,11 +40,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from dezhi.config import load_config  # noqa: E402
 from dezhi.runtime import _prepare, estimate_time_to_empty, projected_spend, settings  # noqa: E402
+from dezhi.models import row_amount
+from dezhi.summary import runtime_daily_average, runtime_window, runtime_max_gap_minutes
 from dezhi.store import ReadingStore  # noqa: E402
 
 FRESH_WINDOW = timedelta(hours=2)      # 评估时刻前 2h 内必须有读数，否则跳过
 END_TOLERANCE = timedelta(minutes=30)  # t+H 处 ±30 分钟内要有读数
-RECHARGE_EPS = Decimal("0.01")         # 余额上升超过此值视为充值
 DEPLETED_BELOW = 0.05                  # 余额 ≤ 此值视为耗尽
 MAPE_MIN_ACTUAL = 0.2                  # 实际消费低于此值的窗口不进 MAPE
 
@@ -78,21 +81,22 @@ def backtest(
     horizon_hours: float,
     now: datetime | None = None,
 ) -> dict[str, Any]:
+    if (days <= 0 or not all(math.isfinite(v) and v >= 1 / 3600
+                              for v in (step_hours, horizon_hours))):
+        raise ValueError("回看天数须为正，步长和预测期至少一秒")
     s = settings(cfg)
     moment = now or datetime.now().astimezone()
     start = moment - timedelta(days=days)
-    rows = store.readings_between(room, start, moment)
-    points = sorted(
-        (r["_ts"], Decimal(str(r["amount"])))
-        for r in rows
-        if r["_ts"] is not None and r.get("amount") is not None
-    )
+    points = [(r["_ts"], row_amount(r)) for r in store.readings_between(room, start, moment)
+              if r["_ts"] is not None]
     if len(points) < 10:
         return {"error": f"读数太少（{len(points)} 条），无法回测", "room": room}
 
     h = float(horizon_hours)
-    old_pairs: list[tuple[float, float]] = []
-    new_pairs: list[tuple[float, float]] = []
+    pairs = {name: [] for name in ("old", "rolling", "new")}
+    matched = {name: [] for name in ("old", "rolling")}
+    step = timedelta(hours=step_hours)
+    max_gap = timedelta(minutes=runtime_max_gap_minutes(cfg))
     methods: dict[str, int] = {}
     depletion: list[dict[str, float]] = []
     skipped_recharge = 0
@@ -101,67 +105,59 @@ def backtest(
 
     t = start
     end_limit = moment - timedelta(hours=h)
-    while t <= end_limit:
-        t += timedelta(hours=step_hours)
+    while t + step <= end_limit:
+        t += step
         # 评估时刻的余额：t 前 2h 内最新的读数
         before = [(ts, a) for ts, a in points if ts <= t]
         if not before or (t - before[-1][0]) > FRESH_WINDOW:
             skipped_sparse += 1
             continue
-        balance_t = before[-1][1]
-        # t+H 处的余额：±30 分钟内的读数
+        origin, balance_t = before[-1]
         target = t + timedelta(hours=h)
         after = [(ts, a) for ts, a in points if abs((ts - target).total_seconds()) <= END_TOLERANCE.total_seconds()]
         if not after:
             skipped_sparse += 1
             continue
         ts_end, balance_end = min(after, key=lambda p: abs((p[0] - target).total_seconds()))
-        if ts_end <= before[-1][0]:
+        truth = [(ts, a) for ts, a in points if origin <= ts <= ts_end]
+        if (ts_end <= origin or any(a is None for _, a in truth)
+                or any(b[0] - a[0] > max_gap for a, b in zip(truth, truth[1:]))):
             skipped_sparse += 1
             continue
-        # 充值窗口跳过：区间内余额不得上升
-        inner = [a for ts, a in points if before[-1][0] < ts < ts_end]
-        if any(a - prev > RECHARGE_EPS for prev, a in zip([balance_t] + inner[:-1], inner)):
+        if any(b[1] > a[1] for a, b in zip(truth, truth[1:])):
             skipped_recharge += 1
             continue
         actual = float(balance_t - balance_end)
-        if actual < 0:
-            skipped_recharge += 1
-            continue
         evaluated += 1
-
-        # 旧口径：7 天首尾割线 × H/24
-        burn = store.daily_burn(room, days=7, now=t)
-        old_pred = float(burn) * h / 24.0 if burn is not None else None
-
-        # 新口径：融合画像投影
-        prep = _prepare(store, room, t, s)
-        new_pred = projected_spend(prep, t, h) if prep is not None else None
-        if prep is not None:
+        hours = (ts_end - origin).total_seconds() / 3600
+        legacy = store.daily_burn(room, days=7, now=origin)
+        rolling = runtime_daily_average(runtime_window(store, room, 7, origin, cfg=cfg))
+        prep = _prepare(store, room, origin, s)
+        predictions = {
+            "old": float(legacy) * hours / 24 if legacy is not None else None,
+            "rolling": float(rolling) * hours / 24 if rolling is not None else None,
+            "new": projected_spend(prep, origin, hours) if prep is not None else None,
+        }
+        if predictions["new"] is not None:
             methods[prep.method] = methods.get(prep.method, 0) + 1
-
-        if old_pred is not None:
-            old_pairs.append((old_pred, actual))
-        if new_pred is not None:
-            new_pairs.append((new_pred, actual))
-
-        # 耗尽子集：窗口内真实耗尽
-        if float(min([balance_t] + inner + [balance_end])) <= DEPLETED_BELOW:
-            depl_points = [ts for ts, a in zip([before[-1][0]] + [p[0] for p in points
-                          if before[-1][0] < p[0] <= ts_end],
-                          [balance_t] + inner + [balance_end])
-                          if float(a) <= DEPLETED_BELOW]
-            if depl_points:
-                t_true = (depl_points[0] - t).total_seconds() / 3600.0
-                est = estimate_time_to_empty(store, room, balance_t, t, cfg)
-                if est.hours_p50 is not None and t_true > 0:
-                    depletion.append({
-                        "t_true": round(t_true, 2),
-                        "t_p50": round(est.hours_p50, 2),
-                        "t_cons": round(est.hours_cons, 2) if est.hours_cons is not None else None,
-                        "cons_covered": bool(est.hours_cons is not None and est.hours_cons <= t_true),
-                        "p50_err": round(abs(est.hours_p50 - t_true) / t_true, 3),
-                    })
+        for label, pred in predictions.items():
+            if pred is None:
+                continue
+            pairs[label].append((pred, actual))
+            if label in matched and predictions["new"] is not None:
+                matched[label].append((pred, predictions["new"], actual))
+        empty = next((ts for ts, a in truth if float(a) <= DEPLETED_BELOW), None)
+        if empty and empty > origin:
+            t_true = (empty - origin).total_seconds() / 3600
+            est = estimate_time_to_empty(store, room, balance_t, origin, cfg)
+            if est.hours_p50 is not None:
+                depletion.append({
+                    "t_true": round(t_true, 2),
+                    "t_p50": round(est.hours_p50, 2),
+                    "t_cons": round(est.hours_cons, 2) if est.hours_cons is not None else None,
+                    "cons_covered": bool(est.hours_cons is not None and est.hours_cons <= t_true),
+                    "p50_err": round(abs(est.hours_p50 - t_true) / t_true, 3),
+                })
 
     return {
         "room": room,
@@ -172,18 +168,12 @@ def backtest(
         "skipped_recharge": skipped_recharge,
         "skipped_sparse": skipped_sparse,
         "methods": methods,
-        "old": {
-            "mae": _r(_mae(old_pairs)),
-            "mape": _r(_mape(old_pairs), 4),
-            "bias": _r(_bias(old_pairs)),
-            "n": len(old_pairs),
-        },
-        "new": {
-            "mae": _r(_mae(new_pairs)),
-            "mape": _r(_mape(new_pairs), 4),
-            "bias": _r(_bias(new_pairs)),
-            "n": len(new_pairs),
-        },
+        **{k: {"mae": _r(_mae(v)), "mape": _r(_mape(v)), "bias": _r(_bias(v)),
+               "n": len(v), "availability": _r(len(v) / evaluated) if evaluated else None}
+           for k, v in pairs.items()},
+        "paired": {k: {"n": len(v), "baseline_mae": _r(_mae([(a, c) for a, b, c in v])),
+                       "new_mae": _r(_mae([(b, c) for a, b, c in v]))}
+                   for k, v in matched.items()},
         "depletion": {
             "n": len(depletion),
             "p50_mape": _r(_mean([d["p50_err"] for d in depletion]), 4),
@@ -215,18 +205,23 @@ def main() -> int:
     if not room:
         print("错误：未指定 --room，配置里也没有 room.code", file=sys.stderr)
         return 2
-    store = ReadingStore(db_path)
-    result = backtest(
-        store, room, cfg,
-        days=args.days, step_hours=args.step_hours, horizon_hours=args.horizon_hours,
-    )
-
+    try:
+        if args.json_path:
+            output, source = Path(args.json_path), Path(db_path)
+            if output.resolve() == source.resolve() or (output.exists() and output.samefile(source)):
+                raise ValueError("结果路径不能指向数据库")
+        store = ReadingStore(db_path, readonly=True)
+        result = backtest(store, room, cfg, days=args.days, step_hours=args.step_hours,
+                          horizon_hours=args.horizon_hours)
+    except (OSError, ValueError, OverflowError, sqlite3.Error) as exc:
+        print(f"回测失败，请核对数据库与时间参数（{type(exc).__name__}）", file=sys.stderr)
+        return 2
     if "error" in result:
         print(f"回测失败：{result['error']}", file=sys.stderr)
         return 1
 
-    old, new, dep = result["old"], result["new"], result["depletion"]
-    print(f"== 回测 room={room} days={result['window_days']} "
+    dep = result["depletion"]
+    print(f"== 回测 days={result['window_days']} "
           f"horizon={result['horizon_hours']:.0f}h step={result['step_hours']:.0f}h ==")
     print(f"评估窗口 {result['evaluated']} 个（充值跳过 {result['skipped_recharge']}，"
           f"采样不足跳过 {result['skipped_sparse']}）")
@@ -236,11 +231,13 @@ def main() -> int:
         return 1
     print(f"新口径方法分布：{result['methods'] or '-'}")
     print()
-    print(f"{'指标':<14}{'旧口径(日均÷7)':>16}{'新口径(融合画像)':>18}")
-    print(f"{'MAE(元/窗口)':<14}{_cell(old['mae']):>16}{_cell(new['mae']):>18}")
-    print(f"{'MAPE':<14}{_cell(old['mape']):>16}{_cell(new['mape']):>18}")
-    print(f"{'bias(元)':<14}{_cell(old['bias']):>16}{_cell(new['bias']):>18}")
-    print()
+    for key, title in (("old", "历史首尾"), ("rolling", "现行滚动"), ("new", "融合预测")):
+        row = result[key]
+        print(f"{title} n={row['n']} 可用率={row['availability']:.1%} "
+              f"MAE={_cell(row['mae'])} MAPE={_cell(row['mape'])} bias={_cell(row['bias'])}")
+    for key, row in result["paired"].items():
+        print(f"与 {key} 共同样本 {row['n']} 个，基线 MAE={_cell(row['baseline_mae'])} "
+              f"融合 MAE={_cell(row['new_mae'])}")
     print(f"耗尽子集 n={dep['n']}：T_p50 MAPE={_cell(dep['p50_mape'])}，"
           f"保守覆盖率(T_cons≤真实)={_cell(dep['cons_coverage'])}（目标 ≈0.75）")
     if args.json_path:
@@ -248,10 +245,6 @@ def main() -> int:
             json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
         print(f"\n结果已写入 {args.json_path}")
 
-    mae_old, mae_new = old["mae"], new["mae"]
-    if mae_old and mae_new:
-        improve = (mae_old - mae_new) / mae_old * 100
-        print(f"\n结论：新口径 MAE {'降低' if improve >= 0 else '上升'} {abs(improve):.1f}%")
     return 0
 
 

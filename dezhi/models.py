@@ -4,8 +4,56 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from typing import Any
+
+
+CURRENCY_UNITS = {"cny", "rmb", "元", "¥", "￥"}
+
+
+def number(value: Any) -> Decimal | None:
+    """拒绝非有限、异常指数以及超出本项目金额精度的数。"""
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        n = Decimal(str(value))
+    except (InvalidOperation, ValueError):
+        return None
+    return n if n.is_finite() and -12 <= n.adjusted() <= 12 else None
+
+
+def currency_amount(value, unit="CNY", status=None) -> Decimal | None:
+    if str(unit or "").strip().lower() not in CURRENCY_UNITS:
+        return None
+    if str(status or "").strip().lower() in {"offline", "离线", "disconnected", "invalid"}:
+        return None
+    return number(value)
+
+
+def row_amount(row) -> Decimal | None:
+    # 老表无单位列时按旧版人民币库处理，有该列却为空时不猜。
+    return currency_amount(row.get("amount"), row.get("unit", "CNY"), row.get("status"))
+
+
+def cents(value) -> Decimal:
+    return Decimal(str(value)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+
+
+def money_text(value, *, signed=False) -> str:
+    n = Decimal(str(value))
+    if n and not cents(n):
+        return ("−" if n < 0 else "+" if signed else "") + "不足0.01"
+    return format(cents(n), "+.2f" if signed else ".2f")
+
+
+def rate_text(rate, exact, threshold) -> str:
+    """两位小数无法解释越线时，保留足以区分阈值的精度。"""
+    if rate is None:
+        return "-"
+    exact = number(exact)
+    if exact is not None and Decimal(str(rate)) <= Decimal(str(threshold)) < exact:
+        return format(exact, ".12f").rstrip("0").rstrip(".")
+    return money_text(rate)
 
 
 def _now() -> datetime:
@@ -15,7 +63,7 @@ def _now() -> datetime:
 @dataclass
 class Room:
     room_id: str | None = None
-    room_code: str | None = None      # 截图里的「编码」，对应 electricNumber，如 YOUR_ROOM_CODE
+    room_code: str | None = None      # 截图里的「编码」，对应 communicationCode，如 YOUR_ROOM_CODE
     name: str | None = None           # 如 YOUR_ROOM_NAME
     full_name: str | None = None      # 如 示例大学示例校区5栋...YOUR_ROOM_NAME
     community: str | None = None
@@ -54,9 +102,9 @@ class BalanceReading:
     @property
     def today_spend(self) -> Decimal | None:
         """今日已花费 = 今日用电量 × 电价，保留两位小数。"""
-        if self.today_kwh is None or self.unit_price is None:
+        if any(number(v) is None or v < 0 for v in (self.today_kwh, self.unit_price)):
             return None
-        return (self.today_kwh * self.unit_price).quantize(Decimal("0.01"))
+        return cents(self.today_kwh * self.unit_price)
 
     def as_dict(self) -> dict[str, Any]:
         return {

@@ -41,8 +41,6 @@ def svc(tmp_path) -> BalanceService:
     "fixture,expected,path",
     [
         ("charge_normal", Decimal("13.34"), "chargeTypeDetail.balance"),
-        ("buy_elec", Decimal("88.5"), "buyElecTypeDetail.electricBalance"),
-        ("bill", Decimal("120.0"), "billTypeDetail.fee"),
         ("renamed", Decimal("7.20"), "remainingAmount"),
         ("cents", Decimal("13.34"), "chargeTypeDetail.balanceFen"),
     ],
@@ -63,13 +61,13 @@ def test_status_from_real_response(svc):
     assert svc.parse(load("charge_normal")).status == "normal"
 
 
-@pytest.mark.parametrize("fixture", ["empty", "malformed"])
+@pytest.mark.parametrize("fixture", ["empty", "malformed", "bill", "buy_elec"])
 def test_bad_payload_raises_and_dumps(svc, fixture, tmp_path):
     with pytest.raises(ParseError) as exc:
         svc.parse(load(fixture))
     dumped = list((tmp_path / "failed").glob("*.json"))
-    assert dumped, "ParseError 时必须把原始响应落盘"
-    assert "原始响应已存" in str(exc.value)
+    assert dumped, "ParseError 时必须把结构诊断落盘"
+    assert "诊断编号" in str(exc.value)
 
 
 def test_never_returns_zero_on_missing_field(svc):

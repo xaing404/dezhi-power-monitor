@@ -2,9 +2,14 @@ services:
   dezhi:
     # 私有镜像内置本机 config.yaml / .env；不要在 compose 里 build 公开 Dockerfile，
     # 否则会得到一个没有房间配置的容器。
-    image: dezhi-electricity:1.8.0-private
+    image: ${DEZHI_IMAGE:-dezhi-electricity:1.8.2-dashboard-private}
     container_name: dezhi-electricity
     restart: unless-stopped
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
     env_file:
       - .env
     environment:

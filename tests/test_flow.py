@@ -10,6 +10,9 @@ from __future__ import annotations
 
 from decimal import Decimal
 
+import pytest
+from dezhi.errors import ParseError
+
 from dezhi.balance import BalanceService
 from dezhi.client import GatewayClient
 from dezhi.config import DEFAULTS
@@ -102,6 +105,6 @@ def test_balance_does_not_confuse_electric_number():
         DEFAULTS["endpoints"]["room_detail"]: ROOM_DETAIL,
     })
     svc = BalanceService(client, DEFAULTS)
-    reading = svc.balance(room_code="100000000003")
-    # 匹配不到时应回退到第一个房间，而不是报错
-    assert reading.amount == Decimal("13.34")
+    with pytest.raises(ParseError):
+        svc.balance(room_code="100000000003")
+    assert len(client.calls) == 1

@@ -7,14 +7,15 @@ from datetime import datetime
 from typing import Any
 
 from .auth import Authenticator
-from .balance import BalanceService
+from .balance import BalanceService, to_decimal
 from .client import GatewayClient
 from .config import load_config
-from .models import BalanceReading, Room
+from .models import BalanceReading, Room, money_text
+from .errors import ConfigError
 from .notify import EmailNotifier
 from .stats import build_report, fetch_unit_price
 from .store import ReadingStore
-from .summary import build_summary, estimate_runtime, format_runtime
+from .summary import build_summary, estimate_runtime, format_runtime, runtime_daily_average, runtime_window
 
 log = logging.getLogger("dezhi")
 
@@ -72,21 +73,18 @@ class DezhiService:
         with_price: bool = True,
     ) -> BalanceReading:
         self.ensure_token()
-        cfg_code, cfg_id, cfg_type = self.default_room()
-        room_code = room_code or cfg_code
-        room_id = room_id or cfg_id
-        room_type = room_type or cfg_type
-
-        reading = self.balance_api.balance(
-            room_code=room_code, room_id=room_id, room_type=room_type
-        )
-        # 走了「缓存 roomId」的快路径时不会请求 overview，房间名从配置补
+        defaults = tuple(str(v).strip() if v else None for v in self.default_room())
+        given = tuple(str(v).strip() if v is not None else None for v in (room_code, room_id, room_type))
+        if "" in given or any(a and b and a != b for a, b in zip(given, defaults)):
+            raise ConfigError("指定的房间身份为空或与配置冲突，请核对同一房间的编码、ID 和类型")
+        code, rid, kind = (a or b for a, b in zip(given, defaults))
+        reading = self.balance_api.balance(room_code=code, room_id=rid, room_type=kind)
         if reading.room is not None and not reading.room.name:
             reading.room.name = self.cfg.get("room", {}).get("name") or None
         if with_price:
             # 电价有 24h 缓存，正常情况下不产生额外请求
             reading.unit_price = fetch_unit_price(
-                self.client, self.cfg, self.store, now=reading.fetched_at
+                self.client, self.cfg, self.store, now=reading.fetched_at, room=reading.room
             )
         if save and reading.amount is not None:
             self.store.save(reading)
@@ -100,36 +98,32 @@ class DezhiService:
         save: bool = True,
     ) -> dict[str, Any]:
         """完整报表：余额、今日花费、最近一小时速率、每日趋势。"""
-        reading = self.balance(room_code=room_code, save=save)
+        reading = self.balance(room_code=room_code, save=save, with_price=False)
         return build_report(self.client, self.cfg, self.store, reading, days=days)
 
     def summary(self, kind: str, *, room_code: str | None = None) -> dict[str, Any]:
         """查询一次余额并组装日报/周报数据（不发送）。"""
         reading = self.balance(room_code=room_code)
-        return build_summary(kind, self.store, reading)
+        return build_summary(kind, self.store, reading, cfg=self.cfg)
 
     def trend(self, room_code: str, days: int = 7, now: datetime | None = None) -> dict[str, Any]:
         """余额趋势：日均消耗按最近 days 天估算，可用天数 = 最新余额 / 日均。
 
         ``now`` 用于测试注入固定时钟；不传时用当前时间。
         """
-        burn = self.store.daily_burn(room_code, days=days, now=now)
-        last = self.store.last(room_code)
-        days_left = None
-        hours_left = None
-        runtime_text = "-"
-        if burn and burn > 0 and last and last.get("amount"):
-            from decimal import Decimal
-            balance = Decimal(last["amount"])
-            days_left, hours_left = estimate_runtime(balance, burn)
-            runtime_text = format_runtime(balance, days_left, hours_left)
+        moment = now or datetime.now().astimezone()
+        usage = runtime_window(self.store, room_code, days, moment, cfg=self.cfg)
+        burn = runtime_daily_average(usage)
+        last = usage.last_row
+        balance = to_decimal(last["amount"]) if last else None
+        days_left, hours_left = estimate_runtime(balance, burn)
         return {
             "last": last,
             "window_days": days,
             "daily_burn": str(burn) if burn is not None else None,
-            "daily_burn_text": f"{float(burn):.2f}" if burn is not None else None,
+            "daily_burn_text": money_text(burn) if burn is not None else None,
             "days_left": days_left,
             "hours_left": hours_left,
-            "runtime_text": runtime_text,
-            "samples": len(self.store.history(room_code, limit=500)),
+            "runtime_text": format_runtime(balance, days_left, hours_left, stale=usage.stale),
+            "samples": usage.samples,
         }

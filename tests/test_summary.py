@@ -22,12 +22,16 @@ from dezhi.store import ReadingStore
 from dezhi.summary import (
     build_daily_summary,
     build_weekly_summary,
+    claim_summary,
     daily_due,
     estimate_runtime,
     format_runtime,
     mark_sent,
     next_summary_wake,
+    release_summary,
     repeat_context,
+    runtime_daily_average,
+    runtime_window,
     weekly_due,
     window,
 )
@@ -152,12 +156,23 @@ def test_window_marks_sufficient_only_above_ratio(store):
 
 
 # ------------------------------------------------------------------ 日报
+def save_series(store, points):
+    for (start, first), (end, last) in zip(points, points[1:]):
+        first, last = Decimal(first), Decimal(last)
+        hours = (end - start) // timedelta(hours=1)
+        for i in range(hours):
+            save(store, first + (last - first) * i / hours, start + timedelta(hours=i))
+    save(store, points[-1][1], points[-1][0])
+
+
 def seed_daily(store: ReadingStore) -> None:
-    save(store, "60.00", datetime(2026, 12, 1, 22, 0, tzinfo=LOCAL))
-    save(store, "50.00", datetime(2026, 12, 6, 22, 0, tzinfo=LOCAL))
-    save(store, "40.00", datetime(2026, 12, 7, 22, 0, tzinfo=LOCAL))
-    save(store, "39.00", datetime(2026, 12, 8, 21, 0, tzinfo=LOCAL))
-    save(store, "38.80", NOW)
+    save_series(store, [
+        (NOW - timedelta(days=7), "60.00"),
+        (NOW - timedelta(days=2), "50.00"),
+        (NOW - timedelta(days=1), "40.00"),
+        (NOW - timedelta(hours=1), "39.00"),
+        (NOW, "38.80"),
+    ])
 
 
 def test_daily_summary_complete(store):
@@ -175,8 +190,8 @@ def test_daily_summary_complete(store):
     assert report["delta_avg7_text"] == "-1.83"
     assert report["delta_avg7_pct"] == -60.4
     assert report["days_left"] == 12.8
-    assert report["hours_left"] == 307.3
-    assert report["runtime_text"] == "307.3 小时（12.8 天）"
+    assert report["hours_left"] == 307.5
+    assert report["runtime_text"] == "307.5 小时（12.8 天）"
 
 
 def test_daily_summary_marks_insufficient_data(store):
@@ -195,7 +210,6 @@ def test_daily_summary_marks_insufficient_data(store):
 
 
 def test_daily_summary_exhausted_balance(store):
-    seed_daily(store)
     report = build_daily_summary(store, reading("0", NOW), now=NOW)
 
     assert report["days_left"] == 0.0
@@ -205,9 +219,8 @@ def test_daily_summary_exhausted_balance(store):
 
 # ------------------------------------------------------------------ 周报
 def test_weekly_summary_compares_previous_week(store):
-    save(store, "100.00", datetime(2026, 12, 1, 22, 0, tzinfo=LOCAL))
-    save(store, "80.00", datetime(2026, 12, 8, 22, 0, tzinfo=LOCAL))
-    save(store, "70.00", NOW_W)
+    save_series(store, [(NOW_W - timedelta(days=14), "100"),
+                        (NOW_W - timedelta(days=7), "80"), (NOW_W, "70")])
 
     report = build_weekly_summary(store, reading("70.00", NOW_W), now=NOW_W)
 
@@ -228,21 +241,25 @@ def test_weekly_summary_handles_recharge(store):
 
     report = build_weekly_summary(store, reading("95.00", NOW_W), now=NOW_W)
 
-    assert report["usage"]["spend_text"] == "5.00"
+    assert report["usage"]["spend_text"] is None
+    assert report["usage"]["visible_drop"] == "5.00"
+    assert not report["usage"]["sufficient"]
     assert report["prev_usage"]["spend_text"] is None
     assert report["delta_text"] is None
 
 
 # ------------------------------------------------------------------ 调度
-def test_daily_due_not_deduped_per_day(store):
-    """已取消「每天只发一封」：到点后每次轮询都 due，mark_sent 只留痕不拦截。"""
+def test_daily_due_deduped_per_day(store):
+    """日报按天去重：到点发一次后，当天后续轮询一律不再 due。"""
     cfg = summary_cfg()
     before = datetime(2026, 12, 8, 21, 59, tzinfo=LOCAL)
     assert daily_due(cfg, before, store) is False
     assert daily_due(cfg, NOW, store) is True
 
     mark_sent("daily", store, NOW)
-    assert daily_due(cfg, NOW, store) is True
+    assert daily_due(cfg, NOW, store) is False
+    assert daily_due(cfg, NOW + timedelta(minutes=1), store) is False
+    assert daily_due(cfg, NOW + timedelta(hours=1), store) is False
     assert daily_due(cfg, NOW + timedelta(days=1), store) is True
 
 
@@ -250,16 +267,68 @@ def test_daily_due_disabled(store):
     assert daily_due(summary_cfg(daily=False), NOW, store) is False
 
 
-def test_weekly_due_only_on_sunday_not_deduped(store):
-    """已取消「每周只发一封」：周日到点后每次轮询都 due。"""
+def test_weekly_due_only_on_sunday_deduped(store):
+    """周报按 ISO 周去重：周日到点发一次后，本周后续轮询不再 due。"""
     cfg = summary_cfg()
     assert weekly_due(cfg, SUNDAY - timedelta(minutes=1), store) is False
     assert weekly_due(cfg, SUNDAY, store) is True
     assert weekly_due(cfg, SUNDAY + timedelta(days=1), store) is False
 
     mark_sent("weekly", store, SUNDAY)
-    assert weekly_due(cfg, SUNDAY, store) is True
+    assert weekly_due(cfg, SUNDAY, store) is False
+    assert weekly_due(cfg, SUNDAY + timedelta(hours=1), store) is False
     assert weekly_due(cfg, SUNDAY + timedelta(days=7), store) is True
+
+
+def test_claim_summary_is_atomic(store):
+    """并发场景：同一周期只有一个调用方抢到发送权。"""
+    assert claim_summary("daily", store, NOW) is True
+    assert claim_summary("daily", store, NOW) is False
+    assert claim_summary("daily", store, NOW + timedelta(minutes=1)) is False
+    # 跨天重新可抢
+    assert claim_summary("daily", store, NOW + timedelta(days=1)) is True
+
+
+def test_claim_summary_two_stores_share_db(tmp_path):
+    """两个 store 指向同一个库（两个容器挂同一个卷）时仍只放行一个。"""
+    db = tmp_path / "shared.db"
+    a, b = ReadingStore(db), ReadingStore(db)
+    assert claim_summary("daily", a, NOW) is True
+    assert claim_summary("daily", b, NOW) is False
+
+
+def test_release_summary_allows_retry(store):
+    """发送失败释放占位后，下一轮必须能重新抢到，否则当天日报被吞。"""
+    assert claim_summary("daily", store, NOW) is True
+    assert release_summary("daily", store, NOW) is True
+    assert claim_summary("daily", store, NOW) is True
+
+
+@pytest.mark.parametrize(("kind", "now", "step"), [
+    ("daily", NOW, timedelta(days=1)),
+    ("weekly", SUNDAY, timedelta(days=7)),
+])
+def test_summary_claims_and_releases_are_period_specific(store, kind, now, step):
+    later = now + step
+    assert claim_summary(kind, store, now) is True
+    assert claim_summary(kind, store, later) is True
+    assert claim_summary(kind, store, now) is False
+    assert release_summary(kind, store, later) is True
+    assert claim_summary(kind, store, now) is False
+    assert claim_summary(kind, store, later) is True
+
+
+@pytest.mark.parametrize(("kind", "due", "now", "key", "value", "step"), [
+    ("daily", daily_due, NOW, "daily_summary_date", "2026-12-08", timedelta(days=1)),
+    ("weekly", weekly_due, SUNDAY, "weekly_summary_week", "2026-W50", timedelta(days=7)),
+])
+def test_summary_respects_legacy_marker(store, kind, due, now, key, value, step):
+    store.meta_set(key, value, now=now)
+    assert due(summary_cfg(), now, store) is False
+    assert claim_summary(kind, store, now) is False
+    assert release_summary(kind, store, now) is False
+    assert due(summary_cfg(), now + step, store) is True
+    assert claim_summary(kind, store, now + step) is True
 
 
 def test_next_summary_wake_prefers_earliest():
@@ -307,14 +376,13 @@ def test_render_daily_summary_contains_fields(store):
     assert "较前 24 小时：-8.80 元（-88.0%）" in body
     assert "近 7 天日均" not in body
     assert "较近 7 天日均" not in body
-    assert "307.3 小时（12.8 天）" in body
+    assert "307.5 小时（12.8 天）" in body
     assert "<table" in html
 
 
 def test_render_weekly_summary_contains_fields(store):
-    save(store, "100.00", datetime(2026, 12, 1, 22, 0, tzinfo=LOCAL))
-    save(store, "80.00", datetime(2026, 12, 8, 22, 0, tzinfo=LOCAL))
-    save(store, "70.00", NOW_W)
+    save_series(store, [(NOW_W - timedelta(days=14), "100"),
+                        (NOW_W - timedelta(days=7), "80"), (NOW_W, "70")])
     report = build_weekly_summary(store, reading("70.00", NOW_W), now=NOW_W)
 
     subject, body, html = render_weekly_summary(report)
@@ -352,13 +420,17 @@ def test_render_repeat_contains_usage_and_runtime(store):
 
 
 def test_repeat_context(store):
-    save(store, "50.00", NOW - timedelta(days=7))
-    save(store, "10.00", NOW - timedelta(hours=1))
-    save(store, "9.70", NOW)
+    save_series(store, [
+        (NOW - timedelta(days=7), "50.00"),
+        (NOW - timedelta(hours=2), "10.00"),
+        (NOW - timedelta(hours=1), "10.00"),
+        (NOW, "9.70"),
+    ])
 
     context = repeat_context(store, reading("9.70", NOW), now=NOW)
 
-    assert context["usage"]["spend_text"] == "0.30"
+    # 125 分钟窗口包括左边界之前一段的最后 5 分钟，0.30 + 40 / 166 / 12。
+    assert Decimal(context["usage"]["spend"]) == pytest.approx(Decimal("0.30") + Decimal(40) / 166 / 12)
     assert context["avg7"]["avg7_text"] == "5.76"
     assert context["avg7"]["avg7_kwh_text"] == "10.47"
     assert context["days_left"] == 1.7
@@ -374,32 +446,52 @@ def test_avg_per_day_uses_coverage(store):
     修复前：`_avg_per_day` 固定 ÷7 → 实测 avg7=3.00（−25%），可用时长被高估 33.3%。
     修复后：除以 coverage_hours/24 = 5.25 天 → avg7 应等于 4.00 ± 0.05。
     """
-    from dezhi.summary import _avg_per_day
-
-    save(store, "100.00", NOW - timedelta(hours=126))
-    save(store, "79.00", NOW)
-
-    usage = window(store, CODE, NOW - timedelta(days=7), NOW)
+    save_series(store, [(NOW - timedelta(hours=126), "100"), (NOW, "79")])
+    usage = runtime_window(store, CODE, 7, NOW)
     assert usage.sufficient is True
     assert usage.coverage_hours == pytest.approx(126.0, abs=0.01)
     assert float(usage.spend) == pytest.approx(21.00, abs=0.01)
 
-    avg = _avg_per_day(usage, 7)
+    avg = runtime_daily_average(usage)
     assert avg is not None
     assert float(avg) == pytest.approx(4.00, abs=0.05)
 
 
-def test_daily_summary_at_midnight_has_empty_today_window(store):
-    """恰好 00:00:00 时「今日」窗口长度为 0，不能抛 ValueError（1.6.0 新增字段的边界）。"""
-    midnight = datetime(2026, 12, 8, 0, 0, tzinfo=LOCAL)
-    save(store, "50.00", midnight - timedelta(hours=1))
-    save(store, "49.90", midnight)
+def test_runtime_ignores_outage_and_recharge_intervals(store):
+    # 130h 的近期覆盖中含 1h 的充值；更早的 8h 断档两侧有 5 元下降。
+    start = NOW - timedelta(hours=130)
+    save(store, "18", start - timedelta(hours=8))
+    save(store, "13", start)
+    save_series(store, [
+        (start, "13"),
+        (start + timedelta(hours=60), "7"),
+        (start + timedelta(hours=61), "17"),
+        (NOW, "10.10"),
+    ])
+    usage = runtime_window(store, CODE, 7, NOW)
+    assert usage.coverage_hours == 129
+    assert usage.spend == Decimal("12.90")
+    assert runtime_daily_average(usage) == Decimal("2.40")
+    assert build_weekly_summary(store, reading("10.10", NOW))["hours_left"] == 101
 
-    report = build_daily_summary(store, reading("49.90", midnight), now=midnight)
 
-    assert report["today"]["samples"] == 0
-    assert report["today"]["spend_text"] is None
-    assert report["today_start"] == midnight.isoformat(timespec="seconds")
+def test_runtime_withholds_forecast_for_two_samples_across_outage(store):
+    save(store, "33", NOW - timedelta(hours=126))
+    save(store, "12", NOW)
+    report = build_daily_summary(store, reading("12", NOW))
+    assert report["hours_left"] is None
+    assert report["runtime_text"] == "数据过期，暂不预测"
+    context = repeat_context(store, reading("12", NOW))
+    assert context["hours_left"] is None and context["runtime"] is None
+
+
+def test_runtime_preserves_positive_daily_rate_below_one_cent(store):
+    save_series(store, [
+        (NOW - timedelta(days=7), "0.02"), (NOW - timedelta(hours=1), "0.02"), (NOW, "0.01"),
+    ])
+    report = build_daily_summary(store, reading("0.01", NOW))
+    assert report["avg7_text"] == "不足0.01"
+    assert report["hours_left"] == 168.0
 
 
 def test_daily_summary_at_midnight_has_empty_today_window(store):

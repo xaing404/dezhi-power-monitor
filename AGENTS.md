@@ -12,10 +12,10 @@
 | 项目 | 德智用电小程序宿舍电费余额监控与告警 |
 | 入口 | `cli.py` |
 | Python | 3.10+（本机验证 3.13） |
-| 版本 | `dezhi.__version__ = "1.8.0"`（2026-12-10 日请求与邮件条数取消全部上限，CHANGELOG 记 `[1.8.0]`） |
-| 测试 | `pytest -q` → **293 passed** |
-| 验收 | `python scripts/acceptance.py` → 离线 31 PASS / 0 FAIL / 6 SKIP |
-| 镜像 | `dezhi-electricity:1.8.0-private`（私有，内置本机配置，**当前运行**）/ `dezhi-electricity:1.2.2`（公开，GitHub Release `v1.2.2`，最新公开版）/ `rollback-1.7.0-private`（= `1.7.0-private`，升级前打标，回滚用）、`1.7.0-private`、`rollback-1.6.0-private`、`1.6.0-private`、`rollback-1.5.0-private`、`1.5.0-private`、`rollback-1.4.0-private`、`1.4.0-private`、`rollback-1.3.3-private`、`1.3.3-private`、`1.3.2-private`、`1.3.1-private`、`1.3.0-private`、`1.2.2`、`1.2.2-private`、`1.2.1`、`1.2.1-private`、`1.2.0`、`1.2.0-private`、`1.1.0-private`（旧镜像，仅回滚用） |
+| 版本 | `dezhi.__version__ = "1.8.2"`（2026-12-11 修复预计可用时长估算） |
+| 测试 | `python -m pytest -q`，最新实测见 [本轮验收](docs/19-审查修复与验收.md) |
+| 验收 | `python scripts/acceptance.py` → 公开离线模式缺私有资料时跳过；`python scripts/verify_daily_once.py` → 并发只放行 1 个 |
+| 镜像 | 当前运行 `dezhi-electricity:1.8.2-dashboard-private` 和 `dezhi-electricity-web:1.8.2-dashboard`。切换记录与回滚标签见 `dist/IMAGE-MANIFEST.md`。公开镜像见 GitHub Release `v1.2.2`。 |
 | Docker | Docker Desktop 4.102.0 / Engine 29.10.1，linux/amd64（2026-12-08 实测） |
 | 数据 | SQLite `.state/readings.db`（readings / alerts / meta） |
 | 配置 | `config.yaml` + `.env` + 环境变量；后两者优先级更高 |
@@ -35,8 +35,11 @@
 - C 端小程序只有「短信验证码 + `wx.login()` code」，**没有密码登录**；
   token 只能通过抓包获得，无法自动续期；
 - 只查询本人账号有权限的房间，**不遍历 `roomCode`、不使用他人 token**；
-- 日请求次数与邮件发送条数**均不受任何上限约束**（1.8.0 起；轮询下限由 `watch.min_interval_seconds` 控制，默认 0 = 不限制）；
-- 不做自动充值、代充、套现、对外查询 API、图形界面。
+- 日请求次数与**告警类**邮件发送条数**均不受任何上限约束**（1.8.0 起；轮询下限由 `watch.min_interval_seconds` 控制，默认 0 = 不限制）；
+- 日报 / 周报是**定时任务**，按自然日 / ISO 周**各发一封**（1.8.1 修复 1.5.0 误删去重导致的重复发送；
+  自动调度靠 `store.start_summary` 原子占位，提交前持久化未知状态，明确失败才释放重试）；
+- 提供单房间、可信内网免登录的只读 Web 看板，独立容器中读取 `dezhi-state`。部署见 [实施方案](docs/15-Web看板实施方案.md)。
+- 不做自动充值、代充、套现、对外查询 API。
 
 ---
 
@@ -65,7 +68,7 @@
 │   ├── client.py               HTTP 传输层
 │   ├── auth.py                 token 生命周期与 DPAPI 存储
 │   ├── secure.py               Windows DPAPI 封装
-│   ├── balance.py              余额查询与三层解析
+│   ├── balance.py              房间核验与明确余额路径解析
 │   ├── stats.py                统计口径与报表
 │   ├── summary.py              日报/周报口径、可用时间、22:00 调度
 │   ├── notify.py               SMTP 邮件与告警/日报/周报模板
@@ -81,7 +84,7 @@
 │   ├── service.py              统一服务入口
 │   ├── config.py               默认配置与加载
 │   └── errors.py               异常体系
-├── tests/                      272 个用例与 fixtures
+├── tests/                      回归测试与 fixtures
 ├── docs/                       00–14 项目文档
 └── recon/                      小程序解包、抓包、代理辅助脚本
 ```
@@ -91,7 +94,7 @@
 ```text
 .state/token.json      DPAPI 加密 token（Windows）
 .state/readings.db     SQLite 业务库
-.state/failed/         解析失败的原始响应
+.state/failed/         解析失败的结构诊断（不含原文）
 config.yaml            本机配置
 .env                   本机凭证
 ```
@@ -130,21 +133,19 @@ python cli.py balance --room YOUR_ROOM_CODE
 
 ### 3.3 Docker
 
-2026-12-10 已在 Docker Desktop 4.102.0 / linux-amd64 实际构建并验证：
+2026-12-11 已在 Docker Desktop 实际构建并验证：
 
 ```powershell
-# 公开镜像（不含本机配置），默认标签 dezhi-electricity:1.8.0
+# 公开镜像（不含本机配置），默认标签 dezhi-electricity:1.8.2
 .\scripts\build-image.ps1
 
-# 私有镜像（打入 config.yaml / .env，导出 tar），默认标签 1.8.0-private
+# 私有镜像（打入 config.yaml / .env，导出 tar），默认标签 1.8.2-dashboard-private
 # 注意：.env 已含 DEZHI_TOKEN 时不要加 -IncludeToken（DPAPI 密文解不出会让构建中断）
 .\scripts\build-private-image.ps1
 ```
 
-- 公开镜像：`dezhi-electricity:1.8.0`，来源 `Dockerfile`（**尚未构建/发布**，最新公开版仍是 `1.2.2`）；
-- 私有镜像：`dezhi-electricity:1.8.0-private`（2026-12-10 构建并切换，当前运行），
-  来源 `Dockerfile.private`；升级前镜像已打 `rollback-1.7.0-private` 标签用于回滚；
-- 产物在 `dist/`（gitignore）：两个 tar、`.sha256`、`IMAGE-MANIFEST.md`（镜像 ID / 哈希以清单为准）；
+- 本机运行私有镜像 `dezhi-electricity:1.8.2-dashboard-private` 和 Web 镜像 `dezhi-electricity-web:1.8.2-dashboard`。
+- 本次构建的私有 tar、`.sha256` 和 `IMAGE-MANIFEST.md` 位于 `dist/`（gitignore）。
 - 跨机安装：`docker load -i ...` 后按 `docs/09` 运行。
 
 ---
@@ -318,7 +319,7 @@ python cli.py maintenance --days 90
 | `summary` | 1（查询余额后本地统计） |
 | `notify-test` | 0（SMTP） |
 | `probe` | 7（PRESETS） |
-| `watch` | 每周期 1；正常 24/天，低余额 48/天 |
+| `watch` | 默认两档均约 48 轮/天，实际请求量另计身份核对、电价和退避 |
 | 日报 / 周报调度 | 0 额外（把下一次轮询提前到 22:00） |
 
 ---
@@ -377,11 +378,9 @@ cli.py
 
 - `BalanceService.rooms()`：解析 `roomDetail` + `roomInfoList`，按 roomId 去重，
   用 address 回填 `full_name`；
-- `BalanceService.resolve(target)`：按 roomId → roomCode/electricNumber → 名称匹配，
-  **匹配不到时回退到 `rooms[0]`**；
-- `BalanceService.balance(...)`：未给 id/type 时先 resolve；按候选端点顺序尝试；
-  `AuthError` / `CircuitOpenError` 直接抛出，其他错误尝试下一候选；
-- `BalanceService.parse(data)`：L1 显式路径 → L2 语义键名 → L3 数值启发；
+- `BalanceService.resolve(target)` 要求通信编码、ID、类型唯一一致。缺少身份或出现冲突时直接失败。
+- `BalanceService.balance(...)` 核对详情，必要时校验 overview。只有确认端点缺失时才尝试下一个参数齐备的端点。
+- `BalanceService.parse(data)` 仅接受明确且唯一的人民币余额字段，拒绝离线、歧义、非有限值、应缴费用或电量。
   命中写入 `source_path`；失败抛 `ParseError` 并落盘；
 - `to_decimal` / `dig` 工具函数。
 
@@ -494,9 +493,9 @@ meta(
 
 约定：
 
-- 时间戳为本地时区、秒级 ISO 字符串，可直接做范围比较；
-- `readings` 的 `UNIQUE(room_code, fetched_at)` 意味着**同一秒的两次读数会覆盖**；
-- `alerts.status`：`sent | deferred | cancelled`；
+- 新写入统一东八区、秒级 ISO 字符串，旧库带偏移的时间按 `julianday` 比较；
+- 同房间同秒原位更新，保留 ID，异值另存 `reading_conflicts`；
+- `alerts.status` 为 `sent | deferred | cancelled`。`sent` 表示已触发，`alert_delivery` 记录渠道结果，`summary_delivery` 记录汇总提交状态；
 - `alerts.kind`：`balance_low | balance_critical | balance_repeat | hourly_spike`；
 - `alerts.detail` 为 JSON（高耗速率、间隔、窗口）；
 - 老库迁移顺序必须是：建表 → `PRAGMA` 补列 → 建索引；
@@ -505,6 +504,9 @@ meta(
 ---
 
 ## 9. 告警与统计口径
+
+内置默认使用下述传统规则。复制配置模板时 `alert.levels.enabled=true`，四级预警接管传统规则，触发线为 3、1、0.30、0 元，恢复线 5 元。高耗独立，`notify.channels: ["log"]` 时不投递外部通道。
+
 
 ### 9.1 余额两级
 
@@ -541,8 +543,8 @@ meta(
 | 今日已花费 | `todayElectricUsed × 电价` | 平台字段 + 固定/缓存电价 |
 | 最近一小时 | `(上条余额 − 当前余额) / 实际间隔小时数` | 本地两条读数 |
 | 每日趋势 | `deviceElectricTrending(MONTH)` | 平台按日 |
-| 日均消耗 | 窗口内首尾读数差 / 天数 | `readings` 表 |
-| 窗口消费 | 相邻读数只累加余额下降部分 | `store.window_usage()` |
+| 日均消耗 | 有效区间消费 / 实际覆盖天数（历史回测另保留首尾对照） | `readings` 表 |
+| 窗口消费 | 有效相邻读数按窗口重合秒数分摊，充值、断档、坏点两侧不计覆盖 | `store.window_usage()` |
 | 日报 | 最近 24h、前 24h、可用小时（天数）；JSON 另含近 7 天日均 | 本地读数，22:00 |
 | 周报 | 滚动 7 天 vs 前 7 天、环比、每日平均 | 本地读数，周日 22:00 |
 
@@ -565,9 +567,7 @@ meta(
 - 仅 `watch` 主动通知：捕获 `AuthError`（103）后调用
   `cli.notify_auth_failure()`，发邮件 + 配置的 webhook；
 - 不写 `alerts` 表，不参与余额告警去重；
-- 节流键 `alert:auth_failure:last_notified` 存在 `meta` 表，值为 epoch 秒；
-  默认 6 小时内只提醒一次；
-- 任一查询成功即调用 `cli.clear_auth_failure_flag()` 清空节流键；
+- 每次失效均可提醒。`alert:auth_failure:last_notified` 仅记录最近通道受理时间，查询恢复后清除。
 - 邮件未就绪且无 webhook 时只写日志，`watch` 不退出；
 - 一次性命令遇到 103 仍由 `main()` 输出提示并以退出码 1 结束。
 
@@ -612,9 +612,9 @@ python scripts/acceptance.py
 python scripts/acceptance.py --online
 ```
 
-- 单测：200 个，覆盖解析、告警、3 元高频、日报/周报、静默、邮件、统计、
+- 单测覆盖解析、告警、3 元高频、日报/周报、静默、邮件、统计、
   可用时长边界（含 docs/14 九项缺陷回归）、邮件字段完整性、429、熔断、迁移、清理；
-- `acceptance.py` 离线：31 PASS / 0 FAIL / 6 SKIP；
+- `acceptance.py` 公开离线模式跳过缺失的私有资料，`--strict` 要求两份资料均存在；
 - `acceptance.py --online`：在离线项之外追加 4 项真实接口检查（需 token；P1-2 需要配置房间编码）；
 - `P0-4` 为人工比对项，`P4-6` 为 24h 观察项；
 - 公开仓库没有真实 token 时，在线项会 SKIP，不是失败。
@@ -623,20 +623,21 @@ python scripts/acceptance.py --online
 
 ## 12. Docker
 
-### 12.1 镜像与产物（2026-12-10 实际状态）
+### 12.1 镜像与产物（2026-12-12 实际状态）
 
-项目只有 1 个服务 `dezhi`，有 2 个镜像变体：
+采集服务与 Web 看板独立部署，共用 `dezhi-state`。
 
 | 服务 | 镜像:标签 | 构建来源 | 状态 | 产物 |
 |---|---|---|---|---|
-| dezhi | `dezhi-electricity:1.8.0-private` | `Dockerfile.private` | **当前运行**（2026-12-10） | `dist/dezhi-electricity-1.8.0-private.tar` |
-| dezhi | `dezhi-electricity:1.7.0-private` | `Dockerfile.private` | 上一版（回滚用，已打 `rollback-1.7.0-private`） | `dist/dezhi-electricity-1.7.0-private.tar` |
+| dezhi | `dezhi-electricity:1.8.2-dashboard-private` | `Dockerfile.private` | **当前运行** | `dist/dezhi-electricity-1.8.2-dashboard-private.tar` |
+| dezhi | `dezhi-electricity:1.8.2-mail-chart-private` | `Dockerfile.private` | 上一版 | 本地镜像 |
+| dezhi-web | `dezhi-electricity-web:1.8.2-dashboard` | `Dockerfile.web` | **当前运行**，只读挂载数据卷 | 本地镜像 |
 | dezhi | `dezhi-electricity:1.2.2` | `Dockerfile` | 最新公开版（Release `v1.2.2`） | `dist/dezhi-electricity-1.2.2.tar` |
 
-> 具体镜像 ID、tar 大小、SHA256 一律以 `dist/IMAGE-MANIFEST.md` 的「最新镜像」节为准，
+> 具体镜像 ID、tar 大小、SHA256 一律以 `dist/IMAGE-MANIFEST.md` 的「本机运行镜像」节为准，
 > 不要在本文件里抄写哈希——每次构建都会变，抄一次就过期一次。
 
-- 两个镜像均为 `linux/amd64`、运行用户 `dezhi`（UID 1000）、入口 `python cli.py`、
+- 采集服务的公开和私有镜像均为 `linux/amd64`、运行用户 `dezhi`（UID 1000）、入口 `python cli.py`、
   默认 `watch --interval 1800`；
 - `docker save` 产物为 OCI 归档（顶层 `index.json` + `blobs/`），目标机建议 Docker 25+；
   本机用 Docker 29.10.1 验证过 `docker load`；
@@ -651,12 +652,15 @@ python scripts/acceptance.py --online
 ### 12.2 构建
 
 ```powershell
-# 公开镜像：不含本机配置，默认标签 dezhi-electricity:1.8.0
-.\scripts\build-image.ps1 -Tag dezhi-electricity:1.8.0
+# 公开镜像：不含本机配置，默认标签 dezhi-electricity:1.8.2
+.\scripts\build-image.ps1 -Tag dezhi-electricity:1.8.2
 
 # 私有镜像：白名单打入 config.yaml / .env，可选解密 token，自动导出 tar
 # .env 已含 DEZHI_TOKEN 时不要加 -IncludeToken（DPAPI 密文解不出会让构建中断）
-.\scripts\build-private-image.ps1 -Tag dezhi-electricity:1.8.0-private
+.\scripts\build-private-image.ps1 -Tag dezhi-electricity:1.8.2-dashboard-private
+
+# Web 看板独立构建
+docker build -f Dockerfile.web -t dezhi-electricity-web:1.8.2 .
 ```
 
 构建参数与依赖：
@@ -669,7 +673,7 @@ python scripts/acceptance.py --online
 - 基础镜像：`python:3.12-slim`
   （digest `sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016`）；
 - 公开镜像：上下文为仓库根目录，`--build-arg` 无，`.dockerignore` 排除本机配置；
-- 私有镜像：上下文为 `dist/private-context`，白名单 `cli.py` / `dezhi/` /
+- 私有镜像：上下文为 `dist/private-context-<随机值>`，白名单 `cli.py` / `dezhi/` /
   `requirements.txt` / `config.yaml` / `.env`，构建后自动删除暂存目录；
 - `-IncludeToken`：从 `.state/token.json` 解出明文 token 写入镜像内 `.env`；
 - Python 依赖：`requirements.txt`，`pip install --no-cache-dir`；私有 Dockerfile
@@ -748,9 +752,8 @@ docker logs -f --tail 100 dezhi-electricity
 8. **`is_low` 不是告警判据**  
    `BalanceReading.is_low` 硬编码 10 元；实际阈值以 `AlertPolicy` 和配置为准。
 
-9. **房间编码匹配失败会回退到第一个房间**  
-   `resolve()` 在匹配不到时返回 `rooms[0]`；`--room` 写错可能仍查到房间，但那是账号下第一个房间。
-   多房间场景要特别注意。
+9. **房间身份须唯一一致**
+   `resolve()` 不允许按房间名称或电表号代替通信编码。目标不唯一、冲突或缺失时拒绝入库。
 
 10. **`communicationCode` ≠ `electricNumber`**  
     页面「编码」是 `communicationCode`；`electricNumber` 是电表号。不要互换。
@@ -758,8 +761,8 @@ docker logs -f --tail 100 dezhi-electricity
 11. **SQLite 迁移顺序**  
     老库必须先 `ALTER TABLE` 补 `kind/detail`，再建 `idx_alerts_kind`；顺序反了会启动失败。
 
-12. **同一秒读数会覆盖**  
-    `UNIQUE(room_code, fetched_at)` 是秒级；短时间内重复查询同房间，后一条会替换前一条。
+12. **同秒读数保留冲突证据**
+    同一房间同秒的主记录保留原 ID 和最后一次读数，差异记入 `reading_conflicts`。
     高耗速率依赖两条不同时间的读数，测试/巡检时不要连续快速查询。
 
 13. **`daily_burn` 窗口**  
@@ -802,8 +805,8 @@ docker logs -f --tail 100 dezhi-electricity
     决定，**不设下限**（`watch.min_interval_seconds` 默认 0）。日请求次数不受任何约束。
     未缓存会变 2 请求；`probe` 是 7 请求；不要并发。
 
-25. **`watch` 最短 300 秒**  
-    `--interval` 有 300 秒硬下限；不要用 `watch` 和外部调度叠加。
+25. **`watch` 下限可配置**
+    `watch.min_interval_seconds` 默认 0，设置正值后，汇总唤醒也遵守这个下限。避免叠加外部调度。
 
 26. **公开仓库已脱敏**  
     `tests` / docs 使用 `YOUR_ROOM_CODE`、`TEST000000001` 等占位符；
@@ -874,9 +877,25 @@ docker logs -f --tail 100 dezhi-electricity
     必须用 `-e DEZHI_*` 注入。含个人配置的私有镜像只允许本地保存，绝不发布。
 
 42. **Token 失效提醒不等于自动恢复**  
-    `watch` 收到 `103` 会按 `alert.auth_failure` 发提醒（默认 6 小时一次），
-    但不会自动续期；节流键在 `meta` 表 `alert:auth_failure:last_notified`，
+    `watch` 收到 `103` 时每次均可按 `alert.auth_failure` 发提醒。受理时间记录在 `meta` 表 `alert:auth_failure:last_notified`，
     查询成功后自动清空。邮件未就绪且未配 webhook 时只有日志，不要据此认为告警失效。
+
+43. **日报 / 周报按天 / ISO 周去重，不要再放开**（1.8.1）
+    1.5.0 为取消告警邮件上限，把 `daily_due` / `weekly_due` 的去重判定整行删了，
+    属于误伤——日报是定时任务，语义本就是「到点一封」。2026-12-10 线上 60 秒轮询下
+    一晚连发 120 封。自动调度现在使用 `start_summary` 与 `advance_summary`。构建租约 15 分钟，提交未知或部分受理禁止自动重投。
+    **只读 `meta_get` 挡不住多进程**：两个容器挂同一个卷会同时读到「还没发」然后各发一封。
+    改这块时先跑 `python scripts/verify_daily_once.py`（5 轮 × 8 进程并发断言）。
+    告警类邮件（余额 / 高耗 / levels / repeat / token 失效）**仍无任何数量上限**，别顺手一起改。
+
+44. **验收用的临时容器用完必须 `docker rm`**（1.8.1 事故来源）
+    2026-12-10 发现 `suspicious_elion`（`watch --interval 60`，`restart=no`，
+    Docker 随机名）与主容器共用 `dezhi-state` 卷跑了 11 小时：每轮各发一封日报，
+    还把读数密度从 30 分钟拉到 1 分钟，污染 `sample_interval_minutes()` 的实测间隔
+    与「数据充分」判定。1.8.0 把 `min_interval_seconds` 默认改成 0 之后 60 秒真正生效
+    （原会被抬到 300 秒），    所以它不再是「无害残留」。
+    已 `docker stop`——它带 `--rm`，停止即自动销毁（`docker events` 可见 `stop → die → destroy`），
+    无需再 `docker rm`。**`docker ps -a` 定期看一眼**，别只查 `docker ps`。
 
 ---
 
@@ -916,8 +935,8 @@ python cli.py doctor
 | `token 失效提醒未发送：...` | 邮件未就绪且无 webhook | 补 `.env` 或配置 `alert.webhook`；节流键见 §9.4 |
 | `TransportError` / `ConnectionError` | 网络/代理/网关抖动 | 恢复网络；连续 3 次失败会熔断 600s |
 | `CircuitOpenError` | 熔断中 | 等冷却或重启进程（熔断是内存态） |
-| `ParseError ... 原始响应已存` | 接口改版 | 看 `.state/failed/`，调 `parse.amount_paths` |
-| 余额低但不告警 | 已告警过且金额没变 | `alerts` 确认，属去重 |
+| `ParseError` | 接口改版 | 看 `.state/failed/`，调 `parse.amount_paths` |
+| 余额低但不告警 | 模式、静默或通道不可用 | `doctor` 确认策略，`alerts` 核对各通道结果 |
 | 静默期没收到提醒 | 正常行为 | 次日补记；`alerts --status deferred` |
 | 早上收到「已撤销」 | 夜间充值 | 预期，不补发过期提醒 |
 | 邮件未就绪 | 缺账号/授权码/收件人 | `doctor` 看 `notify.email`，补 `.env` |
@@ -934,7 +953,7 @@ python cli.py doctor
 - 多账号、多学校、遍历 `roomCode`；
 - 对外查询 API / SaaS；
 - 绕过验证码、破解签名、绕过风控；
-- 图形界面 / Web 看板；
+- 面向公网的 Web 服务、网页写入和房间切换；
 - 系统计划任务脚本（调度由外部自动化承担）。
 
 ---

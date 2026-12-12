@@ -24,11 +24,13 @@ import random
 import threading
 import time
 from typing import Any, Callable, Mapping
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlsplit
 
 import requests
 
+from .config import DEFAULTS
 from .errors import (
+    ConfigError,
     ApiError,
     AuthError,
     CircuitOpenError,
@@ -85,7 +87,7 @@ class CircuitBreaker:
         self.cooldown = max(0.0, float(cooldown))
         self._clock = clock
         self._failures = 0
-        self._opened_at = 0.0
+        self._opened_at = None
         self._lock = threading.Lock()
 
     @property
@@ -94,19 +96,20 @@ class CircuitBreaker:
 
     def guard(self) -> None:
         with self._lock:
-            if self._failures < self.threshold:
+            if self._opened_at is None:
                 return
             elapsed = self._clock() - self._opened_at
             if elapsed >= self.cooldown:
                 # 冷却结束，半开：允许一次试探
                 self._failures = 0
+                self._opened_at = None
                 return
             raise CircuitOpenError(self._failures, self.cooldown - elapsed)
 
     def record_failure(self) -> None:
         with self._lock:
             self._failures += 1
-            if self._failures >= self.threshold and not self._opened_at:
+            if self._failures >= self.threshold and self._opened_at is None:
                 self._opened_at = self._clock()
                 log.warning("circuit opened after %d consecutive failures", self._failures)
 
@@ -115,7 +118,7 @@ class CircuitBreaker:
             if self._failures:
                 log.debug("circuit reset")
             self._failures = 0
-            self._opened_at = 0.0
+            self._opened_at = None
 
 
 class GatewayClient:
@@ -175,6 +178,21 @@ class GatewayClient:
     ) -> Any:
         """发一次请求并解信封。返回 data 字段（raw=True 返回整个响应体）。"""
         url = path if path.startswith(("http://", "https://")) else f"{self.base_url}/{path.lstrip('/')}"
+        if need_auth or data or json_body:
+            try:
+                base, target = urlsplit(self.base_url), urlsplit(url)
+                safe = (
+                    self.verify_tls and base.scheme == target.scheme == "https"
+                    and base.hostname and base.hostname == target.hostname
+                    and (base.port or 443) == (target.port or 443)
+                    and base.hostname.rstrip(".") != urlsplit(DEFAULTS["gateway"]["base_url"]).hostname
+                    and base.username is None and target.username is None
+                    and "\\" not in url and not path.startswith("//")
+                )
+            except ValueError:
+                safe = False
+            if not safe:
+                raise ConfigError("请配置启用证书校验的实际 HTTPS 网关，认证请求必须同源")
         attempt = 0
         limit = self.max_retries if retries is None else max(0, retries)
         refreshed = False
@@ -201,15 +219,18 @@ class GatewayClient:
                     headers=headers,
                     timeout=self.timeout,
                     verify=self.verify_tls,
+                    allow_redirects=False,
                 )
             except requests.RequestException as exc:
                 self.breaker.record_failure()
                 if attempt <= limit:
                     self._backoff(attempt)
                     continue
-                raise TransportError(f"{type(exc).__name__}: {exc}", retryable=True) from exc
+                raise TransportError(type(exc).__name__, retryable=True) from None
 
             # ---- 429：按方案要求退避 ≥60s，且只重试一次
+            if 300 <= resp.status_code < 400:
+                raise TransportError("拒绝网关重定向", status=resp.status_code, retryable=False)
             if resp.status_code == 429:
                 self.breaker.record_failure()
                 if attempt <= 1 and limit >= 1:
@@ -234,12 +255,12 @@ class GatewayClient:
 
             if resp.status_code == 404 and self._looks_like_spring_404(resp):
                 self.breaker.record_success()
-                raise EndpointNotFound(path, resp.text[:200])
+                raise EndpointNotFound(path)
 
             if resp.status_code >= 400:
                 self.breaker.record_success()
                 raise TransportError(
-                    f"HTTP {resp.status_code} on {path}: {resp.text[:160]}",
+                    f"HTTP {resp.status_code} on {path}",
                     status=resp.status_code,
                     retryable=False,
                 )
@@ -249,7 +270,7 @@ class GatewayClient:
                 body = resp.json()
             except ValueError as exc:
                 self.breaker.record_success()
-                raise ApiError("non-json", resp.text[:200], path=path) from exc
+                raise ApiError("non-json", "网关未返回 JSON", path=path) from exc
 
             self.breaker.record_success()
 
@@ -257,7 +278,11 @@ class GatewayClient:
                 return body if raw else body
 
             code = body.get("code")
-            msg = str(body.get("msg") or body.get("message") or "")
+            msg = "网关业务错误"
+            if not isinstance(code, (str, int)) or not str(code).isdigit():
+                raise ApiError("invalid", "网关状态码异常")
+            if body.get("success") is False and code in SUCCESS_CODES:
+                raise ApiError(code, "网关返回失败状态")
 
             if code in SUCCESS_CODES:
                 return body if raw else body.get("data")

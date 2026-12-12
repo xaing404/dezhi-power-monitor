@@ -281,8 +281,8 @@ def test_repeat_email_single_caliber(tmp_path):
         ))
 
     # 126h 覆盖、spend = 21.00 → 真实日均 4.00 元/天
-    _save("100.00", now - timedelta(hours=126))
-    _save("79.00", now)
+    for step in range(43):
+        _save(Decimal("41.00") - Decimal("0.50") * step, now - timedelta(hours=126 - 3 * step))
 
     reading = BalanceReading(
         amount=Decimal("20.00"),

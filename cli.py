@@ -18,9 +18,12 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import sqlite3
+import random
 import sys
 import time
-from datetime import datetime
+from datetime import datetime, timedelta
+from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
@@ -29,12 +32,13 @@ import requests
 from dezhi import AlertDecision, AlertPolicy, DezhiService, EmailNotifier, load_config, to_decimal
 from dezhi import levels as levels_mod
 from dezhi import summary as summary_mod
-from dezhi.alert import KIND_REPEAT, KIND_SPIKE
+from dezhi.alert import KIND_CRITICAL, KIND_REPEAT, KIND_SPIKE
 from dezhi.client import dump, redact
 from dezhi.digest import build_digest
-from dezhi.errors import AuthError, ConfigError, DezhiError, NotifyError
-from dezhi.models import BalanceReading, Room
+from dezhi.errors import DeliveryUnknown, AuthError, ConfigError, DezhiError, NotifyError
+from dezhi.models import BalanceReading, Room, row_amount, money_text
 from dezhi.notify import (
+    Delivery,
     render_alert,
     render_auth_failure,
     render_daily_summary,
@@ -46,8 +50,8 @@ from dezhi.notify import (
 )
 from dezhi import runtime as runtime_mod
 from dezhi.probe import PRESETS, probe_many, summarize
-from dezhi.stats import build_report, format_trend, hourly_rate
-from dezhi.store import parse_ts
+from dezhi.stats import format_trend, hourly_rate
+from dezhi.store import ReadingStore, parse_ts
 
 LOG_FORMAT = "%(asctime)s %(levelname)-7s %(name)s | %(message)s"
 
@@ -71,11 +75,11 @@ def setup_logging(verbose: bool) -> None:
 
 
 # --------------------------------------------------------------------- alerts
-def push(cfg: dict[str, Any], text: str) -> None:
+def push(cfg: dict[str, Any], text: str) -> Delivery:
     """可选的 webhook 推送（企业微信 / 钉钉 / Server酱 / 通用）。"""
     url = cfg["alert"].get("webhook") or ""
-    if not url:
-        return
+    if not url or cfg.get("notify", {}).get("channels") in ([], ["log"]):
+        return Delivery("skipped")
     kind = cfg["alert"].get("webhook_kind", "generic")
     if kind == "wecom":
         payload: Any = {"msgtype": "text", "text": {"content": text}}
@@ -86,10 +90,28 @@ def push(cfg: dict[str, Any], text: str) -> None:
     else:
         payload = {"text": text, "source": "dezhi-probe"}
     try:
-        resp = requests.post(url, json=payload, timeout=10)
-        logging.info("webhook %s -> %s", url, resp.status_code)
-    except requests.RequestException as exc:
-        logging.warning("webhook failed: %s", exc)
+        resp = requests.post(url, json=payload, timeout=10, allow_redirects=False)
+        if not 200 <= resp.status_code < 300:
+            logging.warning("Webhook 未受理 HTTP %d", resp.status_code)
+            return Delivery("failed", f"HTTP {resp.status_code}")
+        if kind in ("wecom", "dingtalk", "serverchan"):
+            body = resp.json()
+            key = "code" if kind == "serverchan" else "errcode"
+            if not isinstance(body, dict) or str(body.get(key)) != "0":
+                logging.warning("Webhook 业务拒绝或回执无效")
+                return Delivery("failed", "business")
+        return Delivery("accepted")
+    except (requests.RequestException, ValueError) as exc:
+        logging.warning("Webhook 无有效回执 %s", type(exc).__name__)
+        return Delivery("unknown", type(exc).__name__)
+
+
+def _receipt(result) -> Delivery:
+    # 保持旧通知器成功时返回 None 的约定。
+    # 旧版注入的发送器以正常返回 None 表示已受理。
+    if result is None:
+        return Delivery("accepted")
+    return result if isinstance(result, Delivery) else Delivery("unknown")
 
 
 def _send_level_email(
@@ -98,7 +120,7 @@ def _send_level_email(
     notifier: EmailNotifier,
     reading,
     store,
-) -> bool:
+) -> Delivery:
     """四级预警邮件：统计 + 图表 + 卡片模板；任何增强步骤失败都退回文字邮件。"""
     level = None
     threshold = None
@@ -114,18 +136,15 @@ def _send_level_email(
             cfg, store, reading, level=level, threshold=threshold,
             now=reading.fetched_at,
         )
-        subject, body, html, images = render_level_alert(reading, cfg, decision, digest)
-        notifier.send(subject, body, html, images=images)
-        return True
-    except NotifyError:
-        raise
-    except Exception as exc:  # noqa: BLE001 - 统计/绘图异常不能阻断预警
-        logging.error("预警增强内容生成失败，退回纯文字邮件：%s", exc)
-        subject, body, html = render_alert(
-            reading, cfg, level="critical", days_left=None, hours_left=None,
+        subject, body, html, images = render_level_alert(
+            reading, cfg, decision, digest, balance_chart=_mail_balance_chart(cfg, store, reading),
         )
-        notifier.send(subject, body, html)
-        return True
+    except Exception as exc:
+        logging.error("预警增强内容生成失败，保留原决策 %s", type(exc).__name__)
+        subject = decision.message()
+        body = f"{subject}\n阈值 {decision.threshold:.2f} 元\n采样时间 {reading.fetched_at.isoformat()}"
+        return _receipt(notifier.send(subject, body, None))
+    return _receipt(notifier.send(subject, body, html, images=images))
 
 
 def _spike_baseline(store, reading) -> dict[str, Any] | None:
@@ -140,7 +159,12 @@ def _spike_baseline(store, reading) -> dict[str, Any] | None:
     if not room_code:
         return None
     try:
-        burn = store.daily_burn(room_code, days=7, now=reading.fetched_at)
+        previous = store.previous(room_code, reading.fetched_at)
+        end = parse_ts(previous["fetched_at"]) if previous else None
+        if end is None:
+            return None
+        usage = summary_mod.runtime_window(store, room_code, 7, end)
+        burn = summary_mod.runtime_daily_average(usage)
     except Exception as exc:  # noqa: BLE001 - 基线只是增强
         logging.debug("高耗基线计算失败：%s", exc)
         return None
@@ -162,7 +186,8 @@ def _last_repeat_alert(store, reading, decision) -> dict[str, Any] | None:
     if not room_code:
         return None
     try:
-        rows = store.alerts(room_code, kind=KIND_REPEAT, status="sent", limit=3)
+        previous = store.last_accepted(room_code, KIND_REPEAT)
+        rows = [previous] if previous else []
     except Exception as exc:  # noqa: BLE001
         logging.debug("上次提醒查询失败：%s", exc)
         return None
@@ -189,25 +214,26 @@ def deliver_email(
     hours_left: float | None = None,
     context: dict[str, Any] | None = None,
     store=None,
-) -> None:
-    """按决策发邮件；未配置或发送失败只记日志，不打断主流程。"""
-    if not decision.email:
-        return
+) -> Delivery:
+    """按策略决定是否发信，并返回受理证据。"""
+    if not decision.email or not getattr(notifier, "enabled", True):
+        return Delivery("skipped")
     ready, why = notifier.readiness()
     if not ready:
         logging.warning("邮件未发送：%s", why)
-        return
+        return Delivery("unavailable")
     try:
         if decision.level is not None or decision.kind == levels_mod.KIND_RECOVERED:
             if store is None:
                 raise RuntimeError("缺少 store，无法生成统计与图表")
-            _send_level_email(cfg, decision, notifier, reading, store)
-        elif decision.kind == KIND_SPIKE and rate is not None:
+            return _send_level_email(cfg, decision, notifier, reading, store)
+        balance_chart = _mail_balance_chart(cfg, store, reading)
+        if decision.kind == KIND_SPIKE and rate is not None:
             subject, body, html = render_spike(
                 reading, cfg, rate,
                 baseline=_spike_baseline(store, reading),
+                balance_chart=balance_chart,
             )
-            notifier.send(subject, body, html)
         elif decision.kind == KIND_REPEAT:
             # context 自带 days_left/hours_left 时以它为准（与邮件里的日均同源）；
             # context 给不出数（None）时用 unify_runtime_caliber 的兜底值补位，
@@ -218,21 +244,19 @@ def deliver_email(
             if payload.get("hours_left") is None:
                 payload["hours_left"] = hours_left
             payload["last_alert"] = _last_repeat_alert(store, reading, decision)
-            subject, body, html = render_repeat(reading, cfg, **payload)
-            notifier.send(subject, body, html)
+            subject, body, html = render_repeat(reading, cfg, **payload, balance_chart=balance_chart)
         else:
             subject, body, html = render_alert(
                 reading, cfg, level="critical", rate=rate,
-                days_left=days_left, hours_left=hours_left,
+                days_left=days_left, hours_left=hours_left, balance_chart=balance_chart,
             )
-            notifier.send(subject, body, html)
+        return _receipt(notifier.send(subject, body, html))
+    except DeliveryUnknown:
+        logging.error("邮件受理结果未知，暂停此事件的自动重试")
+        return Delivery("unknown")
     except NotifyError as exc:
-        logging.error("邮件发送失败：%s", exc)
-        if store is not None and decision.alert_id:
-            store.meta_set(
-                f"alert:last_error:{decision.alert_id}",
-                f"{datetime.now().astimezone():%Y-%m-%dT%H:%M:%S} {exc}",
-            )
+        logging.error("邮件未受理 %s", type(exc).__name__)
+        return Delivery("failed", type(exc).__name__)
 
 
 def emit_alerts(
@@ -246,13 +270,14 @@ def emit_alerts(
     hours_left: float | None = None,
     context: dict[str, Any] | None = None,
     store=None,
-) -> None:
+) -> dict:
     """把策略决策落到本地日志，并按需发邮件 / webhook。
 
     输出约定：需要人看见的行以 ``ALERT`` / ``DEFER`` 开头，字段固定；
     被去重或静默丢弃的只在 DEBUG 日志里留痕，避免刷屏。
     """
     notifier = notifier or EmailNotifier(cfg)
+    receipts = {}
     for decision in decisions:
         if decision.status == "sent":
             print("\n⚠ " + decision.message())
@@ -262,11 +287,25 @@ def emit_alerts(
                 decision.alert_id, decision.kind, decision.level, decision.room_code,
                 decision.amount, decision.reason,
             )
-            push(cfg, decision.message())
-            if reading is not None:
-                deliver_email(cfg, decision, notifier, reading, rate=rate,
-                              days_left=days_left, hours_left=hours_left,
-                              context=context, store=store)
+            for channel in ("webhook", "email"):
+                event_id = decision.alert_id
+                if store and event_id and not store.begin_delivery(event_id, channel):
+                    continue
+                try:
+                    if channel == "webhook":
+                        result = push(cfg, decision.message())
+                    elif reading is not None:
+                        result = deliver_email(cfg, decision, notifier, reading, rate=rate,
+                                               days_left=days_left, hours_left=hours_left,
+                                               context=context, store=store)
+                    else:
+                        result = Delivery("skipped")
+                except Exception as exc:
+                    logging.error("通知结果未知 channel=%s error=%s", channel, type(exc).__name__)
+                    result = Delivery("unknown", type(exc).__name__)
+                receipts[(event_id, channel)] = result
+                if store and event_id:
+                    store.finish_delivery(event_id, channel, result)
         elif decision.status == "deferred":
             print(decision.line())
         elif decision.status == "cancelled":
@@ -276,6 +315,7 @@ def emit_alerts(
             )
         else:
             logging.debug("%s", decision.line())
+    return receipts
 
 
 def notify_auth_failure(
@@ -302,28 +342,32 @@ def notify_auth_failure(
 
     ready, why = notifier.readiness()
     email_sent = False
+    email_label = "邮件"
     if ready:
         subject, body, html = render_auth_failure(exc, cfg, when=now)
         try:
-            notifier.send(subject, body, html)
-            email_sent = True
+            receipt = _receipt(notifier.send(subject, body, html))
+            email_sent = receipt.state in ("accepted", "partial")
+            if receipt.state == "partial":
+                email_label = "邮件部分受理"
+                logging.warning("失效提醒仅部分受理")
+            elif not email_sent:
+                why = "邮件无成功回执"
         except NotifyError as send_exc:
-            logging.error("Token 失效提醒邮件发送失败：%s", send_exc)
+            logging.error("Token 失效提醒邮件发送失败：%s", type(send_exc).__name__)
+            why = "邮件无成功回执"
     else:
         logging.warning("Token 失效提醒邮件未发送：%s", why)
 
-    webhook = bool(cfg["alert"].get("webhook"))
-    if webhook:
-        push(
-            cfg,
-            "【德智用电】Token 已失效，余额监控暂停。\n"
-            f"{exc}\n请重新抓包，并通过 DEZHI_TOKEN 更新容器。",
-        )
-
+    result = push(cfg, "【德智用电】Token 已失效，余额监控暂停。请更新 DEZHI_TOKEN。")
+    webhook = result.state == "accepted"
+    svc.store.meta_set("alert:auth_failure:last_attempt", int(now.timestamp()), now=now)
+    if not webhook and result.state != "skipped":
+        why += "，Webhook 无成功回执"
     if email_sent or webhook:
         svc.store.meta_set(AUTH_FAILURE_KEY, int(now.timestamp()), now=now)
         channels = " + ".join(
-            name for name, ok in (("邮件", email_sent), ("webhook", webhook)) if ok
+            name for name, ok in ((email_label, email_sent), ("webhook", webhook)) if ok
         )
         return f"已发送 Token 失效提醒（{channels}），请重新抓包后更新 token"
     return f"Token 失效提醒未发送：{why}"
@@ -350,6 +394,7 @@ def check_reading(
         rate = hourly_rate(
             svc.store,
             room_code,
+            now=reading.fetched_at,
             window_minutes=int(spike_cfg.get("window_minutes", 60)),
             min_gap_minutes=float(spike_cfg.get("min_gap_minutes", 20)),
             max_gap_minutes=float(spike_cfg.get("max_gap_minutes", 90)),
@@ -365,11 +410,8 @@ def runtime_for(
 ) -> tuple[float | None, float | None]:
     """按最近 days 天日均消费估算可用时长，返回 ``(天数, 小时数)``。"""
     room_code = reading.room.room_code if reading.room else ""
-    if not room_code or reading.amount is None:
-        return None, None
-    burn = svc.store.daily_burn(room_code, days=days, now=reading.fetched_at)
-    if not burn or burn <= 0:
-        return None, None
+    usage = summary_mod.runtime_window(svc.store, room_code, days, reading.fetched_at, cfg=svc.cfg)
+    burn = summary_mod.runtime_daily_average(usage)
     return summary_mod.estimate_runtime(reading.amount, burn)
 
 
@@ -377,16 +419,7 @@ def unify_runtime_caliber(
     context: dict | None,
     fallback: tuple[float | None, float | None],
 ) -> tuple[float | None, float | None]:
-    """同一轮告警里统一「预计可用」口径（docs/14 §P1-3）。
-
-    ``repeat_context()`` 的 ``days_left/hours_left`` 与同一封邮件的日均同源
-    （都来自 ``window_usage``），而 ``runtime_for()`` 走 ``daily_burn`` 净额斜率
-    （口径 A）。同一轮里两套口径会让读者反推出矛盾的可用时长 ——
-    实测 126h 覆盖、真实 4.00 元/天、余额 20 元时，日均行 3.00 × 5.0 天 = 15.0 ≠ 20.0。
-
-    优先用 ``context``（与日均同源）；``context`` 缺失或给不出数时保留旧口径，
-    不得让邮件完全没有「预计可用」。
-    """
+    """优先使用与重复提醒同源的预计可用时长。"""
     if context:
         days = context.get("days_left")
         hours = context.get("hours_left")
@@ -448,6 +481,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
           f"静默{'不生效' if repeat.get('ignore_quiet_hours', True) else '生效'}")
     try:
         lv = levels_mod.load_level_config(alert_cfg)
+        print("有效余额模式  : " + ("四级预警，停用普通和高频余额策略" if lv.enabled else "传统余额策略"))
         print(f"levels       : {'on' if lv.enabled else 'off'} "
               f"1级≤{lv.threshold_of(1)} 2级≤{lv.threshold_of(2)} "
               f"3级≤{lv.threshold_of(3)} 4级≤{lv.threshold_of(4)} 元；"
@@ -468,10 +502,13 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         weekday = weekdays[raw_weekday] if 0 <= raw_weekday <= 6 else "-"
     except (TypeError, ValueError):
         weekday = "-"
+    print(f"业务时区      : {stats_cfg.get('timezone', 'Asia/Shanghai')}，下次汇总 {summary_mod.next_summary_wake(cfg, datetime.now().astimezone())}")
+    if spike.get("enabled") and float(watch_cfg.get("interval_minutes", 30)) < float(spike.get("min_gap_minutes", 20)):
+        print("高耗提示      : 计划采样间隔短于高耗判定最小间隔，相邻读数可能无法判定")
     print(f"daily        : {'on' if daily.get('enabled') else 'off'} "
-          f"{daily.get('at') or '-'}（到点后每次轮询都发）")
+          f"{daily.get('at') or '-'}（按自然日去重）")
     print(f"weekly       : {'on' if weekly.get('enabled') else 'off'} "
-          f"周{weekday} {weekly.get('at') or '-'}（到点后每次轮询都发）")
+          f"周{weekday} {weekly.get('at') or '-'}（按 ISO 周去重）")
     rt = runtime_mod.settings(cfg)
     print(f"runtime      : mode={rt['mode']} recent={rt['recent_hours']:.0f}h "
           f"history={rt['history_days']:.0f}d k={rt['shrink_k']:.0f} "
@@ -514,6 +551,39 @@ def cmd_rooms(args: argparse.Namespace) -> int:
     return 0
 
 
+def process_saved_reading(svc, cfg, policy, reading, notifier):
+    """balance 和 watch 共用的已入库读数处理。恢复事件只补未获受理的渠道。"""
+    decisions, rate = check_reading(svc, cfg, policy, reading)
+    code = reading.room.room_code if reading.room else None
+    if code and reading.amount is not None and not any(d.kind == levels_mod.KIND_RECOVERED for d in decisions):
+        levels = policy.levels
+        valid = (levels.enabled and levels.recovery_enabled and reading.amount >= levels.recovery_threshold
+                 and levels.hit(reading.amount) is None)
+        event_id = svc.store.recovery_event(
+            code, reading.fetched_at, valid=valid,
+            retry=levels.ignore_quiet_hours or not policy.in_quiet_hours(reading.fetched_at),
+        )
+        if event_id:
+            decisions.append(AlertDecision(
+                "sent", "recovery_retry", amount=reading.amount, level=0, kind=levels_mod.KIND_RECOVERED,
+                room_code=code, room_name=reading.room.name or "", at=reading.fetched_at,
+                threshold=float(levels.recovery_threshold), alert_id=event_id, email=True,
+            ))
+    context = None
+    fallback = None, None
+    try:
+        if any(d.kind == KIND_REPEAT and d.notify for d in decisions):
+            context = summary_mod.repeat_context(svc.store, reading, unit_price=reading.unit_price, cfg=cfg)
+        if any(d.kind == KIND_CRITICAL and d.email for d in decisions):
+            fallback = runtime_for(svc, reading)
+    except (ArithmeticError, ValueError, sqlite3.Error) as exc:
+        logging.warning("告警统计不可用，保留基础提醒 %s", type(exc).__name__)
+    days, hours = unify_runtime_caliber(context, fallback)
+    receipts = emit_alerts(cfg, decisions, notifier=notifier, reading=reading, rate=rate,
+                           days_left=days, hours_left=hours, context=context, store=svc.store)
+    return decisions, receipts
+
+
 def cmd_balance(args: argparse.Namespace) -> int:
     cfg = load_config(args.config)
     if args.threshold is not None:
@@ -529,31 +599,14 @@ def cmd_balance(args: argparse.Namespace) -> int:
     print(dump(out))
 
     policy = AlertPolicy(cfg, svc.store)
-    decisions, rate = check_reading(svc, cfg, policy, reading)
-    repeat_sent = any(d.kind == KIND_REPEAT and d.status == "sent" for d in decisions)
-    context = (
-        summary_mod.repeat_context(
-            svc.store, reading, unit_price=reading.unit_price, cfg=cfg,
-        )
-        if repeat_sent else None
-    )
-    days_left, hours_left = unify_runtime_caliber(
-        context, runtime_for(svc, reading),
-    )
-    emit_alerts(
-        cfg, decisions,
-        notifier=svc.notifier, reading=reading, rate=rate,
-        days_left=days_left, hours_left=hours_left, context=context,
-        store=svc.store,
-    )
+    process_saved_reading(svc, cfg, policy, reading, svc.notifier)
     return 0
 
 
 def cmd_report(args: argparse.Namespace) -> int:
     cfg = load_config(args.config)
     svc = DezhiService(cfg)
-    reading = svc.balance(room_code=args.room)
-    report = build_report(svc.client, cfg, svc.store, reading, days=args.days)
+    report = svc.report(room_code=args.room, days=args.days)
     if args.json:
         print(dump(report))
         return 0
@@ -570,16 +623,17 @@ def cmd_report(args: argparse.Namespace) -> int:
 
     print(f"房间          {((report.get('room') or {}).get('name') or '-')}"
           f"（{((report.get('room') or {}).get('room_code') or '-')}）")
-    print(f"当前余额      {report['balance']} 元")
+    print(f"当前余额      {money_text(report['balance'])} 元")
     spend = report.get("today_spend")
     if spend is not None:
         print(f"今日已花费    {spend} 元"
               f"（{report['today_kwh']} kWh × {report['unit_price']} 元/kWh）")
     else:
-        print("今日已花费    -（平台未返回今日用电量）")
+        reason = "平台未返回今日用电量" if report.get("today_kwh") is None else "电价不可用"
+        print(f"今日已花费    -（{reason}）")
     print(f"最近一小时    {rate_text}")
     burn = report.get("daily_burn")
-    burn_text = f"{float(burn):.2f}" if burn is not None else "-"
+    burn_text = money_text(burn) if burn is not None else "-"
     print(f"日均消耗      {burn_text} 元/天"
           f"（近 {report.get('window_days')} 天）")
     print(f"预计可用      {report.get('runtime_text') or '-'}")
@@ -602,13 +656,13 @@ def cmd_alerts(args: argparse.Namespace) -> int:
     if not rows:
         print("(无告警记录)")
         return 0
-    print(f"{'CREATED':20} {'KIND':18} {'STATUS':10} {'AMOUNT':8} REASON")
+    print(f"{'CREATED':20} {'KIND':18} {'STATUS':10} {'AMOUNT':8} REASON CHANNELS")
     print("-" * 88)
     for row in rows:
         print(
             f"{str(row.get('created_at') or '-'):20} {str(row.get('kind') or '-'):18} "
             f"{str(row.get('status') or '-'):10} {str(row.get('amount') or '-'):8} "
-            f"{row.get('reason') or '-'}"
+            f"{row.get('reason') or '-'} {svc.store.delivery_states(row['id'])}"
         )
     return 0
 
@@ -619,6 +673,12 @@ def cmd_maintenance(args: argparse.Namespace) -> int:
     result = svc.store.purge(days=args.days)
     print(dump({"db": str(svc.store.path), "days": args.days, "deleted": result}))
     return 0
+
+
+def _submit_manual(notifier, subject, body, html, **kwargs):
+    receipt = _receipt(notifier.send(subject, body, html, **kwargs))
+    if receipt.state != "accepted":
+        raise NotifyError(f"未获全部收件人受理（{receipt.state}）")
 
 
 def cmd_notify_test(args: argparse.Namespace) -> int:
@@ -641,7 +701,7 @@ def cmd_notify_test(args: argparse.Namespace) -> int:
         recipients=notifier.recipients,
     )
     try:
-        notifier.send(subject, body, html)
+        _submit_manual(notifier, subject, body, html)
     except NotifyError as exc:
         print(f"发送失败    : {exc}")
         return 1
@@ -680,11 +740,14 @@ def _notify_test_chart(cfg: dict[str, Any], notifier: EmailNotifier) -> int:
     )
     digest = build_digest(cfg, svc.store, reading, level=spec,
                           threshold=to_decimal(3.0), now=reading.fetched_at)
-    subject, body, html, images = render_level_alert(reading, cfg, decision, digest)
-    print(f"图表        : {len(images)} 张"
+    balance_chart = _mail_balance_chart(cfg, svc.store, reading)
+    subject, body, html, images = render_level_alert(
+        reading, cfg, decision, digest, balance_chart=balance_chart,
+    )
+    print(f"图表        : {len(images) + int(balance_chart is not None)} 张"
           + (f"（失败：{digest.get('chart_error')}）" if digest.get("chart_error") else ""))
     try:
-        notifier.send(subject, body, html, images=images)
+        _submit_manual(notifier, subject, body, html, images=images)
     except NotifyError as exc:
         print(f"发送失败    : {exc}")
         return 1
@@ -695,17 +758,18 @@ def _notify_test_chart(cfg: dict[str, Any], notifier: EmailNotifier) -> int:
 def cmd_summary(args: argparse.Namespace) -> int:
     cfg = load_config(args.config)
     svc = DezhiService(cfg)
-    report = svc.summary(args.kind)
+    last_reading = svc.balance()
+    report = summary_mod.build_summary(args.kind, svc.store, last_reading, cfg=cfg)
     if args.json:
         print(dump(report))
         return 0
 
-    last_reading = reading_for_summary(cfg, svc)
+    balance_chart = _mail_balance_chart(cfg, svc.store, last_reading)
     charts, chart_error = _summary_charts(cfg, svc.store, last_reading)
     if args.kind == "daily":
-        subject, body, html = render_daily_summary(report, charts=charts)
+        subject, body, html = render_daily_summary(report, charts=charts, balance_chart=balance_chart)
     else:
-        subject, body, html = render_weekly_summary(report, charts=charts)
+        subject, body, html = render_weekly_summary(report, charts=charts, balance_chart=balance_chart)
     print(f"主题        : {subject}")
     print(body)
     if not args.send:
@@ -717,44 +781,20 @@ def cmd_summary(args: argparse.Namespace) -> int:
     if not ready:
         print(f"未发送      : {why}")
         return 2
+    chart_count = len(charts) + int(balance_chart is not None)
+    if chart_count:
+        print(f"图表        : {chart_count} 张")
     if chart_error:
-        print(f"图表        : 未生成（{chart_error}）")
-    elif charts:
-        print(f"图表        : {len(charts)} 张")
-    else:
+        print(f"详细图表未生成 : {chart_error}")
+    elif not chart_count:
         print("图表        : 历史数据不足，邮件不含趋势图")
     try:
-        notifier.send(subject, body, html, images=[c.as_tuple() for c in charts])
+        _submit_manual(notifier, subject, body, html, images=[c.as_tuple() for c in charts])
     except NotifyError as exc:
         print(f"发送失败    : {exc}")
         return 1
     print("\n已发送      : 手动发送不写入自动调度去重键")
     return 0
-
-
-def reading_for_summary(cfg: dict[str, Any], svc: DezhiService):
-    """取库里最后一条读数构造 BalanceReading，供手动汇总生成图表。
-
-    ``svc.summary()`` 内部已经查过一次余额，但返回值只有统计字典；
-    图表需要「读数时刻 + 电价 + 房间」，这里按同一房间回读一次，失败返回 None
-    （调用方拿不到读数时就不出图，邮件正文照发）。
-    """
-    room_code = cfg.get("room", {}).get("code") or ""
-    row = svc.store.last(room_code) if room_code else None
-    if not row:
-        return None
-    amount = to_decimal(row.get("amount"))
-    room = Room(
-        room_code=row.get("room_code") or room_code,
-        name=row.get("room_name") or cfg.get("room", {}).get("name"),
-        device_id=cfg.get("room", {}).get("device_id"),
-    )
-    return BalanceReading(
-        amount=amount,
-        room=room,
-        fetched_at=parse_ts(row.get("fetched_at")) or datetime.now().astimezone(),
-        unit_price=to_decimal(cfg.get("stats", {}).get("unit_price")),
-    )
 
 
 def cmd_probe(args: argparse.Namespace) -> int:
@@ -799,13 +839,30 @@ def cmd_probe(args: argparse.Namespace) -> int:
     return 0
 
 
-def _summary_charts(cfg: dict[str, Any], store, reading, *, days: int = 7):
-    """为日报 / 周报生成图表；任何失败都降级为「无图」，绝不阻断汇总发送。
+def _mail_balance_chart(cfg: dict[str, Any], store, reading):
+    """从最近 24 小时的房间读数生成邮件小图，取数或绘图失败时跳过。"""
+    if store is None or reading is None or reading.room is None or not reading.room.room_code:
+        return None
+    settings = ((cfg or {}).get("stats", {}) or {}).get("charts", {}) or {}
+    if not settings.get("enabled", True):
+        return None
+    try:
+        from dezhi.charts import build_compact_balance_chart
+        from dezhi.stats import timezone_of
 
-    复用 ``dezhi.charts``（与四级预警邮件同一套 PNG + CID 能力），
-    不重复造绘图逻辑；matplotlib 缺失或字体不可用时返回空列表，
-    模板会渲染「暂无足够数据」而不是一张空白图。
-    """
+        end = reading.fetched_at
+        tz = timezone_of(cfg)
+        history = store.readings_between(reading.room.room_code, end - timedelta(hours=24), end)
+        points = [(row["_ts"].astimezone(tz), row_amount(row)) for row in history if row.get("_ts")]
+        points.append((end.astimezone(tz).replace(microsecond=0), reading.amount))
+        return build_compact_balance_chart(points, max_gap_minutes=summary_mod.runtime_max_gap_minutes(cfg))
+    except Exception as exc:  # noqa: BLE001 - 图表是可选内容
+        logging.warning("邮件余额小图未生成（%s）", type(exc).__name__)
+        return None
+
+
+def _summary_charts(cfg: dict[str, Any], store, reading, *, days: int = 7):
+    """为日报 / 周报生成详细趋势 PNG；失败时继续发送汇总。"""
     room_code = reading.room.room_code if (reading and reading.room) else ""
     if not room_code:
         return [], None
@@ -830,13 +887,13 @@ def _summary_charts(cfg: dict[str, Any], store, reading, *, days: int = 7):
         )
         return charts, None
     except Exception as exc:  # noqa: BLE001 - 图表只是增强，不能拖垮汇总
-        logging.warning("汇总图表生成失败，降级为无图：%s", exc)
+        logging.warning("汇总详细图表未生成：%s", exc)
         return [], f"{type(exc).__name__}: {exc}"
 
 
 def _maybe_summaries(svc: DezhiService, cfg: dict[str, Any], reading) -> None:
-    """到点发送日报 / 周报，按天 / ISO 周去重。"""
-    now = reading.fetched_at
+    """到点认领构建任务，只有确认未提交或未受理时才允许重试。"""
+    now = summary_mod.business_time(cfg, reading.fetched_at)
     due = summary_mod.due_summaries(cfg, now, svc.store)
     if not due:
         return
@@ -846,33 +903,91 @@ def _maybe_summaries(svc: DezhiService, cfg: dict[str, Any], reading) -> None:
         logging.warning("汇总未发送（%s）：%s", "/".join(due), why)
         return
     for kind in due:
+        ticket = svc.store.start_summary(*summary_mod._dedup_value(kind, now), now)
+        if ticket is None:
+            logging.info("汇总本周期已有占位，跳过 kind=%s at=%s", kind, now.isoformat())
+            continue
         try:
             report = summary_mod.build_summary(
-                kind, svc.store, reading, unit_price=reading.unit_price, now=now
+                kind, svc.store, reading, unit_price=reading.unit_price, now=now, cfg=cfg,
             )
+            balance_chart = _mail_balance_chart(cfg, svc.store, reading)
             charts, _chart_error = _summary_charts(cfg, svc.store, reading)
             if kind == "daily":
-                subject, body, html = render_daily_summary(report, charts=charts)
+                subject, body, html = render_daily_summary(report, charts=charts, balance_chart=balance_chart)
             else:
-                subject, body, html = render_weekly_summary(report, charts=charts)
-            notifier.send(subject, body, html, images=[c.as_tuple() for c in charts])
-            summary_mod.mark_sent(kind, svc.store, now)
-            logging.info("汇总已发送 kind=%s at=%s charts=%d", kind, report.get("at"), len(charts))
+                subject, body, html = render_weekly_summary(report, charts=charts, balance_chart=balance_chart)
+            images = [c.as_tuple() for c in charts]
+        except Exception as exc:
+            svc.store.advance_summary(ticket, "build_failed", now, type(exc).__name__)
+            logging.warning("%s 汇总构建失败，下轮重试 %s", kind, type(exc).__name__)
+            continue
+        if not svc.store.advance_summary(ticket, "submitting", now):
+            continue  # 构建耗时过长，租约已被其他进程接管
+        try:
+            if isinstance(notifier, EmailNotifier):
+                notifier.message_id = ticket[2]
+            receipt = _receipt(notifier.send(subject, body, html, images=images))
+        except DeliveryUnknown:
+            receipt = Delivery("unknown")
         except NotifyError as exc:
-            logging.warning("%s 汇总发送失败：%s", kind, exc)
+            receipt = Delivery("failed", type(exc).__name__)
+        except Exception as exc:
+            receipt = Delivery("unknown", type(exc).__name__)
+        finally:
+            if isinstance(notifier, EmailNotifier):
+                notifier.message_id = None
+        svc.store.advance_summary(ticket, receipt.state, now, receipt.result)
+        level = logging.INFO if receipt.state == "accepted" else logging.WARNING
+        logging.log(level, "%s 汇总投递状态 %s message_id=%s", kind, receipt.state, ticket[2])
 
 
-def _last_known_amount(store, room_code: str) -> float | None:
+def _last_known_amount(store, room_code: str) -> Decimal | None:
     """库里最后一条读数的余额；查询失败时用它决定下一轮轮询间隔。"""
     if not room_code:
         return None
-    row = store.last(room_code)
-    if not row:
-        return None
     try:
-        return float(row.get("amount"))
-    except (TypeError, ValueError):
+        row = store.last(room_code)
+        return row_amount(row) if row else None
+    except sqlite3.Error:
         return None
+
+
+def _health_notice(cfg, notifier, text):
+    logging.warning("%s", text)
+    result = push(cfg, text)
+    accepted = result.state == "accepted"
+    if notifier.readiness()[0]:
+        try:
+            receipt = _receipt(notifier.send("【德智用电】采集状态变化", text, None))
+            accepted |= receipt.state in ("accepted", "partial")
+        except NotifyError:
+            logging.error("采集状态邮件未确认")
+    return accepted
+
+
+def cmd_health(args):
+    """外部监督进程可独立调用，既不访问网关也不初始化数据库。"""
+    cfg = load_config(args.config)
+    try:
+        store = ReadingStore(cfg["storage"]["sqlite"], readonly=True)
+        last = parse_ts(store.meta_get("watch:last_success"))
+        period = float(store.meta_get("watch:interval_seconds") or 1800)
+        report = store.meta_get("watch:failure") or ""
+    except (OSError, sqlite3.Error, ValueError) as exc:
+        print(f"采集健康检查失败 {type(exc).__name__}")
+        return 1
+    age = (datetime.now().astimezone() - last).total_seconds() if last else None
+    print(f"上次采集 {last or '未知'} 连续失败 {report or '0'}")
+    return int(age is None or not 0 <= age <= max(60, 2 * period) or bool(report))
+
+
+def _sleep_seconds(cfg, started, elapsed, interval, floor):
+    wake = summary_mod.next_summary_wake(cfg, started)
+    remaining = interval - elapsed
+    if wake:
+        remaining = min(remaining, (wake - started).total_seconds() - elapsed)
+    return max(0.0, remaining, floor - elapsed)
 
 
 def cmd_watch(args: argparse.Namespace) -> int:
@@ -888,7 +1003,19 @@ def cmd_watch(args: argparse.Namespace) -> int:
     if args.repeat_threshold is not None:
         cfg["alert"].setdefault("repeat", {})["threshold"] = args.repeat_threshold
 
-    svc = DezhiService(cfg)
+    startup_failures = 0
+    startup_notified = False
+    while True:
+        try:
+            svc = DezhiService(cfg)
+            break
+        except (sqlite3.Error, OSError) as exc:
+            startup_failures += 1
+            name = getattr(exc, "sqlite_errorname", type(exc).__name__)
+            logging.error("采集存储暂不可用 %s", name)
+            if startup_failures >= 2 and not startup_notified:
+                startup_notified = _health_notice(cfg, EmailNotifier(cfg), f"采集初始化连续失败，错误 {name}")
+            time.sleep(30)
     policy = AlertPolicy(cfg, svc.store)
     notifier = svc.notifier
     watch_cfg = cfg.get("watch", {}) or {}
@@ -927,58 +1054,65 @@ def cmd_watch(args: argparse.Namespace) -> int:
     )
     ready, why = notifier.readiness()
     print(f"邮件通道：{'就绪' if ready else '未就绪 - ' + why}  {notifier.mask()}")
+    failed = startup_failures
+    notified = startup_notified
+    cached_amount = None
     while True:
         reading = None
+        started = datetime.now().astimezone()
+        tick = time.monotonic()
+        error = None
         try:
             reading = svc.balance(room_code=args.room)
-            clear_auth_failure_flag(svc.store)
-            print(f"[{reading.fetched_at:%H:%M:%S}] {reading.amount} {reading.unit} "
+            cached_amount = reading.amount
+            print(f"[{reading.fetched_at:%H:%M:%S}] {money_text(reading.amount)} {reading.unit} "
                   f"status={reading.status} via {reading.endpoint}")
-            decisions, rate = check_reading(svc, cfg, policy, reading)
-            repeat_sent = any(
-                d.kind == KIND_REPEAT and d.status == "sent" for d in decisions
-            )
-            context = (
-                summary_mod.repeat_context(
-                    svc.store, reading, unit_price=reading.unit_price, cfg=cfg,
-                )
-                if repeat_sent else None
-            )
-            days_left, hours_left = unify_runtime_caliber(
-                context, runtime_for(svc, reading),
-            )
-            emit_alerts(
-                cfg, decisions, notifier=notifier, reading=reading, rate=rate,
-                days_left=days_left, hours_left=hours_left, context=context,
-                store=svc.store,
-            )
+            process_saved_reading(svc, cfg, policy, reading, notifier)
+            clear_auth_failure_flag(svc.store)
             _maybe_summaries(svc, cfg, reading)
         except AuthError as exc:
-            print(f"token 失效：{exc}")
-            print(notify_auth_failure(svc, cfg, notifier, exc))
-        except DezhiError as exc:
-            print(f"查询失败：{exc}")
+            error = "AuthError"
+            print("token 失效")
+            try:
+                print(notify_auth_failure(svc, cfg, notifier, exc))
+            except sqlite3.Error:
+                logging.warning("无法记录鉴权提醒状态")
+        except sqlite3.Error as exc:
+            error = getattr(exc, "sqlite_errorname", type(exc).__name__)
+            logging.error("数据库故障 %s，%s，本轮不重放", error,
+                          "读数已保存，后续处理未完成" if reading else "未确认读数持久化")
+        except (DezhiError, ArithmeticError) as exc:
+            error = type(exc).__name__
+            logging.warning("查询或处理失败 %s", error)
         except KeyboardInterrupt:
             print("停止")
             return 0
 
-        interval = normal
-        # 查询失败时 reading 为 None：沿用库里最后一条读数的余额判断快慢档，
-        # 不能因为一次网络抖动就退化成 normal（30 分钟），那会把断档直接翻倍。
-        amount = reading.amount if reading is not None else _last_known_amount(
-            svc.store, room_code
-        )
-        if amount is not None and float(amount) <= repeat_threshold:
-            interval = low
-        now = reading.fetched_at if reading is not None else datetime.now().astimezone()
-        wake = summary_mod.next_summary_wake(cfg, now)
-        delay = float(interval)
-        if wake is not None:
-            delay = min(delay, max(1.0, (wake - now).total_seconds()))
+        if error:
+            failed += 1
+            if error != "AuthError" and not notified and (failed >= 2 or error in {"SQLITE_FULL", "SQLITE_CORRUPT", "SQLITE_NOTADB"}):
+                notified = _health_notice(cfg, notifier, f"监控连续失败 {failed} 轮，最近错误 {error}，请核对最后采样时间")
+        else:
+            if notified:
+                _health_notice(cfg, notifier, "电费监控已恢复采集")
+            failed, notified = 0, False
+        if cached_amount is None and not (error or "").startswith("SQLITE_"):
+            cached_amount = _last_known_amount(svc.store, room_code)
+        interval = low if cached_amount is not None and float(cached_amount) <= repeat_threshold else normal
+        if not (error or "").startswith("SQLITE_"):
+            try:
+                if reading:
+                    svc.store.meta_set("watch:last_success", reading.fetched_at.isoformat())
+                svc.store.meta_set("watch:interval_seconds", interval)
+                svc.store.meta_set("watch:failure", f"{failed} {error}" if error else None)
+            except sqlite3.Error:
+                logging.warning("无法更新采集健康状态")
+        delay = _sleep_seconds(cfg, started, time.monotonic() - tick, interval, floor)
+        if error in {"SQLITE_BUSY", "SQLITE_LOCKED"}:
+            delay += random.uniform(0.1, 0.5)
         time.sleep(delay)
 
 
-# ----------------------------------------------------------------------- main
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="dezhi", description="德智用电余额查询工具")
     p.add_argument("-c", "--config", default=None, help="配置文件路径，默认 ./config.yaml")
@@ -1020,15 +1154,19 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--room", help="只看某个房间")
     sp.add_argument("--limit", type=int, default=20)
     sp.add_argument("--status", choices=["sent", "deferred", "cancelled"])
-    sp.add_argument("--kind", choices=["balance_low", "balance_critical",
-                                       "balance_repeat", "hourly_spike"])
+    sp.add_argument("--kind", choices=["balance_low", KIND_CRITICAL, KIND_REPEAT, KIND_SPIKE,
+                                       levels_mod.KIND_RECOVERED, *(s.kind for s in levels_mod.LEVEL_SPECS)])
     sp.set_defaults(func=cmd_alerts)
 
     sp = sub.add_parser("summary", help="生成或发送日报 / 周报")
     sp.add_argument("kind", choices=["daily", "weekly"])
-    sp.add_argument("--json", action="store_true", help="输出原始 JSON")
-    sp.add_argument("--send", action="store_true", help="实际发送邮件")
+    output = sp.add_mutually_exclusive_group()
+    output.add_argument("--json", action="store_true", help="输出原始 JSON")
+    output.add_argument("--send", action="store_true", help="实际发送邮件")
     sp.set_defaults(func=cmd_summary)
+
+    sp = sub.add_parser("health", help="只读检查采集心跳与最近故障")
+    sp.set_defaults(func=cmd_health)
 
     sp = sub.add_parser("maintenance", help="清理历史数据（默认保留 90 天）")
     sp.add_argument("--days", type=int, default=90, help="保留天数，默认 90")

@@ -79,8 +79,8 @@ def test_html_contains_all_sections():
     for text in ("当前电费余额", "当前预警阈值", "预计剩余可用",
                  "余额变化", "今日用电情况", "消费分析", "低余额提醒"):
         assert text in html, text
-    assert "2.36" in html and "-0.60 元" in html
-    assert "2.35 kWh" in html and "1.41 元" in html
+    assert "2.36" in html and "-0.60&nbsp;元" in html
+    assert "2.35&nbsp;kWh" in html and "1.41&nbsp;元" in html
     assert "近 7 天平均日消费" in html
     assert "实际可用时间会随用电量变化" in html
     assert images == []

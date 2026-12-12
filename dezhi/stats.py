@@ -17,37 +17,33 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import logging
 from dataclasses import dataclass
 from datetime import date, datetime, time as dtime, timedelta, tzinfo
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal
 from typing import Any
-from zoneinfo import ZoneInfo
 
 from .balance import to_decimal
+from .models import Room, row_amount, cents
 from .store import ReadingStore, parse_ts
-from .summary import estimate_runtime, format_runtime
+from .summary import (
+    RUNTIME_MAX_GAP_MINUTES, business_time, daily_average, estimate_runtime, format_runtime,
+    runtime_daily_average, runtime_window, window,
+)
 
 log = logging.getLogger("dezhi.stats")
 
 UNIT_PRICE_KEY = "unit_price"
 
-# 单日统计允许的最大相邻读数间隔：超过就视为采集断档，当天不计入「充分」。
-DEFAULT_MAX_GAP_MINUTES = 180.0
-# 历史完整日要求的最低覆盖率（24h × 75% = 18h）
-DAY_COVERAGE_RATIO = 0.75
-# 今日参与日均计算的最低已过时长：不足 8 小时会明显低估日均
+# 今日至少经过 8 小时才参与日均，避免用很短的时段代表全天的用电。
 TODAY_MIN_HOURS_FOR_AVG = 8.0
 
 
 def timezone_of(cfg: dict[str, Any] | None) -> tzinfo:
-    """``stats.timezone`` -> tzinfo；非法值退回本机时区，不让统计直接崩掉。"""
-    name = str(((cfg or {}).get("stats", {}) or {}).get("timezone") or "Asia/Shanghai")
-    try:
-        return ZoneInfo(name)
-    except Exception:  # noqa: BLE001 - 时区库缺失时退化为本机时区
-        log.warning("stats.timezone=%r 不可用，退回本机时区", name)
-        return datetime.now().astimezone().tzinfo or ZoneInfo("UTC")
+    """和调度、小时画像采用相同的缺省业务时区。"""
+    return business_time(cfg, datetime.now().astimezone()).tzinfo
 
 
 @dataclass(frozen=True)
@@ -60,6 +56,7 @@ class HourlyRate:
     status: str                   # ok | insufficient_data | too_close | stale | recharge
     prev_at: datetime | None = None
     at: datetime | None = None
+    exact_rate: Decimal | None = None
 
     @property
     def usable(self) -> bool:
@@ -69,6 +66,7 @@ class HourlyRate:
         return {
             "rate": str(self.rate) if self.rate is not None else None,
             "delta": str(self.delta) if self.delta is not None else None,
+            "exact_rate": str(self.exact_rate) if self.exact_rate is not None else None,
             "gap_minutes": round(self.gap_minutes, 1) if self.gap_minutes is not None else None,
             "status": self.status,
             "prev_at": self.prev_at.isoformat(timespec="seconds") if self.prev_at else None,
@@ -76,9 +74,11 @@ class HourlyRate:
         }
 
 
-def room_params(cfg: dict[str, Any]) -> dict[str, Any]:
+def room_params(cfg: dict[str, Any], resolved: Room | None = None) -> dict[str, Any]:
     """按配置拼 roomId / roomType，供需要房间上下文的接口使用。"""
     room = cfg.get("room", {})
+    if resolved and resolved.room_id and resolved.room_type:
+        room = {"id": resolved.room_id, "type": resolved.room_type}
     params_cfg = cfg.get("params", {})
     params: dict[str, Any] = {}
     if room.get("id"):
@@ -94,6 +94,7 @@ def fetch_unit_price(
     store: ReadingStore,
     *,
     now: datetime | None = None,
+    room: Room | None = None,
 ) -> Decimal | None:
     """电价（元/kWh）：优先取 ``stats.unit_price`` 固定值，否则带缓存调用接口。
 
@@ -104,28 +105,33 @@ def fetch_unit_price(
     fixed = cfg.get("stats", {}).get("unit_price")
     if fixed not in (None, ""):
         price = to_decimal(fixed)
-        if price is not None:
-            return price.quantize(Decimal("0.0001"))
-
-    ttl_hours = float(cfg.get("stats", {}).get("unit_price_ttl_hours", 24) or 24)
-    cached = store.meta_get(UNIT_PRICE_KEY)
-    updated = store.meta_updated_at(UNIT_PRICE_KEY)
-    if cached and updated and (moment - updated) <= timedelta(hours=ttl_hours):
+        if price is None or price < 0:
+            log.warning("配置电价无效，今日花费不可用")
+            return None
+        return price.quantize(Decimal("0.0001"))
+    params = room_params(cfg, room)
+    scope = [cfg.get("gateway", {}).get("base_url"), cfg["endpoints"].get("unit_price"),
+             params, room.room_code if room else cfg.get("room", {}).get("code")]
+    key = UNIT_PRICE_KEY + ":" + hashlib.sha256(json.dumps(scope, sort_keys=True).encode()).hexdigest()
+    ttl_hours = float(cfg.get("stats", {}).get("unit_price_ttl_hours", 24))
+    cached = store.meta_get(key)
+    updated = store.meta_updated_at(key)
+    if cached and updated and timedelta() <= moment - updated < timedelta(hours=ttl_hours):
         price = to_decimal(cached)
-        if price is not None:
+        if price is not None and price >= 0:
             return price
-
     path = cfg["endpoints"].get("unit_price")
     if not path:
         return None
     try:
-        data = client.get(path, params=room_params(cfg))
+        data = client.get(path, params=params)
     except Exception as exc:  # noqa: BLE001 - 电价取不到不应中断查询
-        log.warning("取电价失败：%s", exc)
+        log.warning("取电价失败 %s", type(exc).__name__)
         return None
     price = to_decimal(data)
-    if price is not None:
-        store.meta_set(UNIT_PRICE_KEY, price, now=moment)
+    if price is None or price < 0:
+        return None
+    store.meta_set(key, price, now=moment)
     return price
 
 
@@ -134,12 +140,13 @@ def fetch_trend(
     cfg: dict[str, Any],
     *,
     granularity: str = "MONTH",
+    room: Room | None = None,
 ) -> list[dict[str, Any]]:
     """拉平台趋势，返回 [{label, kwh, fee}]，按时间正序。"""
     path = cfg["endpoints"].get("trend")
     if not path:
         return []
-    params = dict(room_params(cfg))
+    params = room_params(cfg, room)
     params[cfg["params"].get("time_granularity", "timeGranularity")] = granularity
     data = client.get(path, params=params)
     if not isinstance(data, dict):
@@ -175,13 +182,14 @@ def hourly_rate(
     window_minutes: int = 60,
     min_gap_minutes: float = 20,
     max_gap_minutes: float = 90,
+    now: datetime | None = None,
 ) -> HourlyRate:
     """用最近两条读数估算「最近一小时」的费用速率。
 
     之所以按速率而不是绝对差额：巡检间隔会有抖动（±几分钟），
     用 delta / 实际间隔小时数 换算成元/小时，才能和阈值直接比较。
     """
-    rows = store.history(room_code, limit=2)
+    rows = store.history(room_code, limit=2, through=now)
     if len(rows) < 2:
         return HourlyRate(None, None, None, "insufficient_data")
     curr, prev = rows[0], rows[1]
@@ -195,16 +203,16 @@ def hourly_rate(
     if gap_minutes > max_gap_minutes:
         return HourlyRate(None, None, gap_minutes, "stale", t_prev, t_curr)
 
-    try:
-        delta = Decimal(str(prev["amount"])) - Decimal(str(curr["amount"]))
-    except (TypeError, InvalidOperation, ArithmeticError):
+    before, after = row_amount(prev), row_amount(curr)
+    if before is None or after is None or gap_minutes <= 0:
         return HourlyRate(None, None, gap_minutes, "insufficient_data", t_prev, t_curr)
+    delta = before - after
     if delta <= 0:
         # 余额上升 = 充值，或抄表还没刷新；不当作「负消耗」
         return HourlyRate(None, delta, gap_minutes, "recharge", t_prev, t_curr)
 
-    rate = delta / (Decimal(str(gap_minutes)) / Decimal(60))
-    return HourlyRate(rate.quantize(Decimal("0.01")), delta, gap_minutes, "ok", t_prev, t_curr)
+    rate = delta * 3600 / Decimal(str((t_curr - t_prev).total_seconds()))
+    return HourlyRate(cents(rate), delta, gap_minutes, "ok", t_prev, t_curr, rate)
 
 
 @dataclass(frozen=True)
@@ -247,6 +255,7 @@ class DayUsage:
     is_today: bool
     counts_for_average: bool
     max_gap_minutes: float | None = None
+    coverage_seconds: int = 0
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -281,10 +290,10 @@ def balance_change(
     row = store.previous(room_code, moment)
     if not row:
         return BalanceChange(None, current, None, None, "no_history")
-    previous = to_decimal(row.get("amount"))
+    previous = row_amount(row)
     if previous is None:
         return BalanceChange(None, current, None, None, "no_history")
-    delta = (current - previous).quantize(Decimal("0.01"))
+    delta = current - previous
     return BalanceChange(previous, current, delta, parse_ts(row.get("fetched_at")), "ok")
 
 
@@ -296,16 +305,15 @@ def daily_series(
     now: datetime,
     unit_price: Decimal | None = None,
     tz: tzinfo | None = None,
-    max_gap_minutes: float = DEFAULT_MAX_GAP_MINUTES,
+    max_gap_minutes: float = RUNTIME_MAX_GAP_MINUTES,
 ) -> list[DayUsage]:
     """最近 N 个自然日（含今天）的每日用电与电费。
 
-    口径与 :meth:`ReadingStore.window_usage` 一致：**只累加相邻读数的余额下降额**，
-    充值区间会被低估；单日覆盖率不足 75% 或存在 >3 小时断档时标 ``sufficient=False``，
-    不把「没采到」当成「零消耗」。
+    按日累计有效区间的消费和覆盖，排除断档和可见充值区间。
+    单日有效覆盖低于该窗口的 75% 时标记数据不足。
 
     今日窗口是 00:00 → now 的部分窗口，覆盖率按已过时长算；不足 8 小时的数据
-    仍会展示，但不参与日均（否则上午 10 点就把日均拉低一半）。
+    仍会展示，但不参与日均。
     """
     if days <= 0:
         raise ValueError("days 必须为正数")
@@ -321,33 +329,26 @@ def daily_series(
         if end <= start:
             continue
         window_hours = (end - start).total_seconds() / 3600.0
-        raw = store.window_usage(room_code, start, end)
-        spend = raw.get("spend")
-        samples = int(raw.get("samples") or 0)
-        coverage = float(raw.get("coverage_hours") or 0.0)
-        gap = raw.get("max_gap_minutes")
-        required = window_hours * DAY_COVERAGE_RATIO
-        sufficient = bool(
-            isinstance(spend, Decimal)
-            and samples >= 2
-            and coverage >= required
-            and (gap is None or float(gap) <= max_gap_minutes)
-        )
+        # 当天第一笔可由昨日末条与今日首条共同覆盖，仍需有效区间和覆盖率达标。
+        usage = window(store, room_code, start, end, min_samples=1,
+                       max_gap_minutes=max_gap_minutes, through=local_now)
+        spend = usage.spend if usage.sufficient else None
         is_today = day == today
-        counts = sufficient and (not is_today or window_hours >= TODAY_MIN_HOURS_FOR_AVG)
+        counts = usage.sufficient and (not is_today or window_hours >= TODAY_MIN_HOURS_FOR_AVG)
         kwh = None
-        if sufficient and spend is not None and unit_price and unit_price > 0:
+        if spend is not None and unit_price and unit_price > 0:
             kwh = (spend / unit_price).quantize(Decimal("0.01"))
         out.append(DayUsage(
             day=day,
-            spend=spend if sufficient else None,
+            spend=spend,
             kwh=kwh,
-            samples=samples,
-            coverage_hours=coverage,
-            sufficient=sufficient,
+            samples=usage.samples,
+            coverage_hours=usage.coverage_hours,
+            sufficient=usage.sufficient,
             is_today=is_today,
             counts_for_average=counts,
-            max_gap_minutes=round(float(gap), 1) if gap is not None else None,
+            max_gap_minutes=usage.max_gap_minutes,
+            coverage_seconds=usage.coverage_seconds,
         ))
     return out
 
@@ -361,8 +362,8 @@ def summarize_days(
     avg = None
     avg_kwh = None
     if used:
-        avg = (sum(d.spend for d in used) / len(used)).quantize(Decimal("0.01"))
-        if unit_price and unit_price > 0:
+        avg = daily_average(sum(d.spend for d in used), sum(d.coverage_seconds for d in used))
+        if avg is not None and unit_price and unit_price > 0:
             avg_kwh = (avg / unit_price).quantize(Decimal("0.01"))
     today = next((d for d in series if d.is_today), None)
     return {
@@ -390,7 +391,9 @@ def build_report(
     stats_cfg = cfg.get("stats", {})
     days = days or int(stats_cfg.get("trend_days", 7) or 7)
 
-    price = fetch_unit_price(client, cfg, store, now=moment)
+    price = reading.unit_price
+    if price is None:
+        price = fetch_unit_price(client, cfg, store, now=moment, room=reading.room)
     if price is not None and reading.unit_price is None:
         reading.unit_price = price
 
@@ -398,21 +401,21 @@ def build_report(
     rate = hourly_rate(
         store,
         room_code,
+        now=moment,
         window_minutes=int(spike_cfg.get("window_minutes", 60)),
         min_gap_minutes=float(spike_cfg.get("min_gap_minutes", 20)),
         max_gap_minutes=float(spike_cfg.get("max_gap_minutes", 90)),
     ) if room_code else HourlyRate(None, None, None, "insufficient_data")
 
-    burn = store.daily_burn(room_code, days=days, now=moment) if room_code else None
-    days_left, hours_left = (None, None)
-    if burn and burn > 0 and reading.amount is not None:
-        days_left, hours_left = estimate_runtime(reading.amount, burn)
+    runtime_usage = runtime_window(store, room_code, days, moment, cfg=cfg)
+    burn = runtime_daily_average(runtime_usage)
+    days_left, hours_left = estimate_runtime(reading.amount, burn)
 
     trend: list[dict[str, Any]] = []
     try:
-        trend = fetch_trend(client, cfg, granularity="MONTH")[-days:]
+        trend = fetch_trend(client, cfg, granularity="MONTH", room=reading.room)[-days:]
     except Exception as exc:  # noqa: BLE001 - 趋势失败不影响余额
-        log.warning("取趋势失败：%s", exc)
+        log.warning("取趋势失败 %s", type(exc).__name__)
 
     return {
         "room": reading.room.as_dict() if reading.room else None,
@@ -424,7 +427,7 @@ def build_report(
         "daily_burn": str(burn) if burn is not None else None,
         "days_left": days_left,
         "hours_left": hours_left,
-        "runtime_text": format_runtime(reading.amount, days_left, hours_left),
+        "runtime_text": format_runtime(reading.amount, days_left, hours_left, stale=runtime_usage.stale),
         "window_days": days,
         "trend": trend,
         "at": reading.fetched_at.isoformat(timespec="seconds"),

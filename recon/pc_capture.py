@@ -33,6 +33,8 @@ import sys
 import time
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
 PROXY_KEY = r"Software\Microsoft\Windows\CurrentVersion\Internet Settings"
 CAPTURE_FILE = Path("capture.jsonl")
 TOKEN_FILE = Path(".state/token.json")
@@ -216,16 +218,8 @@ def main(argv: list[str] | None = None) -> int:
     print(f"[ok] 抓到 {rec.get('path')}")
     print(f"[token] {token[:6]}...({len(token)}B)")
     if args.save_token:
-        TOKEN_FILE.parent.mkdir(parents=True, exist_ok=True)
-        TOKEN_FILE.write_text(
-            json.dumps({"token": token, "saved_at": int(time.time()), "source": "pc_capture"},
-                       ensure_ascii=False, indent=2),
-            encoding="utf-8",
-        )
-        try:
-            os.chmod(TOKEN_FILE, 0o600)
-        except OSError:
-            pass
+        from dezhi.auth import TokenStore
+        TokenStore(TOKEN_FILE).save(token, extra={"source": "pc_capture"})
         print(f"[save] 已写入 {TOKEN_FILE}")
     else:
         print("[hint] 加 --save-token 可直接写入 .state/token.json")

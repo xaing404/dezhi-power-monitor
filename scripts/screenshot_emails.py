@@ -10,8 +10,10 @@
 
     python scripts/preview_emails.py          # 先生成 dist/preview/*.preview.html
     python scripts/screenshot_emails.py       # 输出 dist/shots/*-desktop.png / *-mobile.png
+    python scripts/screenshot_emails.py --check-layout  # 五种宽度的完整截图和排版检查
 
-依赖：本机安装 Edge 或 Chrome（Windows 默认路径自动探测），不需要 playwright。
+默认模式只需本机 Edge 或 Chrome。可选的 --check-layout 需要安装 Playwright，
+优先使用本机的 Playwright Chromium，缺少时使用 Edge 或 Chrome。
 """
 
 from __future__ import annotations
@@ -36,6 +38,92 @@ CANDIDATES = (
 )
 
 VIEWPORTS = (("desktop", 760, 3000), ("mobile", 375, 4200))
+CHECK_WIDTHS = (320, 375, 430, 560, 760)
+
+# 逐行比较文本与裁剪容器的边界。使用 Range 避免把正常换行算作横向溢出，
+# 跳过不可见的收件箱预览文字和表格折线中纯空白的色块。
+CHECK_LAYOUT = """() => {
+    const errors = new Set();
+    const width = window.innerWidth;
+    const actual = document.scrollingElement.scrollWidth;
+    if (actual > width) errors.add(`页面宽度 ${actual}px 超出 ${width}px`);
+    function checkRect(rect, parent, label) {
+        const location = `${label}（距顶部 ${Math.round(rect.top)}px）`;
+        if (rect.left < -1 || rect.right > width + 1) errors.add(location + "超出页面");
+        for (let el = parent; el; el = el.parentElement) {
+            const css = getComputedStyle(el);
+            const bounds = el.getBoundingClientRect();
+            const clipX = css.overflowX !== "visible" || el.tagName === "TD";
+            const clipY = css.overflowY !== "visible";
+            if ((clipX && (rect.left < bounds.left - 1 || rect.right > bounds.right + 1)) ||
+                (clipY && (rect.top < bounds.top - 1 || rect.bottom > bounds.bottom + 1))) {
+                errors.add(location + "超出 " + el.tagName + " 的可见范围");
+                break;
+            }
+        }
+    }
+    const nodes = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+    const range = document.createRange();
+    let lines = 0;
+    while (nodes.nextNode()) {
+        const node = nodes.currentNode;
+        if (!node.data.trim() || node.parentElement.closest("style,script")) continue;
+        range.selectNodeContents(node);
+        for (const rect of range.getClientRects()) {
+            if (rect.width && rect.height) {
+                lines++;
+                checkRect(rect, node.parentElement, "文字");
+            }
+        }
+    }
+    if (!lines) errors.add("没有可见正文");
+    for (const [i, img] of Array.from(document.images).entries()) {
+        const rect = img.getBoundingClientRect();
+        const label = `图片 ${i + 1}`;
+        if (!img.complete || !img.naturalWidth) errors.add(label + "未加载");
+        else if (!rect.width || !rect.height) errors.add(label + "未显示");
+        else checkRect(rect, img.parentElement, label);
+    }
+    return [...errors];
+}"""
+
+
+def check_layout(files: list[Path], target: Path) -> int:
+    try:
+        from playwright.sync_api import Error, sync_playwright
+    except ImportError:
+        print("--check-layout 需要 Playwright。请用安装了 playwright 的 Python 运行。")
+        return 2
+
+    failed = 0
+    try:
+        with sync_playwright() as pw:
+            executable = pw.chromium.executable_path
+            if not Path(executable).is_file():
+                executable = find_browser()
+            browser = pw.chromium.launch(executable_path=executable)
+            page = browser.new_page(offline=True, java_script_enabled=False)
+            for html in files:
+                name = html.name.removesuffix(".preview.html")
+                try:
+                    page.goto(html.as_uri(), wait_until="load")
+                    for width in CHECK_WIDTHS:
+                        out = target / f"{name}-{width}px.png"
+                        page.set_viewport_size({"width": width, "height": 480})
+                        errors = page.evaluate(CHECK_LAYOUT)
+                        page.screenshot(path=out, full_page=True)
+                        if errors:
+                            failed += 1
+                            print(f"✗ {out.name}  {'，'.join(errors)}")
+                except Error as exc:
+                    print(f"✗ {html.name} 渲染失败：{exc}")
+                    return 1
+            browser.close()
+    except Error as exc:
+        print(f"无法启动排版检查，请确认已安装 Chromium、Edge 或 Chrome。{exc}")
+        return 2
+    print(f"已检查 {len(files)} 类邮件 × {len(CHECK_WIDTHS)} 种宽度，失败 {failed} 张。输出：{target}")
+    return 1 if failed else 0
 
 
 def find_browser() -> str | None:
@@ -138,13 +226,9 @@ def main() -> int:
     parser.add_argument("--dir", default="dist/preview", help="预览 HTML 目录")
     parser.add_argument("--out", default="dist/shots", help="截图输出目录")
     parser.add_argument("--only", default="", help="只渲染名称包含该子串的邮件")
+    parser.add_argument("--check-layout", action="store_true",
+                        help="用 Playwright 离线截取五种宽度并检查溢出、文字裁切和缺图")
     args = parser.parse_args()
-
-    browser = find_browser()
-    if not browser:
-        print("未找到 Edge / Chrome，无法截图。")
-        return 2
-    print(f"浏览器：{browser}")
 
     source = (ROOT / args.dir).resolve()
     target = (ROOT / args.out).resolve()
@@ -156,6 +240,19 @@ def main() -> int:
     if not files:
         print(f"未找到预览文件：{source}（先运行 python scripts/preview_emails.py）")
         return 2
+    if args.check_layout:
+        if not args.only:
+            missing = {f"{i:02}" for i in range(1, 13)} - {p.name.split("-")[0] for p in files}
+            if missing:
+                print(f"缺少预览编号 {', '.join(sorted(missing))}，请重新生成全套预览或指定 --only。")
+                return 2
+        return check_layout(files, target)
+
+    browser = find_browser()
+    if not browser:
+        print("未找到 Edge / Chrome，无法截图。")
+        return 2
+    print(f"浏览器：{browser}")
 
     failed = 0
     for html in files:

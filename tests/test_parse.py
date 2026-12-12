@@ -13,9 +13,9 @@ from dezhi.errors import ParseError
 
 
 @pytest.fixture()
-def svc() -> BalanceService:
+def svc(tmp_path) -> BalanceService:
     client = GatewayClient("https://example.invalid/api", min_interval=0)
-    return BalanceService(client, DEFAULTS)
+    return BalanceService(client, {**DEFAULTS, "storage": {"failed_dir": str(tmp_path)}})
 
 
 def test_dig_simple():

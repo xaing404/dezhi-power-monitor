@@ -10,7 +10,7 @@
                24h 需覆盖 ≥18h，7d 需覆盖 ≥126h；
                不足时邮件明确标注「数据不足」，不把部分数据当完整周期。
 
-日报 / 周报的触发只依赖配置与 ``meta`` 去重键，发送动作由 CLI 负责。
+日报与周报通过 meta 和 summary_delivery 管理周期占位与回执，发送动作由 CLI 负责。
 """
 
 from __future__ import annotations
@@ -21,7 +21,8 @@ from datetime import date, datetime, time as dtime, timedelta
 from decimal import Decimal
 from typing import Any
 
-from .models import BalanceReading
+from .models import BalanceReading, cents, currency_amount, money_text, row_amount
+from zoneinfo import ZoneInfo
 from .runtime import settings as runtime_settings
 from .runtime import estimate_time_to_empty, shadow_compare
 from .store import ReadingStore, parse_ts
@@ -31,6 +32,7 @@ log = logging.getLogger("dezhi.summary")
 DAILY_KEY = "daily_summary_date"
 WEEKLY_KEY = "weekly_summary_week"
 MIN_COVERAGE_RATIO = 0.75
+RUNTIME_MAX_GAP_MINUTES = 180.0
 
 
 @dataclass(frozen=True)
@@ -47,6 +49,11 @@ class WindowUsage:
     max_gap_minutes: float | None = None
     required_hours: float | None = None
     prev_gap_minutes: float | None = None
+    coverage_seconds: int = 0
+    stale: bool = False
+    last_row: dict | None = None
+    invalid_samples: int = 0
+    visible_drop: Decimal | None = None
 
     def kwh(self, unit_price: Decimal | None) -> Decimal | None:
         if self.spend is None or unit_price is None or unit_price <= 0:
@@ -61,6 +68,10 @@ class WindowUsage:
             "kwh": str(kwh) if kwh is not None else None,
             "kwh_text": _fmt2(kwh),
             "samples": self.samples,
+            "invalid_samples": self.invalid_samples,
+            "visible_drop": _fmt2(self.visible_drop),
+            "coverage_seconds": self.coverage_seconds,
+            "unknown_seconds": max(0, round(self.window_hours * 3600) - self.coverage_seconds),
             "coverage_hours": round(self.coverage_hours, 1),
             "window_hours": self.window_hours,
             "window_minutes": round(self.window_hours * 60.0, 1),
@@ -74,11 +85,11 @@ class WindowUsage:
 
 
 def _fmt2(value: Decimal | None) -> str | None:
-    return f"{float(value):.2f}" if value is not None else None
+    return money_text(value) if value is not None else None
 
 
 def _signed2(value: Decimal | None) -> str | None:
-    return f"{float(value):+.2f}" if value is not None else None
+    return money_text(value, signed=True) if value is not None else None
 
 
 def _parse_at(text: Any, *, default: str = "22:00") -> dtime | None:
@@ -105,6 +116,8 @@ def window(
     min_ratio: float = MIN_COVERAGE_RATIO,
     min_samples: int = 2,
     min_span_hours: float | None = None,
+    max_gap_minutes: float | None = None,
+    through: datetime | None = None,
 ) -> WindowUsage:
     """读取一个窗口并判定数据是否充分。
 
@@ -122,9 +135,10 @@ def window(
         required = min(required, max(float(min_span_hours), 0.0))
     if not room_code:
         return WindowUsage(None, 0, 0.0, hours, False, required_hours=required)
-    raw = store.window_usage(room_code, start, end)
+    raw = store.window_usage(room_code, start, end, max_gap_minutes=max_gap_minutes, through=through)
     spend = raw.get("spend")
-    coverage = float(raw.get("coverage_hours") or 0.0)
+    coverage_seconds = raw["coverage_seconds"]
+    coverage = coverage_seconds / 3600.0
     samples = int(raw.get("samples") or 0)
     sufficient = (
         spend is not None and samples >= min_samples and coverage >= required
@@ -146,6 +160,42 @@ def window(
         max_gap_minutes=raw.get("max_gap_minutes"),
         required_hours=required,
         prev_gap_minutes=prev_gap,
+        coverage_seconds=coverage_seconds,
+        last_row=raw.get("last_row"),
+        invalid_samples=raw.get("invalid_samples", 0),
+        visible_drop=raw.get("visible_drop"),
+        stale=max_gap_minutes is not None and runtime_is_stale(
+            end, raw["last_at"], raw["last_gap_seconds"], max_gap_minutes,
+        ),
+    )
+
+
+def runtime_max_gap_minutes(cfg: dict[str, Any] | None) -> float:
+    levels = ((cfg or {}).get("alert") or {}).get("levels") or {}
+    return float(levels.get("stale_after_minutes") or RUNTIME_MAX_GAP_MINUTES)
+
+
+def runtime_is_stale(
+    now: datetime, last_at: datetime | None, last_gap_seconds: float | None,
+    max_gap_minutes: float,
+) -> bool:
+    limit = timedelta(minutes=max_gap_minutes)
+    return (
+        (last_at is not None and now - last_at > limit)
+        or (last_gap_seconds is not None and last_gap_seconds > limit.total_seconds())
+    )
+
+
+def runtime_window(
+    store: ReadingStore, room_code: str, days: int, now: datetime,
+    *, cfg: dict[str, Any] | None = None,
+) -> WindowUsage:
+    """按可用于预测的采样时长检查滚动窗口。"""
+    if days <= 0:
+        raise ValueError("days 必须为正数")
+    return window(
+        store, room_code, now - timedelta(days=days), now,
+        max_gap_minutes=runtime_max_gap_minutes(cfg),
     )
 
 
@@ -169,13 +219,13 @@ def sample_interval_minutes(
     """
     if not room_code:
         return float(default)
-    rows = store.history(room_code, limit=max(int(limit), 2) + 1)
+    rows = store.history(room_code, limit=max(int(limit), 2) + 1, through=now)
     stamps = sorted(
         stamp for row in rows
         if (stamp := parse_ts(row.get("fetched_at"))) is not None
         and (now is None or stamp <= now)
     )
-    if len(stamps) < 2:
+    if len(stamps) < 3:
         return float(default)
     gaps = [
         (later - earlier).total_seconds() / 60.0
@@ -186,7 +236,7 @@ def sample_interval_minutes(
         return float(default)
     gaps.sort()
     value = gaps[max(0, (len(gaps) - 1) // 4)]
-    return round(float(value), 1) if value > 0 else float(default)
+    return min(round(value, 1), max(default, 180.0)) if value > 0 else float(default)
 
 
 def estimate_runtime(
@@ -200,24 +250,28 @@ def estimate_runtime(
     避免先舍入天数再乘 24 造成误差放大或二次舍入不一致。
     余额 ≤0 视为已耗尽；日均缺失或 ≤0 时无法估算。
     """
-    if balance is None or avg_daily is None:
+    if balance is None or not balance.is_finite():
         return None, None
     if balance <= 0:
         return 0.0, 0.0
-    if avg_daily <= 0:
+    if avg_daily is None or not avg_daily.is_finite() or avg_daily <= 0:
         return None, None
-    raw_days = float(balance / avg_daily)
-    return round(raw_days, 1), round(raw_days * 24.0, 1)
+    raw_days = balance / avg_daily
+    return float(round(raw_days, 1)), float(round(raw_days * 24, 1))
 
 
 def format_runtime(
     balance: Decimal | None,
     days: float | None,
     hours: float | None,
+    *,
+    stale: bool = False,
 ) -> str:
     """统一展示可用时长，小时在前、天数在后：``16.8 小时（0.7 天）``。"""
-    if balance is not None and balance <= 0:
+    if balance is not None and balance.is_finite() and balance <= 0:
         return "0 小时（0 天，余额已耗尽）"
+    if stale:
+        return "数据过期，暂不预测"
     if days is None or hours is None:
         return "-"
     if hours <= 0:
@@ -237,21 +291,17 @@ def _delta_pct(delta: Decimal | None, base: Decimal | None) -> float | None:
     return round(float(delta / base * 100), 1)
 
 
-def _avg_per_day(usage: WindowUsage, days: int) -> Decimal | None:
-    """窗口消费折算成日均，分母用**实际覆盖天数**而非固定 ``days``。
-
-    docs/14 §P1-2：窗口覆盖率只要 ≥75% 就算「数据充分」，但分母仍写死 7 天时，
-    126h 覆盖（5.25 天）的 21.00 元会被算成 3.00 元/天，真实是 4.00 元/天 ——
-    日均低估 25%，可用时长高估 33.3%。分母必须换成 ``coverage_hours / 24``。
-
-    ``days`` 仅保留在签名里兼容旧调用；覆盖时长为 0 时返回 None。
-    """
-    if not usage.sufficient or usage.spend is None:
+def daily_average(spend: Decimal | None, coverage_seconds: int) -> Decimal | None:
+    """用有效采样秒数折算日均，保留精度供时长计算。"""
+    if spend is None or coverage_seconds <= 0:
         return None
-    covered = usage.coverage_hours / 24.0
-    if covered <= 0:
+    return spend * 86400 / coverage_seconds
+
+
+def runtime_daily_average(usage: WindowUsage) -> Decimal | None:
+    if not usage.sufficient or usage.stale:
         return None
-    return (usage.spend / Decimal(str(covered))).quantize(Decimal("0.01"))
+    return daily_average(usage.spend, usage.coverage_seconds)
 
 
 def build_daily_summary(
@@ -260,32 +310,35 @@ def build_daily_summary(
     *,
     unit_price: Decimal | None = None,
     now: datetime | None = None,
+    cfg: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """最近 24 小时汇总，含与前 24 小时、近 7 天日均的对比。"""
-    moment = now or reading.fetched_at
+    moment = business_time(cfg, now or reading.fetched_at)
     room = reading.room
     code = (room.room_code if room else "") or ""
     price = unit_price if unit_price is not None else reading.unit_price
 
-    current = window(store, code, moment - timedelta(hours=24), moment)
-    previous = window(store, code, moment - timedelta(hours=48), moment - timedelta(hours=24))
-    week = window(store, code, moment - timedelta(days=7), moment)
+    current = window(store, code, moment - timedelta(hours=24), moment, max_gap_minutes=runtime_max_gap_minutes(cfg))
+    previous = window(store, code, moment - timedelta(hours=48), moment - timedelta(hours=24),
+                      through=moment, max_gap_minutes=runtime_max_gap_minutes(cfg))
+    week = runtime_window(store, code, 7, moment, cfg=cfg)
     # 「今日」与「最近 24 小时」是两个口径：日报 22:00 发出时，今日只覆盖 22 小时，
     # 而 24 小时窗口会带上前一天晚上的用电。两个都给，读者才知道哪个是当天账。
     # 恰好 00:00:00 时窗口长度为 0，store.window_usage 会拒绝 end<=start，这里直接给空窗口。
     today_start = moment.replace(hour=0, minute=0, second=0, microsecond=0)
     today = (
-        window(store, code, today_start, moment) if moment > today_start
+        window(store, code, today_start, moment, min_samples=1,
+               max_gap_minutes=runtime_max_gap_minutes(cfg)) if moment > today_start
         else WindowUsage(None, 0, 0.0, 0.0, False)
     )
 
-    avg7 = _avg_per_day(week, 7)
+    avg7 = runtime_daily_average(week)
     avg7_kwh = None
     if avg7 is not None and price is not None and price > 0:
         avg7_kwh = (avg7 / price).quantize(Decimal("0.01"))
-    delta_prev = _delta(current.spend, previous.spend) if previous.sufficient else None
+    delta_prev = _delta(current.spend, previous.spend) if current.sufficient and previous.sufficient else None
     delta_avg7 = _delta(current.spend, avg7) if current.sufficient else None
-    balance = reading.amount
+    balance = currency_amount(reading.amount, reading.unit, reading.status)
     days_left, hours_left = estimate_runtime(balance, avg7)
 
     return {
@@ -311,7 +364,10 @@ def build_daily_summary(
         "delta_avg7_pct": _delta_pct(delta_avg7, avg7),
         "days_left": days_left,
         "hours_left": hours_left,
-        "runtime_text": format_runtime(balance, days_left, hours_left),
+        "runtime_text": format_runtime(balance, days_left, hours_left, stale=week.stale),
+        "runtime_coverage_seconds": week.coverage_seconds,
+        "runtime_required_hours": week.required_hours,
+        "runtime_stale": week.stale,
     }
 
 
@@ -321,19 +377,22 @@ def build_weekly_summary(
     *,
     unit_price: Decimal | None = None,
     now: datetime | None = None,
+    cfg: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """滚动 7 天 vs 前 7 天的用电周报。"""
-    moment = now or reading.fetched_at
+    moment = business_time(cfg, now or reading.fetched_at)
     room = reading.room
     code = (room.room_code if room else "") or ""
     price = unit_price if unit_price is not None else reading.unit_price
 
-    current = window(store, code, moment - timedelta(days=7), moment)
-    previous = window(store, code, moment - timedelta(days=14), moment - timedelta(days=7))
+    current = window(store, code, moment - timedelta(days=7), moment, max_gap_minutes=runtime_max_gap_minutes(cfg))
+    previous = window(store, code, moment - timedelta(days=14), moment - timedelta(days=7),
+                      through=moment, max_gap_minutes=runtime_max_gap_minutes(cfg))
 
-    avg_daily = _avg_per_day(current, 7)
-    delta = _delta(current.spend, previous.spend) if previous.sufficient else None
-    balance = reading.amount
+    runtime_usage = current
+    avg_daily = runtime_daily_average(runtime_usage)
+    delta = _delta(current.spend, previous.spend) if current.sufficient and previous.sufficient else None
+    balance = currency_amount(reading.amount, reading.unit, reading.status)
     days_left, hours_left = estimate_runtime(balance, avg_daily)
 
     avg_kwh = None
@@ -362,7 +421,8 @@ def build_weekly_summary(
         "daily_avg_kwh_text": _fmt2(avg_kwh),
         "days_left": days_left,
         "hours_left": hours_left,
-        "runtime_text": format_runtime(balance, days_left, hours_left),
+        "runtime_text": format_runtime(balance, days_left, hours_left, stale=runtime_usage.stale),
+        "runtime_stale": runtime_usage.stale,
     }
 
 
@@ -387,7 +447,7 @@ def repeat_context(
         shadow 计算并记日志对比，``days_left``/``hours_left`` 仍为旧口径（默认）；
         on     展示口径切到新算法 P50；新算法 fallback 时自动保留旧结果。
     """
-    moment = now or reading.fetched_at
+    moment = business_time(cfg, now or reading.fetched_at)
     room = reading.room
     code = (room.room_code if room else "") or ""
     price = unit_price if unit_price is not None else reading.unit_price
@@ -402,7 +462,6 @@ def repeat_context(
         store, code, now=moment, default=planned,
     )
     # 兜底：实测间隔不得超过「4 个计划周期」或 4 小时，避免极端断档把窗口撑到几天
-    interval_minutes = min(interval_minutes, max(4.0 * planned, 240.0))
     # 窗口取 2 个采样周期 + 5 分钟容差：轮询时间戳会漂移（实测每次 +2~4 秒），
     # 没有容差时 t-2×interval 那条读数会以「差几秒」被挤出窗口，凭空少一条样本。
     window_minutes = max(60.0, 2.0 * interval_minutes + 5.0)
@@ -412,8 +471,9 @@ def repeat_context(
         moment - timedelta(minutes=window_minutes),
         moment,
         min_span_hours=interval_minutes / 60.0,
+        max_gap_minutes=runtime_max_gap_minutes(cfg),
     )
-    week = window(store, code, moment - timedelta(days=7), moment)
+    week = runtime_window(store, code, 7, moment, cfg=cfg)
     if not usage.sufficient:
         log.info(
             "repeat 窗口数据不足 room=%s window=%.0fmin interval=%.1fmin samples=%s "
@@ -422,7 +482,7 @@ def repeat_context(
             usage.coverage_hours, float(usage.required_hours or 0.0),
             usage.max_gap_minutes,
         )
-    avg7 = _avg_per_day(week, 7)
+    avg7 = runtime_daily_average(week)
     avg7_kwh = None
     if avg7 is not None and price is not None and price > 0:
         avg7_kwh = (avg7 / price).quantize(Decimal("0.01"))
@@ -435,12 +495,13 @@ def repeat_context(
         "required_hours": round(float(week.required_hours or 0.0), 1),
         "samples": week.samples,
         "sufficient": week.sufficient,
+        "stale": week.stale,
         "spend_text": _fmt2(week.spend),
     }
 
     runtime_dict: dict[str, Any] | None = None
     rs = runtime_settings(cfg)
-    if rs["mode"] != "off" and code and reading.amount is not None:
+    if rs["mode"] != "off" and not week.stale and code and reading.amount is not None:
         est = estimate_time_to_empty(store, code, reading.amount, moment, cfg)
         comparison = shadow_compare(days_left, hours_left, est)
         runtime_dict = {"mode": rs["mode"], **est.as_dict()}
@@ -455,7 +516,10 @@ def repeat_context(
         if rs["mode"] == "on" and est.hours_p50 is not None:
             days_left, hours_left = est.days_p50, est.hours_p50
 
+    previous = store.previous(code, moment) if code else None
+    previous_amount = row_amount(previous) if previous else None
     return {
+        "previous_amount": previous_amount,
         "usage": usage.as_dict(price),
         "avg7": {
             "avg7": str(avg7) if avg7 is not None else None,
@@ -471,7 +535,7 @@ def repeat_context(
 
 
 def _num(value: float | None) -> str:
-    return "-" if value is None else f"{float(value):.2f}"
+    return "-" if value is None else f"{cents(value):.2f}"
 
 
 def build_summary(
@@ -481,15 +545,24 @@ def build_summary(
     *,
     unit_price: Decimal | None = None,
     now: datetime | None = None,
+    cfg: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     if kind == "daily":
-        return build_daily_summary(store, reading, unit_price=unit_price, now=now)
+        return build_daily_summary(store, reading, unit_price=unit_price, now=now, cfg=cfg)
     if kind == "weekly":
-        return build_weekly_summary(store, reading, unit_price=unit_price, now=now)
+        return build_weekly_summary(store, reading, unit_price=unit_price, now=now, cfg=cfg)
     raise ValueError(f"未知汇总类型：{kind}")
 
 
 # ------------------------------------------------------------------ 发送时机
+def business_time(cfg, moment: datetime) -> datetime:
+    try:
+        zone = ZoneInfo((cfg or {}).get("stats", {}).get("timezone") or "Asia/Shanghai")
+    except (KeyError, ValueError):
+        zone = ZoneInfo("Asia/Shanghai")
+    return moment.astimezone(zone) if moment.tzinfo else moment.replace(tzinfo=zone)
+
+
 def iso_week(moment: datetime) -> str:
     year, week, _ = moment.isocalendar()
     return f"{year}-W{week:02d}"
@@ -500,18 +573,17 @@ def daily_due(
     now: datetime,
     store: ReadingStore,
 ) -> bool:
-    """日报是否该发：只看开关与时间点，**不再按天去重**。
-
-    已取消「每天只发一封」的数量上限：到点后每次轮询都会发一封日报。
-    ``DAILY_KEY`` 仍由 :func:`mark_sent` 写入，仅作留痕，不再拦截发送。
-    """
+    """日报是否启用、已到发送时间且当天尚未占位。"""
+    now = business_time(cfg, now)
     section = _section(cfg, "daily_summary")
     if not section.get("enabled"):
         return False
     target = _parse_at(section.get("at"))
     if target is None:
         return False
-    return now.timetz().replace(tzinfo=None) >= target
+    if now.timetz().replace(tzinfo=None) < target:
+        return False
+    return _summary_unclaimed("daily", store, now)
 
 
 def weekly_due(
@@ -519,11 +591,8 @@ def weekly_due(
     now: datetime,
     store: ReadingStore,
 ) -> bool:
-    """周报是否该发：只看开关、星期与时间点，**不再按 ISO 周去重**。
-
-    已取消「每周只发一封」的数量上限：周日到点后每次轮询都会发一封周报。
-    ``WEEKLY_KEY`` 仍由 :func:`mark_sent` 写入，仅作留痕，不再拦截发送。
-    """
+    """周报是否该发：开关 + 星期 + 到点 + **本 ISO 周未发过**。口径同 :func:`daily_due`。"""
+    now = business_time(cfg, now)
     section = _section(cfg, "weekly_summary")
     if not section.get("enabled"):
         return False
@@ -540,7 +609,9 @@ def weekly_due(
     target = _parse_at(section.get("at"))
     if target is None:
         return False
-    return now.timetz().replace(tzinfo=None) >= target
+    if now.timetz().replace(tzinfo=None) < target:
+        return False
+    return _summary_unclaimed("weekly", store, now)
 
 
 def due_summaries(
@@ -556,13 +627,37 @@ def due_summaries(
     return due
 
 
-def mark_sent(kind: str, store: ReadingStore, now: datetime) -> None:
+def _dedup_value(kind: str, now: datetime) -> tuple[str, str]:
+    """返回旧版去重键及其周期值。日报按自然日，周报按 ISO 周。"""
     if kind == "daily":
-        store.meta_set(DAILY_KEY, now.strftime("%Y-%m-%d"), now=now)
-    elif kind == "weekly":
-        store.meta_set(WEEKLY_KEY, iso_week(now), now=now)
-    else:
-        raise ValueError(f"未知汇总类型：{kind}")
+        return DAILY_KEY, now.strftime("%Y-%m-%d")
+    if kind == "weekly":
+        return WEEKLY_KEY, iso_week(now)
+    raise ValueError(f"未知汇总类型：{kind}")
+
+
+def _summary_unclaimed(kind: str, store: ReadingStore, now: datetime) -> bool:
+    key, value = _dedup_value(kind, now)
+    return store.summary_available(key, value, now)
+
+
+def claim_summary(kind: str, store: ReadingStore, now: datetime) -> bool:
+    """原子抢占本周期发送权。每个周期用独立键，跨周期的轮询互不覆盖。"""
+    key, value = _dedup_value(kind, now)
+    if store.meta_get(key) == value:
+        return False
+    return store.meta_claim(f"{key}:{value}", value, now=now)
+
+
+def release_summary(kind: str, store: ReadingStore, now: datetime) -> bool:
+    """释放失败的本周期占位，供下一轮重试。"""
+    key, value = _dedup_value(kind, now)
+    return store.meta_release(f"{key}:{value}", value)
+
+
+def mark_sent(kind: str, store: ReadingStore, now: datetime) -> None:
+    """记录本周期已发送。自动调度直接保留发送前的占位。"""
+    claim_summary(kind, store, now)
 
 
 def _next_daily(now: datetime, target: dtime) -> datetime:
@@ -583,6 +678,7 @@ def _next_weekly(now: datetime, weekday: int, target: dtime) -> datetime:
 
 def next_summary_wake(cfg: dict[str, Any], now: datetime) -> datetime | None:
     """下一个严格晚于 now 的汇总时刻；用于把下一次轮询提前到点。"""
+    now = business_time(cfg, now)
     candidates: list[datetime] = []
 
     daily = _section(cfg, "daily_summary")

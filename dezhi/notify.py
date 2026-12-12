@@ -8,7 +8,7 @@
 
 视觉与结构：
     所有模板共用 :mod:`dezhi.mailui` 的设计令牌与 table 布局组件，
-    统一成「品牌头 → 核心数字 → 数据卡片 → 图表 → 提示条 → 页脚」六段式。
+    统一成「标题栏 → 摘要 → 小图 → 指标明细 → 操作提示 → 页脚」。
     纯文本与 HTML 由**同一份字段列表**渲染，保证两个版本的核心信息完全一致 ——
     只美化 HTML 而不同步纯文本，等于给不支持 HTML 的客户端埋了个信息缺失的坑。
 """
@@ -27,7 +27,11 @@ from email.utils import formataddr, formatdate
 from typing import Any, Sequence
 
 from . import mailui as ui
-from .errors import NotifyError
+from .charts import CompactBalanceChart
+from .errors import NotifyError, DeliveryUnknown
+from .models import money_text, rate_text as format_rate
+from dataclasses import dataclass
+from email.utils import make_msgid
 from .levels import KIND_RECOVERED, LevelSpec
 from .summary import format_runtime
 
@@ -56,11 +60,20 @@ def _mask_email(address: str) -> str:
     return f"{masked}@{domain}"
 
 
+@dataclass(frozen=True)
+class Delivery:
+    state: str
+    # 每位收件人用配置列表序号表示。错误诊断严禁包含目标或 SMTP 原文。
+    result: str = ""
+
+
 class EmailNotifier:
     def __init__(self, cfg: dict[str, Any]):
         section = (cfg or {}).get("notify", {}).get("email", {})
         self.cfg = section
-        self.enabled = bool(section.get("enabled", False))
+        channels = (cfg or {}).get("notify", {}).get("channels")
+        self.enabled = bool(section.get("enabled", False)) and (channels is None or "email" in channels)
+        self.message_id = None
         self.host = str(section.get("smtp_host") or "smtp.qq.com")
         self.port = int(section.get("smtp_port") or 465)
         self.use_ssl = bool(section.get("use_ssl", True))
@@ -76,7 +89,7 @@ class EmailNotifier:
     # ------------------------------------------------------------------ 校验
     def readiness(self) -> tuple[bool, str]:
         if not self.enabled:
-            return False, "notify.email.enabled = false"
+            return False, "notify.email.enabled 或 notify.channels 未启用邮件"
         if not self.username:
             return False, "缺少发件账号（DEZHI_SMTP_USER）"
         if not self.auth_code:
@@ -115,67 +128,89 @@ class EmailNotifier:
         body: str,
         html: str | None = None,
         images: Sequence[tuple[str, bytes]] | None = None,
-    ) -> None:
-        """发送邮件；``images`` 为 ``[(cid, png_bytes)]``，用 CID 内嵌进 HTML。
-
-        失败重试只针对网络类错误：认证失败重试多少次都是错，直接抛。
-        """
+    ) -> Delivery:
+        """只对明确未受理的临时故障重试。SMTP 回执与连接退出分开处理。"""
         ok, why = self.readiness()
         if not ok:
             raise NotifyError(f"邮件未配置：{why}")
-
-        attempts = self.max_retries + 1
-        last_exc: NotifyError | None = None
-        for attempt in range(attempts):
-            try:
-                self._send_once(subject, body, html, images)
-                if attempt:
-                    log.info("邮件第 %d 次重试成功", attempt + 1)
-                log.info("邮件已发送 %s", self.mask())
-                return
-            except NotifyError as exc:
-                last_exc = exc
-                auth_failed = "认证失败" in str(exc)
-                if auth_failed or attempt >= attempts - 1:
-                    raise
-                delay = self.retry_delay * (attempt + 1)
-                log.warning(
-                    "邮件发送失败（第 %d/%d 次）：%s；%.0fs 后重试",
-                    attempt + 1, attempts, exc, delay,
-                )
-                if delay:
-                    time.sleep(delay)
-        if last_exc is not None:  # pragma: no cover - 循环必然 return 或 raise
-            raise last_exc
-
-    def _send_once(
-        self,
-        subject: str,
-        body: str,
-        html: str | None,
-        images: Sequence[tuple[str, bytes]] | None,
-    ) -> None:
-        message = self.build_message(subject, body, html, images)
-        context = ssl.create_default_context()
         try:
-            if self.use_ssl:
-                server: smtplib.SMTP = smtplib.SMTP_SSL(
-                    self.host, self.port, timeout=self.timeout, context=context
-                )
+            message = self.build_message(subject, body, html, images)
+            message["Message-ID"] = self.message_id or make_msgid(domain="dezhi.local")
+        except (ValueError, TypeError) as exc:
+            raise NotifyError(f"组装邮件失败（{type(exc).__name__}）") from None
+        addresses = list(dict.fromkeys(self.recipients))
+        pending = addresses.copy()
+        results = {}
+        for attempt in range(self.max_retries + 1):
+            message.replace_header("To", ", ".join(pending))
+            try:
+                try:
+                    refused = self._send_once(message)
+                except smtplib.SMTPRecipientsRefused as exc:
+                    refused = exc.recipients
+            except smtplib.SMTPAuthenticationError as exc:
+                if "accepted" in results.values():
+                    results.update(dict.fromkeys(pending, "failed"))
+                    break
+                raise NotifyError(f"SMTP 认证失败（{self.host}:{self.port}），请检查授权码，状态 {exc.smtp_code}") from None
+            except DeliveryUnknown:
+                if not results:
+                    raise
+                results.update(dict.fromkeys(pending, "unknown"))
+                break
+            except (OSError, smtplib.SMTPException) as exc:
+                code = getattr(exc, "smtp_code", None)
+                if (code and code >= 500) or attempt == self.max_retries:
+                    if "accepted" not in results.values():
+                        raise NotifyError(f"SMTP 发送失败（{type(exc).__name__}，状态 {code}）") from None
+                    results.update(dict.fromkeys(pending, "failed"))
+                    break
             else:
-                server = smtplib.SMTP(self.host, self.port, timeout=self.timeout)
+                retry = []
+                for address in pending:
+                    error = refused.get(address)
+                    if error is None:
+                        results[address] = "accepted"
+                    else:
+                        results[address] = str(error[0])
+                        if 400 <= error[0] < 500:
+                            retry.append(address)
+                pending = retry
+                if not pending:
+                    break
+            if attempt < self.max_retries and self.retry_delay:
+                time.sleep(self.retry_delay * (attempt + 1))
+
+        detail = ", ".join(f"#{i}={results.get(addr, 'unknown')}" for i, addr in enumerate(addresses, 1))
+        if "accepted" not in results.values():
+            if "unknown" in results.values():
+                raise DeliveryUnknown("SMTP 受理结果未知")
+            raise NotifyError(f"SMTP 收件人拒收（{detail}）")
+        if any(result != "accepted" for result in results.values()):
+            log.warning("SMTP 部分受理 %s", detail)
+            return Delivery("partial", detail)
+        log.info("SMTP 已受理 %s", self.mask())
+        return Delivery("accepted", detail)
+
+    def _send_once(self, message: EmailMessage) -> dict:
+        context = ssl.create_default_context()
+        server = (smtplib.SMTP_SSL(self.host, self.port, timeout=self.timeout, context=context)
+                  if self.use_ssl else smtplib.SMTP(self.host, self.port, timeout=self.timeout))
+        try:
+            if not self.use_ssl:
                 server.starttls(context=context)
-            with server:
-                server.login(self.username, self.auth_code)
-                server.send_message(message)
-        except smtplib.SMTPAuthenticationError as exc:
-            raise NotifyError(
-                f"SMTP 认证失败（{self.host}:{self.port}）：QQ 邮箱要用「授权码」而不是登录密码；{exc}"
-            ) from exc
-        except (smtplib.SMTPException, OSError) as exc:
-            raise NotifyError(
-                f"SMTP 发送失败（{self.host}:{self.port}）：{type(exc).__name__}: {exc}"
-            ) from exc
+            server.login(self.username, self.auth_code)
+            try:
+                return server.send_message(message) or {}
+            except (smtplib.SMTPRecipientsRefused, smtplib.SMTPResponseException):
+                raise
+            except (smtplib.SMTPException, OSError):
+                raise DeliveryUnknown("SMTP 提交后未收到确认，请核对记录") from None
+        finally:
+            try:
+                server.__exit__(None, None, None)
+            except (smtplib.SMTPException, OSError):
+                log.warning("SMTP 连接关闭失败，保留提交阶段结果")
 
     def build_message(
         self,
@@ -233,6 +268,10 @@ def _runtime_unknown_text(avg_window: dict[str, Any] | None) -> str:
     而真实原因是 7 天窗口覆盖率不足（冷启动前 5.25 天必然发生）。
     """
     info = avg_window or {}
+    if info.get("stale"):
+        return "数据过期，暂不预测"
+    if info.get("sufficient"):
+        return "暂无可用估算（有效区间内余额无下降）"
     coverage = info.get("coverage_hours")
     required = info.get("required_hours")
     days = float(info.get("window_days") or 7.0)
@@ -270,26 +309,17 @@ def _estimate_rows(runtime: dict[str, Any], *, note: str = "") -> list[tuple[str
     return [("预计可用", text), ("估算依据", basis)]
 
 
-def _room_meta(room_name: str, code: str, device: str = "") -> list[str]:
-    meta = [f"房间 {room_name}"]
-    if device and device != "-":
-        meta.append(f"电表 {device}")
-    if code and code != "-":
-        meta.append(f"编码 {code}")
-    return meta
-
-
-def _footer_lines(*, stamp: str, room: str = "", code: str = "", device: str = "",
+def _footer_lines(*, stamp: str, code: str = "", device: str = "",
                   extra: Sequence[str] = ()) -> list[str]:
     lines: list[str] = []
     if stamp:
         lines.append(f"数据更新时间：{stamp}")
-    parts = [p for p in (room, f"编码 {code}" if code and code != "-" else "",
+    parts = [p for p in (f"编码 {code}" if code and code != "-" else "",
                          f"电表 {device}" if device and device != "-" else "") if p]
     if parts:
         lines.append(" · ".join(parts))
     lines.extend(extra)
-    lines.append("本邮件由德智用电余额监控自动发送，请勿直接回复。")
+    lines.append("德智用电自动发送，请勿直接回复。")
     return lines
 
 
@@ -322,11 +352,22 @@ def _subject(room: str, text: str, detail: str = "") -> str:
 
 
 def _short_stamp(value: Any) -> str:
-    """``MM-DD HH:MM``：卡片里够用，且不会把三列布局挤成四行。"""
+    """将标题栏的时间缩短为 ``MM-DD HH:MM``。"""
     text = str(value or "").replace("T", " ")
     if len(text) >= 16 and text[4] == "-" and text[7] == "-":
         return text[5:16]
     return text or "-"
+
+
+def _balance_trend_text(chart: CompactBalanceChart | None) -> str:
+    if chart is None:
+        return ""
+    start, first = chart.points[0]
+    end, last = chart.points[-1]
+    return (
+        f"\n近 24 小时余额：{money_text(first)} → {money_text(last)} 元"
+        f"（{start:%m-%d %H:%M} 至 {end:%m-%d %H:%M}）"
+    )
 
 
 def _delta_tone(pct: Any) -> str:
@@ -353,6 +394,7 @@ def render_alert(
     rate=None,
     days_left: float | None = None,
     hours_left: float | None = None,
+    balance_chart: CompactBalanceChart | None = None,
 ) -> tuple[str, str, str]:
     """余额告警邮件。level: warn（10 元线，仅日志时也用得上）/ critical（5 元线）。"""
     threshold = float(
@@ -361,7 +403,7 @@ def render_alert(
     room_name = (reading.room.name if reading.room else "") or "房间"
     code = (reading.room.room_code if reading.room else "") or "-"
     device = (reading.room.device_id if reading.room else "") or "-"
-    amount = f"{reading.amount:.2f}" if reading.amount is not None else "-"
+    amount = money_text(reading.amount) if reading.amount is not None else "-"
     stamp = reading.fetched_at.strftime("%Y-%m-%d %H:%M:%S")
 
     is_critical = level == "critical"
@@ -381,6 +423,8 @@ def render_alert(
         ))
     if rate is not None and getattr(rate, "rate", None) is not None:
         rows.append(("最近一小时", f"{rate.rate} 元/小时"))
+    if reading.amount is not None and reading.amount <= 0:
+        days_left, hours_left = 0.0, 0.0
     if days_left is not None or hours_left is not None:
         runtime_text = format_runtime(reading.amount, days_left, hours_left)
     else:
@@ -398,26 +442,22 @@ def render_alert(
     blocks = [
         ui.brand_header(
             title=title,
-            subtitle=f"当前余额已低于 {threshold:.2f} 元阈值",
             status=status,
-            badge="紧急告警" if is_critical else "余额提醒",
-            meta=_room_meta(room_name, code, device),
+            meta=[f"房间 {room_name}"],
+            stamp=_short_stamp(stamp),
         ),
         ui.hero(
             label="当前电费余额",
             value=amount,
             unit="元",
             status=status,
-            caption=f"告警阈值 {threshold:.2f} 元",
-            sub=f"数据更新于 {stamp}",
+            secondary=("预计剩余可用", *_runtime_display(
+                reading.amount, days_left, hours_left, note="按近期用电速率推算",
+            )),
         ),
-        ui.row(ui.stat_grid([
-            ("当前预警阈值", f"{threshold:.2f} 元", "余额低于此线触发本邮件"),
-            ("预计剩余可用", _runtime_hours_value(days_left, hours_left),
-             _runtime_hours_sub(days_left, hours_left, "按近期用电速率推算")),
-        ], cols=2), padding=f"0 {ui.PAD_X - 6}px"),
-        ui.row(ui.section("详细信息", ui.detail_table(rows))),
-        ui.row(ui.callout("建议操作", advice, status=status), padding=f"0 {ui.PAD_X}px"),
+        ui.balance_strip(balance_chart),
+        ui.row(ui.section("告警明细", ui.metric_rows(rows[2:]))),
+        ui.row(ui.callout("建议操作", advice, status=status), padding=f"{ui.GAP}px {ui.PAD_X}px 0"),
         ui.row(ui.spacer(18)),
     ]
 
@@ -425,13 +465,13 @@ def render_alert(
         title=title,
         header="",
         blocks=blocks,
-        footer_html=ui.footer(_footer_lines(stamp=stamp, room=room_name, code=code, device=device)),
+        footer_html=ui.footer(_footer_lines(stamp=stamp, code=code, device=device)),
         preheader=f"{room_name} 当前余额 {amount} 元，已低于 {threshold:.2f} 元阈值",
         # 保留原有契约：本模板返回 HTML 片段（不含 <html> 外壳），
         # 片段自带外层 table 与页面底色，邮件客户端里渲染效果与完整文档一致。
         document=False,
     )
-    body = _rows_text(rows) + f"\n\n建议：{advice}"
+    body = _rows_text(rows) + _balance_trend_text(balance_chart) + f"\n\n建议：{advice}"
     return subject, body, html
 
 
@@ -442,6 +482,7 @@ def render_spike(
     rate,
     *,
     baseline: dict[str, Any] | None = None,
+    balance_chart: CompactBalanceChart | None = None,
 ) -> tuple[str, str, str]:
     """短时高耗告警邮件。
 
@@ -454,24 +495,27 @@ def render_spike(
     room_name = (reading.room.name if reading.room else "") or "房间"
     code = (reading.room.room_code if reading.room else "") or "-"
     device = (reading.room.device_id if reading.room else "") or "-"
-    amount = f"{reading.amount:.2f}" if reading.amount is not None else "-"
+    amount = money_text(reading.amount) if reading.amount is not None else "-"
     stamp = reading.fetched_at.strftime("%Y-%m-%d %H:%M:%S")
     gap = float(rate.gap_minutes or 0)
     window = f"{gap:.0f} 分钟"
     title = "短时异常高耗"
-    subject = _subject(room_name, f"{title}提醒", f"{rate.rate} 元/小时")
+    exact = getattr(rate, "exact_rate", None)
+    rate_text = format_rate(rate.rate, exact, threshold)
+    subject = _subject(room_name, f"{title}提醒", f"{rate_text} 元/小时")
 
     # 超出量：rate 可能不是 Decimal（测试里会传字符串），算不出就不展示
     excess = ""
     try:
-        excess = f"{float(rate.rate) - threshold:+.2f}"
+        difference = Decimal(rate_text) - Decimal(str(threshold))
+        excess = f"+{difference:f}" if 0 < difference < Decimal("0.01") else f"{difference:+.2f}"
     except (TypeError, ArithmeticError, ValueError):
         excess = ""
     # 前后两次余额变化：上一次余额可由「当前余额 + 窗口花费」反推，公式成立的前提是
     # 窗口内没有充值；HourlyRate 只在 delta > 0 时构造，所以这里一定成立。
     previous_amount = ""
     try:
-        previous_amount = f"{(reading.amount + Decimal(str(rate.delta))):.2f}"
+        previous_amount = money_text(reading.amount + Decimal(str(rate.delta)))
     except (TypeError, ArithmeticError, InvalidOperation):  # 兜底：算不出就留空
         previous_amount = ""
 
@@ -490,7 +534,7 @@ def render_spike(
     rows: list[tuple[str, str]] = [
         ("房间", f"{room_name}（{code}）"),
         ("当前余额", f"{amount} 元"),
-        ("异常速率", f"{rate.rate} 元/小时"),
+        ("异常速率", f"{rate_text} 元/小时"),
         ("告警阈值", f"{threshold:.2f} 元/小时"),
     ]
     if excess:
@@ -506,20 +550,22 @@ def render_spike(
             rows.append(("相当于平时", f"{multiple:.1f} 倍"))
     rows.append(("检测时间", stamp))
 
-    # 第一组卡片：异常本身
+    # 异常窗口与阈值
     detect_cards = [
         ("检测窗口", window,
          f"{rate.prev_at:%H:%M} → {rate.at:%H:%M}" if rate.prev_at else "最近两次读数"),
-        ("窗口内花费", f"{rate.delta} 元", f"折合 {rate.rate} 元/小时"),
-        ("当前余额", f"{amount} 元",
-         f"上一次约 {previous_amount} 元" if previous_amount else "上一次读数未知"),
+        ("窗口内花费", f"{rate.delta} 元", f"折合 {rate_text} 元/小时"),
+        ("告警阈值", f"{threshold:.2f} 元/小时",
+         f"超出 {excess} 元/小时" if excess else None),
     ]
-    # 第二组卡片：与平时对比（有基线才出）
+    if previous_amount:
+        detect_cards.append(("上一次余额", f"约 {previous_amount} 元", None))
+    # 有有效基线时才显示对比。
     compare_cards: list[Sequence[str | None]] = []
     if base_hourly is not None:
         compare_cards = [
-            ("近 7 天平均速率", f"{base_hourly:.2f} 元/小时", "按近 7 天余额净额折算"),
-            ("本次异常速率", f"{rate.rate} 元/小时",
+            ("近 7 天平均速率", f"{base_hourly:.2f} 元/小时", "按本次区间之前 7 天有效采样折算"),
+            ("本次异常速率", f"{rate_text} 元/小时",
              f"超出阈值 {excess} 元/小时" if excess else "本次检测值"),
             ("相当于平时", f"{multiple:.1f} 倍" if multiple is not None else "-",
              "当前速率 ÷ 平时速率"),
@@ -533,31 +579,28 @@ def render_spike(
     blocks = [
         ui.brand_header(
             title=title,
-            subtitle=f"最近 {window} 用电速率 {rate.rate} 元/小时，高于 {threshold:.2f} 元/小时阈值",
             status="alert",
-            badge="异常高耗",
-            meta=_room_meta(room_name, code, device),
+            meta=[f"房间 {room_name}"],
+            stamp=_short_stamp(stamp),
         ),
         ui.hero(
-            label="异常用电速率",
-            value=f"{rate.rate}",
-            unit="元/小时",
+            label="当前电费余额",
+            value=amount,
+            unit="元",
             status="alert",
-            caption=f"告警阈值 {threshold:.2f} 元/小时（超出 {excess}）" if excess
-                    else f"告警阈值 {threshold:.2f} 元/小时",
-            sub=f"检测时间 {stamp}",
+            secondary=("异常用电速率", f"{rate_text} 元/小时", f"最近 {window}"),
         ),
-        ui.row(ui.stat_grid(detect_cards, cols=3), padding=f"0 {ui.PAD_X - 6}px"),
+        ui.balance_strip(balance_chart),
+        ui.row(ui.section("检测明细", ui.metric_rows(detect_cards))),
         ui.row(
-            ui.section("与平时用电对比", ui.stat_grid(compare_cards, cols=3))
+            ui.section("与平时用电对比", ui.metric_rows(compare_cards))
             if compare_cards else
             ui.section("与平时用电对比", ui.empty_data_box(
                 "历史读数不足，暂无法对比平时用电水平。",
                 detail="积累 7 天以上读数后自动恢复对比。",
             )),
-            padding=f"0 {ui.PAD_X - 6}px",
         ),
-        ui.row(ui.callout("建议操作", advice, status="alert"), padding=f"0 {ui.PAD_X}px"),
+        ui.row(ui.callout("建议操作", advice, status="alert"), padding=f"{ui.GAP}px {ui.PAD_X}px 0"),
         ui.row(ui.spacer(18)),
     ]
 
@@ -565,27 +608,20 @@ def render_spike(
         title=title,
         header="",
         blocks=blocks,
-        footer_html=ui.footer(_footer_lines(stamp=stamp, room=room_name, code=code, device=device)),
-        preheader=f"{room_name} 最近 {window} 用电速率 {rate.rate} 元/小时，超过阈值",
+        footer_html=ui.footer(_footer_lines(stamp=stamp, code=code, device=device)),
+        preheader=f"{room_name} 最近 {window} 用电速率 {rate_text} 元/小时，超过阈值",
         document=False,
     )
-    body = _rows_text(rows) + f"\n\n{advice}"
+    body = _rows_text(rows) + _balance_trend_text(balance_chart) + f"\n\n{advice}"
     return subject, body, html
 
 
 # ------------------------------------------------------------------ Token 失效
 def _safe_error_text(exc: Any) -> str:
-    """给用户看的错误摘要：只留业务码与文案，不带路径、栈和内部变量。
-
-    完整异常留在本地日志（``logging``），邮件里只给「发生了什么」，不给
-    「代码哪一行炸了」——收件人并不需要，也看不懂。
-    """
-    code = getattr(exc, "code", None)
-    msg = getattr(exc, "msg", None)
-    if code is not None and msg:
-        return f"[{code}] {msg}"
-    text = str(exc or "").strip().splitlines()[0] if str(exc or "").strip() else "未知错误"
-    return text[:200]
+    """认证异常可能含请求参数或响应原文，仅输出固定诊断。"""
+    if str(getattr(exc, "code", "")) == "103":
+        return "[103] 请先登录"
+    return "平台登录状态失效"
 
 
 def render_auth_failure(
@@ -628,27 +664,19 @@ def render_auth_failure(
     blocks = [
         ui.brand_header(
             title=title,
-            subtitle="余额监控已暂停，需要手动更新 Token",
             status="danger",
-            badge="系统异常",
-            meta=_room_meta(room_name, code, device),
+            meta=[f"房间 {room_name}"],
+            stamp=_short_stamp(stamp),
         ),
-        ui.row(ui.notice(
-            "监控已无法查询余额，请在处理完成前不要依赖本系统的告警。",
-            status="danger", label="当前状态",
-        ), padding=f"{ui.PAD_Y}px {ui.PAD_X}px 0"),
-        ui.row(ui.stat_grid([
-            ("异常类型", "Token 失效", "登录态被平台拒绝"),
-            ("发生时间", stamp[:16], "本次检测到的时间"),
-            ("影响范围", "告警 / 日报 / 周报", "全部暂停"),
-        ], cols=3)),
-        ui.row(ui.section("详细信息", ui.detail_table([
-            ("房间", f"{room_name}（{code}）"),
+        ui.hero(label="余额监控", value="已暂停", status="danger",
+                secondary=("异常类型", "Token 失效", "登录态被平台拒绝")),
+        ui.row(ui.section("故障信息", ui.metric_rows([
             ("错误摘要", error_text),
+            ("影响范围", "告警 / 日报 / 周报"),
         ]))),
         ui.row(ui.callout("需要你做的操作", impact, status="danger", actions=steps,
                           extra_html=commands),
-               padding=f"0 {ui.PAD_X}px"),
+               padding=f"{ui.GAP}px {ui.PAD_X}px 0"),
         ui.row(ui.spacer(18)),
     ]
 
@@ -657,7 +685,7 @@ def render_auth_failure(
         header="",
         blocks=blocks,
         footer_html=ui.footer(_footer_lines(
-            stamp=stamp, room=room_name, code=code, device=device,
+            stamp=stamp, code=code, device=device,
             extra=("完整技术细节请查看本地运行日志。",),
         )),
         preheader="余额监控已暂停，需要重新抓包更新 Token",
@@ -714,12 +742,15 @@ def _usage_text(usage: dict[str, Any] | None) -> str:
     return text
 
 
-def _delta_text(delta_text: Any, pct: Any) -> str:
-    if delta_text is None:
-        return "数据不足，暂不比较"
+def _summary_delta(amount: Any, pct: Any) -> tuple[str, str, str | None]:
+    """同时返回纯文本、差额和可独立换行的百分比。"""
+    if amount is None:
+        return "数据不足，暂不比较", "数据不足，暂不比较", None
+    value = f"{amount} 元"
     if pct is None:
-        return f"{delta_text} 元"
-    return f"{delta_text} 元（{float(pct):+.1f}%）"
+        return value, value, None
+    change = f"{float(pct):+.1f}%"
+    return f"{value}（{change}）", value, change
 
 
 # ------------------------------------------------------------------ 重复提醒
@@ -734,6 +765,8 @@ def render_repeat(
     runtime: dict[str, Any] | None = None,
     avg_window: dict[str, Any] | None = None,
     last_alert: dict[str, Any] | None = None,
+    previous_amount: Decimal | None = None,
+    balance_chart: CompactBalanceChart | None = None,
 ) -> tuple[str, str, str]:
     """低余额高频提醒邮件（≤3 元，每 30 分钟）。
 
@@ -746,7 +779,7 @@ def render_repeat(
     1. ``mode=on`` 且 P50 可用 → 新口径 P50 + 保守值 + 估算依据；
     2. 旧口径给不出数、但 ``runtime`` 算出 P50（shadow 也会算）→ 用新口径补位，
        并在估算依据里注明「备用估算」——**不能让整行消失**；
-    3. 旧口径有值（``days_left`` / ``hours_left``，可能来自 ``daily_burn`` 兜底）→ 旧格式；
+    3. 滚动日均口径有值（``days_left`` / ``hours_left``）→ 按日均展示；
     4. 都没有 → 明确写「数据不足（覆盖 X 天 / 需 Y 天）」。
 
     第 2 条是 2026-12-09 线上缺字段的直接修复：冷启动前 5.25 天 7 天窗口覆盖率
@@ -768,7 +801,7 @@ def render_repeat(
     room_name = (reading.room.name if reading.room else "") or "房间"
     code = (reading.room.room_code if reading.room else "") or "-"
     device = (reading.room.device_id if reading.room else "") or "-"
-    amount = f"{reading.amount:.2f}" if reading.amount is not None else "-"
+    amount = money_text(reading.amount) if reading.amount is not None else "-"
     stamp = reading.fetched_at.strftime("%Y-%m-%d %H:%M:%S")
     title = "低余额提醒"
     subject = _subject(room_name, title, f"余额 {amount} 元")
@@ -795,7 +828,9 @@ def render_repeat(
         ("触发阈值", f"{threshold:.2f} 元"),
         (window_key, _usage_text(usage)),
     ]
-    if show_new:
+    if reading.amount is not None and reading.amount <= 0:
+        rows.append(("预计可用", format_runtime(reading.amount, 0.0, 0.0)))
+    elif show_new:
         rows.extend(_estimate_rows(runtime))
     elif show_backup:
         rows.extend(_estimate_rows(
@@ -811,71 +846,67 @@ def render_repeat(
     try:
         if last_alert and last_alert.get("amount") is not None:
             last_amount = Decimal(str(last_alert["amount"]))
-            delta = Decimal(amount) - last_amount
+            delta = reading.amount - last_amount
             minutes = last_alert.get("minutes")
             when_text = f"{float(minutes):.0f} 分钟前" if minutes is not None else "上次提醒"
             rows.append((
                 "较上次提醒",
-                f"{delta:+.2f} 元（上次 {last_amount:.2f} 元，{when_text}）",
+                f"{money_text(delta, signed=True)} 元（上次 {money_text(last_amount)} 元，{when_text}）",
             ))
             change_card = (
-                "较上次提醒", f"{delta:+.2f} 元",
-                f"{when_text} {last_amount:.2f} 元",
+                "较上次提醒", f"{money_text(delta, signed=True)} 元",
+                f"{when_text} {money_text(last_amount)} 元",
                 "alert" if delta < 0 else "ok",
             )
     except (InvalidOperation, TypeError, ValueError):
         change_card = None
 
     if change_card is None:
-        spend_text = (usage or {}).get("spend_text")
-        try:
-            spend = Decimal(str(spend_text))
-            delta = -spend
-            prev_gap = (usage or {}).get("prev_gap_minutes")
-            gap_text = (f"{float(prev_gap):.0f} 分钟前" if prev_gap else "上一条读数")
-            rows.append(("较上一条读数", f"{delta:+.2f} 元（{gap_text}）"))
-            change_card = ("较上一条读数", f"{delta:+.2f} 元", f"{gap_text}的窗口花费",
-                           "alert" if delta < 0 else "ok")
-        except (InvalidOperation, TypeError, ValueError):
+        if previous_amount is not None and reading.amount is not None:
+            delta = reading.amount - previous_amount
+            change = f"{money_text(delta, signed=True)} 元"
+            rows.append(("较上一条读数", change))
+            change_card = ("较上一条读数", change, None, "alert" if delta < 0 else "ok")
+        else:
+            rows.append(("较上一条读数", "暂无数据"))
             change_card = ("较上一条读数", "暂无数据", "需要至少两条有效读数")
 
     rows.append(("时间", stamp))
 
-    runtime_row = next((v for k, v in rows if k == "预计可用"), "暂无数据")
+    runtime_row = next(v for k, v in rows if k == "预计可用")
     usage_row = next((v for k, v in rows if k == window_key), "无数据")
+    runtime_value, _, runtime_note = runtime_row.partition("（")
+    runtime_note = runtime_note.partition("）")[0]
+    runtime_basis = next((v for k, v in rows if k == "估算依据"), None)
+    metrics = [("触发阈值", f"{threshold:.2f} 元", None), (window_key, usage_row, None), change_card]
+    if runtime_basis or len(runtime_note) > 16:
+        metrics.append(("可用时间说明", runtime_row, runtime_basis))
 
     prev_gap = (usage or {}).get("prev_gap_minutes")
     gap_note = ""
     if last_alert and last_alert.get("minutes") is not None:
         gap_note = f"距上次提醒 {float(last_alert['minutes']):.0f} 分钟"
-    elif prev_gap:
-        gap = float(prev_gap)
-        gap_note = f"距上一条读数 {gap:.0f} 分钟" if gap < 90 else f"距上一条读数 {gap / 60.0:.1f} 小时"
 
     advice = "余额已低于阈值，请尽快充值，避免停电。"
 
     blocks = [
         ui.brand_header(
             title=title,
-            subtitle=f"余额 {amount} 元，低于 {threshold:.2f} 元阈值",
             status="alert",
             badge="高频提醒",
-            meta=_room_meta(room_name, code, device),
+            meta=[f"房间 {room_name}"],
+            stamp=_short_stamp(stamp),
         ),
         ui.hero(
             label="当前电费余额",
             value=amount,
             unit="元",
             status="alert",
-            caption=f"触发阈值 {threshold:.2f} 元",
-            sub=gap_note or f"数据更新于 {stamp}",
+            secondary=("预计可用", runtime_value, runtime_note if len(runtime_note) <= 16 else ""),
         ),
-        ui.row(ui.stat_grid([
-            ("预计可用", runtime_row, "按近期用电速率推算"),
-            (window_key, usage_row, "本窗口内的用电与花费"),
-            change_card,
-        ], cols=3), padding=f"0 {ui.PAD_X - 6}px"),
-        ui.row(ui.callout("建议操作", advice, status="alert"), padding=f"0 {ui.PAD_X}px"),
+        ui.balance_strip(balance_chart),
+        ui.row(ui.section("低余额明细", ui.metric_rows(metrics), note=gap_note)),
+        ui.row(ui.callout("建议操作", advice, status="alert"), padding=f"{ui.GAP}px {ui.PAD_X}px 0"),
         ui.row(ui.spacer(14)),
     ]
 
@@ -883,11 +914,11 @@ def render_repeat(
         title=title,
         header="",
         blocks=blocks,
-        footer_html=ui.footer(_footer_lines(stamp=stamp, room=room_name, code=code, device=device)),
+        footer_html=ui.footer(_footer_lines(stamp=stamp, code=code, device=device)),
         preheader=f"{room_name} 余额 {amount} 元，请尽快充值",
         document=False,
     )
-    body = _rows_text(rows) + f"\n\n{advice}"
+    body = _rows_text(rows) + _balance_trend_text(balance_chart) + f"\n\n{advice}"
     return subject, body, html
 
 
@@ -903,32 +934,39 @@ def _daily_avg_text(report: dict[str, Any], key: str) -> str:
     return text
 
 
-def _runtime_hours_value(days: Any, hours: Any) -> str:
-    """卡片数值：只放小时数，避免整串括号在窄屏被拆行。"""
+def _runtime_display(
+    balance: Any, days: Any, hours: Any, *, stale: bool = False,
+    note: str = "按日均消费推算", reason: str = "",
+) -> tuple[str, str]:
+    """主数值与估算说明分行展示。区分余额耗尽、预测值过小及读数不足。"""
+    try:
+        amount = Decimal(str(balance))
+    except InvalidOperation:
+        amount = None
+    if amount is not None and amount.is_finite() and amount <= 0:
+        return "0 小时", "余额已耗尽"
+    if stale:
+        return "暂不预测", "数据已过期"
     if hours is None:
-        return "暂无数据"
-    return f"{float(hours):.1f} 小时"
-
-
-def _runtime_hours_sub(days: Any, hours: Any, note: str) -> str:
-    """卡片副标题：天数 + 口径说明。"""
-    if hours is None:
-        return "数据不足，继续采集后自动恢复"
-    if days is not None and float(days) >= 1.0:
-        return f"约 {float(days):.1f} 天 · {note}"
-    return f"不足 1 天 · {note}"
+        if reason and "（" in reason:
+            label, _, detail = reason.partition("（")
+            return label, detail.removesuffix("）")
+        return "暂无数据", reason or "数据不足，继续采集后自动恢复"
+    if float(hours) < 0.1:
+        return "不足 0.1 小时", note
+    value = f"{float(hours):.1f} 小时"
+    if days is not None and float(days) > 0:
+        return value, f"约 {float(days):.1f} 天 · {note}"
+    return value, f"不足 1 天 · {note}"
 
 
 def _runtime_card(report: dict[str, Any]) -> tuple[str, str]:
-    """卡片里的「预计可用」：数值只放小时，天数进副标题。
-
-    整串「307.3 小时（12.8 天）」在 375px 手机的三列卡片里会被拆成
-    「307.3 小时（12.8 / 天）」，括号断行比换行本身更难看。
-    """
-    hours = report.get("hours_left")
-    days = report.get("days_left")
-    return (_runtime_hours_value(days, hours),
-            _runtime_hours_sub(days, hours, "按日均消费推算"))
+    """卡片里的「预计可用」：数值只放小时，天数进副标题。"""
+    return _runtime_display(
+        report.get("balance", report.get("balance_text")),
+        report.get("days_left"), report.get("hours_left"),
+        stale=bool(report.get("runtime_stale")),
+    )
 
 
 def _daily_avg_card(report: dict[str, Any], key: str) -> tuple[str, str]:
@@ -944,6 +982,7 @@ def render_daily_summary(
     report: dict[str, Any],
     *,
     charts: Sequence[Any] | None = None,
+    balance_chart: CompactBalanceChart | None = None,
 ) -> tuple[str, str, str]:
     """每日 22:00 汇总。
 
@@ -951,8 +990,8 @@ def render_daily_summary(
     传了就按 CID 内嵌进 HTML，调用方需把同一批图片交给
     :meth:`EmailNotifier.send` 的 ``images`` 参数。
 
-    信息层级：今日电费（Hero）→ 今日三项卡片 → 24 小时对比 → 消费分析 → 趋势图 →
-    明细。``report["today"]`` 是 00:00 起的窗口，与「最近 24 小时」是两个口径，
+    信息层级：余额与预计可用时间 → 余额小折线 → 今日用电 → 24 小时对比 → 详细趋势。
+    ``report["today"]`` 是 00:00 起的窗口，与「最近 24 小时」是两个口径，
     两者都给：日报 22:00 发出时，今日只覆盖 22 小时，24 小时窗口会带上前一晚。
     """
     room = report.get("room") or {}
@@ -969,24 +1008,9 @@ def render_daily_summary(
     price = report.get("unit_price")
     balance_text = report.get("balance_text") or "-"
 
-    # Hero：优先「今日」，覆盖不足时退回「最近 24 小时」并说明原因
-    if today.get("sufficient") and today.get("spend_text") is not None:
-        hero_label = "今日累计电费"
-        hero_value = today["spend_text"]
-        hero_caption = "00:00 至本次统计时间"
-    elif usage.get("spend_text") is not None:
-        hero_label = "最近 24 小时电费"
-        hero_value = usage["spend_text"]
-        hero_caption = (
-            f"今日数据覆盖不足，展示最近 24 小时"
-            + (f"（{usage['kwh_text']} kWh）" if usage.get("kwh_text") else "")
-        )
-    else:
-        hero_label = "今日累计电费"
-        hero_value = "-"
-        hero_caption = "读数不足，继续采集后自动恢复"
-
-    delta_text = _delta_text(report.get("delta_prev_text"), report.get("delta_prev_pct"))
+    delta_text, delta_value, delta_pct = _summary_delta(
+        report.get("delta_prev_text"), report.get("delta_prev_pct"),
+    )
     delta_tone = _delta_tone(report.get("delta_prev_pct"))
     avg7_text = _daily_avg_text(report, "avg7")
     runtime_text = report.get("runtime_text") or "数据不足"
@@ -995,9 +1019,10 @@ def render_daily_summary(
         ("房间", f"{room_name}（{code}）"),
         ("统计时间", stamp),
         ("当前余额", f"{balance_text} 元"),
-        ("今日累计用电", f"{today['kwh_text']} kWh" if today.get("kwh_text") else "数据不足"),
-        ("今日累计电费", f"{today['spend_text']} 元" if today.get("spend_text") else "数据不足"),
+        ("今日累计用电", f"{today['kwh_text']} kWh" if today.get("sufficient", True) and today.get("kwh_text") else "数据不足"),
+        ("今日累计电费", f"{today['spend_text']} 元" if today.get("sufficient", True) and today.get("spend_text") else "数据不足"),
         ("最近 24 小时", _usage_text(usage)),
+        ("最近 24 小时读数", f"{int(usage.get('samples') or 0)} 条"),
         ("前 24 小时", _usage_text(prev_usage)),
         ("较前 24 小时", delta_text),
         ("近 7 天平均日消费", avg7_text),
@@ -1010,54 +1035,42 @@ def render_daily_summary(
         "「今日」为 00:00 至本次统计时间，覆盖不足时标注数据不足。"
     )
 
-    today_cards = [
-        ("今日用电量",
-         f"{today['kwh_text']} kWh" if today.get("kwh_text") else "数据不足",
-         "00:00 至今"),
-        ("今日电费",
-         f"{today['spend_text']} 元" if today.get("spend_text") else "数据不足",
-         "按电价折算"),
-        ("当前电费余额", f"{balance_text} 元", "本次读数"),
+    today_items = [
+        ("今日累计电费", f"{today['spend_text']} 元" if today.get("sufficient", True) and today.get("spend_text") else "数据不足"),
+        ("今日用电量", f"{today['kwh_text']} kWh" if today.get("sufficient", True) and today.get("kwh_text") else "数据不足"),
     ]
+    today_note = "今日数据覆盖不足" if not today.get("sufficient") else ""
+    avg7_value, avg7_sub = _daily_avg_card(report, "avg7")
     compare_cards = [
         ("最近 24 小时电费",
-         f"{usage['spend_text']} 元" if usage.get("spend_text") else "数据不足",
-         f"{usage.get('kwh_text')} kWh" if usage.get("kwh_text") else "无用电量数据"),
+         f"{usage['spend_text']} 元" if usage.get("sufficient", True) and usage.get("spend_text") else "数据不足",
+         f"{usage.get('kwh_text')} kWh" if usage.get("sufficient", True) and usage.get("kwh_text") else "无用电量数据"),
         ("前 24 小时电费",
-         f"{prev_usage['spend_text']} 元" if prev_usage.get("spend_text") else "数据不足",
-         f"{prev_usage.get('kwh_text')} kWh" if prev_usage.get("kwh_text") else "无用电量数据"),
-        ("较前 24 小时", delta_text, "环比变化", delta_tone),
-    ]
-    avg7_value, avg7_sub = _daily_avg_card(report, "avg7")
-    runtime_value, runtime_sub = _runtime_card(report)
-    analysis_cards = [
+         f"{prev_usage['spend_text']} 元" if prev_usage.get("sufficient", True) and prev_usage.get("spend_text") else "数据不足",
+         f"{prev_usage.get('kwh_text')} kWh" if prev_usage.get("sufficient", True) and prev_usage.get("kwh_text") else "无用电量数据"),
+        ("较前 24 小时", delta_value, delta_pct, delta_tone),
         ("近 7 天平均日消费", avg7_value, avg7_sub),
-        ("预计剩余可用", runtime_value, runtime_sub),
     ]
-
+    runtime_value, runtime_sub = _runtime_card(report)
     chart_html = _charts_html(charts)
 
     blocks = [
         ui.brand_header(
             title=title,
-            subtitle="今日与最近 24 小时用电分析",
             status="brand",
-            badge="每日报告",
-            meta=_room_meta(room_name, code, device),
+            meta=[f"房间 {room_name}"],
+            stamp=_short_stamp(stamp),
         ),
         ui.hero(
-            label=hero_label,
-            value=hero_value,
+            label="当前电费余额",
+            value=balance_text,
             unit="元",
             status="brand",
-            caption=hero_caption,
-            sub=f"统计时间 {stamp}",
+            secondary=("预计剩余可用", runtime_value, runtime_sub),
         ),
-        ui.row(ui.stat_grid(today_cards, cols=3), padding=f"0 {ui.PAD_X - 6}px"),
-        ui.row(ui.section("最近 24 小时对比", ui.stat_grid(compare_cards, cols=3)),
-               padding=f"0 {ui.PAD_X - 6}px"),
-        ui.row(ui.section("消费分析", ui.stat_grid(analysis_cards, cols=2)),
-               padding=f"0 {ui.PAD_X - 6}px"),
+        ui.balance_strip(balance_chart),
+        ui.row(ui.section("今日用电", ui.metric_rows(today_items), note=today_note)),
+        ui.row(ui.section("最近 24 小时对比", ui.metric_rows(compare_cards))),
         ui.row(ui.section("近 7 天趋势", chart_html) if chart_html else ""),
         ui.row(ui.section("详细信息", ui.detail_table([
             ("房间", f"{room_name}（{code}）"),
@@ -1071,13 +1084,12 @@ def render_daily_summary(
         title=title,
         header="",
         blocks=blocks,
-        footer_html=ui.footer(_footer_lines(stamp=stamp, room=room_name, code=code,
+        footer_html=ui.footer(_footer_lines(stamp=stamp, code=code,
                                             device=device, extra=(caliber,))),
         preheader=f"{room_name} 今日用电 {today.get('kwh_text') or '-'} kWh，"
-                  f"花费 {today.get('spend_text') or '-'} 元",
-        document=False,
+                  f"今日 {_usage_text(today)}",
     )
-    body = _rows_text(rows) + f"\n\n{caliber}"
+    body = _rows_text(rows) + _balance_trend_text(balance_chart) + f"\n\n{caliber}"
     return subject, body, html
 
 
@@ -1086,12 +1098,11 @@ def render_weekly_summary(
     report: dict[str, Any],
     *,
     charts: Sequence[Any] | None = None,
+    balance_chart: CompactBalanceChart | None = None,
 ) -> tuple[str, str, str]:
     """每周日 22:00 用电周报。``charts`` 语义同 :func:`render_daily_summary`。
 
-    与日报的区别不只是周期更长：周报要给「趋势 + 结论」，所以用 Hero 锚定
-    近 7 天电费、用带方向的环比卡片标出涨跌、用文字结论收尾，
-    明细表只保留区间与口径，避免把同一批数字重复三遍。
+    余额摘要和日报一致，下方展示近 7 天用电、环比、详细趋势及文字结论。
     """
     room = report.get("room") or {}
     period = report.get("period") or {}
@@ -1112,7 +1123,7 @@ def render_weekly_summary(
     price = report.get("unit_price")
     balance_text = report.get("balance_text") or "-"
 
-    delta_text = _delta_text(report.get("delta_text"), report.get("delta_pct"))
+    delta_text, delta_value, delta_pct = _summary_delta(report.get("delta_text"), report.get("delta_pct"))
     delta_tone = _delta_tone(report.get("delta_pct"))
     daily_avg_text = _daily_avg_text(report, "daily_avg")
     runtime_text = report.get("runtime_text") or "数据不足"
@@ -1122,6 +1133,7 @@ def render_weekly_summary(
         ("统计区间", period_text),
         ("统计时间", stamp),
         ("近 7 天", _usage_text(usage)),
+        ("近 7 天读数", f"{int(usage.get('samples') or 0)} 条"),
         ("前 7 天", _usage_text(prev_usage)),
         ("环比", delta_text),
         ("每日平均", daily_avg_text),
@@ -1133,52 +1145,40 @@ def render_weekly_summary(
     caliber = "统计口径：滚动 7 天 vs 前 7 天，数据来自本地读数。"
 
     total_cards = [
+        ("近 7 天累计电费", f"{usage['spend_text']} 元" if usage.get("sufficient", True) and usage.get("spend_text") else "数据不足"),
         ("近 7 天累计用电",
-         f"{usage['kwh_text']} kWh" if usage.get("kwh_text") else "数据不足",
+         f"{usage['kwh_text']} kWh" if usage.get("sufficient", True) and usage.get("kwh_text") else "数据不足",
          f"{int(usage.get('samples') or 0)} 条读数"),
-        ("近 7 天累计电费",
-         f"{usage['spend_text']} 元" if usage.get("spend_text") else "数据不足",
-         "按电价折算"),
-        ("当前电费余额", f"{balance_text} 元", "本次读数"),
     ]
     daily_avg_value, daily_avg_sub = _daily_avg_card(report, "daily_avg")
     runtime_value, runtime_sub = _runtime_card(report)
     compare_cards = [
         ("前 7 天电费",
-         f"{prev_usage['spend_text']} 元" if prev_usage.get("spend_text") else "数据不足",
-         f"{prev_usage.get('kwh_text')} kWh" if prev_usage.get("kwh_text") else "无用电量数据"),
-        ("环比变化", delta_text, "较前 7 天", delta_tone),
+         f"{prev_usage['spend_text']} 元" if prev_usage.get("sufficient", True) and prev_usage.get("spend_text") else "数据不足",
+         f"{prev_usage.get('kwh_text')} kWh" if prev_usage.get("sufficient", True) and prev_usage.get("kwh_text") else "无用电量数据"),
+        ("环比变化", delta_value, delta_pct, delta_tone),
         ("每日平均", daily_avg_value, daily_avg_sub),
     ]
-    analysis_cards = [
-        ("预计剩余可用", runtime_value, runtime_sub),
-        ("统计区间", period_text, "滚动 7 天"),
-    ]
-
     summary_text = _weekly_narrative(report, usage, prev_usage)
     chart_html = _charts_html(charts)
-
-    hero_value = usage.get("spend_text") or "-"
 
     blocks = [
         ui.brand_header(
             title=title,
-            subtitle="滚动 7 天 vs 前 7 天",
             status="brand",
-            badge="每周分析",
-            meta=_room_meta(room_name, code, device),
+            meta=[f"房间 {room_name}"],
+            stamp=_short_stamp(stamp),
         ),
         ui.hero(
-            label="近 7 天累计电费",
-            value=hero_value,
+            label="当前电费余额",
+            value=balance_text,
             unit="元",
             status="brand",
-            caption=f"统计区间 {period_text}",
-            sub=f"统计时间 {stamp}",
+            secondary=("预计剩余可用", runtime_value, runtime_sub),
         ),
-        ui.row(ui.stat_grid(total_cards, cols=3), padding=f"0 {ui.PAD_X - 6}px"),
-        ui.row(ui.section("与前 7 天对比", ui.stat_grid(compare_cards, cols=3)),
-               padding=f"0 {ui.PAD_X - 6}px"),
+        ui.balance_strip(balance_chart),
+        ui.row(ui.section("近 7 天用电", ui.metric_rows(total_cards))),
+        ui.row(ui.section("与前 7 天对比", ui.metric_rows(compare_cards))),
         ui.row(ui.section("每日趋势", chart_html) if chart_html else ""),
         ui.row(ui.callout("本周用电情况", summary_text, status="brand"),
                padding=f"{ui.GAP}px {ui.PAD_X}px 0"),
@@ -1195,13 +1195,12 @@ def render_weekly_summary(
         title=title,
         header="",
         blocks=blocks,
-        footer_html=ui.footer(_footer_lines(stamp=stamp, room=room_name, code=code,
+        footer_html=ui.footer(_footer_lines(stamp=stamp, code=code,
                                             device=device, extra=(caliber,))),
-        preheader=f"{room_name} 近 7 天电费 {usage.get('spend_text') or '-'} 元，"
+        preheader=f"{room_name} 近 7 天 {_usage_text(usage)}，"
                   f"日均 {daily_avg_text}",
-        document=False,
     )
-    body = _rows_text(rows) + f"\n\n{summary_text}\n\n{caliber}"
+    body = _rows_text(rows) + _balance_trend_text(balance_chart) + f"\n\n{summary_text}\n\n{caliber}"
     return subject, body, html
 
 
@@ -1215,10 +1214,11 @@ def _weekly_narrative(
     prev = prev_usage.get("spend_text")
     delta = report.get("delta_text")
     pct = report.get("delta_pct")
-    if spend is None:
+    if spend is None or not usage.get("sufficient", True):
         return "本周数据覆盖不足，暂不给出趋势结论；读数继续积累后自动恢复。"
     if delta is None or prev is None or pct is None:
-        return f"近 7 天累计电费 {spend} 元；缺少完整的前 7 天数据，暂不做环比判断。"
+        why = "前 7 天消费为零" if prev_usage.get("sufficient") and prev == "0.00" else "缺少完整的前 7 天数据"
+        return f"近 7 天累计电费 {spend} 元，{why}，暂不做环比判断。"
     value = float(pct)
     if value >= 10:
         return (
@@ -1271,13 +1271,11 @@ def render_self_test(
     blocks = [
         ui.brand_header(
             title=title,
-            subtitle="SMTP 通道配置验证",
             status="ok",
-            badge="测试通过",
-            meta=[],
+            stamp=_short_stamp(stamp),
         ),
-        ui.row(ui.notice("邮件通道工作正常，可以正常接收余额告警、日报与周报。", status="ok"),
-               padding=f"{ui.PAD_Y}px {ui.PAD_X}px 0"),
+        ui.hero(label="邮件通道", value="正常", status="ok",
+                secondary=("验证项目", "SMTP 投递", "余额告警、日报与周报")),
         ui.row(ui.section("通道信息", ui.detail_table(rows))),
         ui.row(ui.spacer(18)),
     ]
@@ -1314,8 +1312,8 @@ def _money(value: Any, suffix: str = " 元") -> str:
     if value in (None, ""):
         return "暂无数据"
     try:
-        return f"{float(value):.2f}{suffix}"
-    except (TypeError, ValueError):
+        return f"{money_text(value)}{suffix}"
+    except (InvalidOperation, TypeError, ValueError):
         return _esc(value)
 
 
@@ -1323,12 +1321,12 @@ def _signed_money(value: Any) -> str:
     if value in (None, ""):
         return "暂无历史数据"
     try:
-        number = float(value)
-    except (TypeError, ValueError):
+        number = Decimal(str(value))
+    except (InvalidOperation, TypeError, ValueError):
         return _esc(value)
     if number > 0:
-        return f"+{number:.2f} 元（充值/增加）"
-    return f"{number:.2f} 元"
+        return f"{money_text(number, signed=True)} 元（充值/增加）"
+    return f"{money_text(number)} 元"
 
 
 def _level_status(spec: LevelSpec) -> str:
@@ -1366,7 +1364,9 @@ def _digest_text(reading, digest: dict[str, Any], spec: LevelSpec, decision) -> 
         "",
         f"当前余额：{amount}",
     ]
-    if threshold is not None:
+    if threshold is not None and spec.level == 0:
+        lines.append(f"通知类型：{spec.name}（恢复阈值 {_money(threshold)}）")
+    elif threshold is not None:
         lines.append(f"预警等级：{spec.level} 级 · {spec.name}（阈值 {_money(threshold)}）")
     else:
         lines.append(f"通知类型：{spec.name}")
@@ -1391,17 +1391,19 @@ def _digest_text(reading, digest: dict[str, Any], spec: LevelSpec, decision) -> 
         lines.append("今日累计用电：暂无数据")
         lines.append("今日累计电费：暂无数据")
     window = float(digest.get("window_minutes") or 60)
-    lines.append(f"最近 {window:.0f} 分钟：{usage.get('spend_text') or '数据不足'} 元"
-                 + (f" / {usage.get('kwh_text')} kWh" if usage.get("kwh_text") else ""))
+    spend = usage.get('spend_text')
+    spend_label = f"{spend} 元" if spend is not None else "数据不足"
+    lines.append(f"最近 {window:.0f} 分钟：{spend_label}"
+                 + (f" / {usage.get('kwh_text')} kWh" if usage.get("sufficient", True) and usage.get("kwh_text") else ""))
     lines.append("")
 
     if avg.get("value_text"):
         # 优先用 basis 说明口径：覆盖不足时 avg 来自「余额净额斜率」备用口径，
         # 这时写「0 天有效数据」会和前面的数字自相矛盾。
         note = avg.get("basis") or f"{avg.get('valid_days', 0)} 天有效数据"
-        lines.append(f"近 7 天平均日消费：{avg['value_text']} 元（{note}）")
+        lines.append(f"近 7 天平均日消费：{avg['value_text']} 元/天（{note}）")
         if avg.get("kwh_text"):
-            lines.append(f"近 7 天日均用电：{avg['kwh_text']} kWh")
+            lines.append(f"近 7 天日均用电：{avg['kwh_text']} kWh/天")
     else:
         lines.append(f"近 7 天平均日消费：数据不足（有效 {avg.get('valid_days', 0)} 天）")
     lines.append("")
@@ -1426,13 +1428,15 @@ def render_level_alert(
     cfg: dict[str, Any],
     decision,
     digest: dict[str, Any],
+    *,
+    balance_chart: CompactBalanceChart | None = None,
 ) -> tuple[str, str, str, list[tuple[str, bytes]]]:
-    """四级预警 / 恢复通知：卡片式 HTML + CID 图表 + 纯文本兜底。
+    """四级预警 / 恢复通知：卡片式 HTML、余额小图、详细图表和纯文本。
 
     返回 ``(subject, body, html, images)``，``images`` 直接传给
     :meth:`EmailNotifier.send`。
     """
-    spec, color, background = _level_theme(decision)
+    spec, _, _ = _level_theme(decision)
     status = _level_status(spec)
     room = (reading.room.name if reading.room else "") or "房间"
     code = (reading.room.room_code if reading.room else "") or "-"
@@ -1455,60 +1459,45 @@ def render_level_alert(
 
     header = ui.brand_header(
         title=spec.title,
-        subtitle=f"房间 {room} · 电表 {device}",
         status=status,
         badge=f"{spec.level} 级 · {spec.name}" if spec.level else spec.name,
-        meta=[f"编码 {code}"],
+        meta=[f"房间 {room}"],
+        stamp=_short_stamp(stamp_text),
     )
 
-    # ---- 核心余额
+    threshold_text = _money(threshold) if threshold is not None else "-"
+    runtime_card_value, runtime_card_sub = _runtime_display(
+        reading.amount, runtime.get("days"), runtime.get("hours"),
+        stale=bool(digest.get("stale")), reason=runtime.get("text") or "",
+    )
     hero_block = ui.hero(
         label="当前电费余额",
         value=amount.replace(" 元", ""),
         unit="元",
         status=status,
-        caption=f"预警阈值 {_money(threshold)}" if threshold is not None else "",
-        sub=f"数据更新于 {stamp_text}",
+        secondary=("预计剩余可用", runtime_card_value, runtime_card_sub),
     )
-
-    threshold_text = _money(threshold) if threshold is not None else "-"
-    # 卡片里塞「约 26.3 小时（1.1 天）」会挤成两行；数值只留小时，天数放副标题
-    runtime_hours = runtime.get("hours")
-    runtime_days = runtime.get("days")
-    if runtime_hours is None:
-        runtime_card_value = "暂无数据"
-        runtime_card_sub = runtime.get("basis") or "数据不足，继续采集后自动恢复"
-    else:
-        runtime_card_value = f"{float(runtime_hours):.1f} 小时"
-        if runtime_days is not None and float(runtime_days) >= 1.0:
-            runtime_card_sub = f"约 {float(runtime_days):.1f} 天 · 按日均消费推算"
-        else:
-            runtime_card_sub = "不足 1 天 · 按日均消费推算"
-    # 顶部只放两张卡：375px 手机宽度下三列会把「26.3 小时」断成「26.3 小 / 时」。
-    # 今日花费在「今日用电情况」里已经有完整口径，不需要在这里再重复一次。
-    top_cards = ui.stat_grid([
-        ("当前预警阈值", threshold_text, spec.name if spec.level else "已恢复正常"),
-        ("预计剩余可用", runtime_card_value, runtime_card_sub),
-    ], cols=2)
+    threshold_item = (
+        ("当前预警阈值", threshold_text, spec.name) if spec.level else
+        ("恢复阈值", threshold_text, "已恢复正常")
+    )
 
     # ---- 余额变化
     if change.get("status") == "ok":
         previous_at = _short_stamp(change.get("previous_at"))
         try:
             delta_number = float(change.get("delta"))
-            delta_value = f"{delta_number:+.2f} 元"
+            delta_value = f"{money_text(change.get('delta'), signed=True)} 元"
+            change_note = "余额持平" if not delta_number else "充值" if delta_number > 0 else "电费消耗"
         except (TypeError, ValueError):
-            delta_value = "暂无数据"
+            delta_value, change_note = "暂无数据", ""
         change_items = [
             ("上一次余额", _money(change.get("previous")), previous_at),
-            ("当前余额", _money(change.get("current")), "本次读数"),
-            ("余额变化", delta_value,
-             "充值" if change.get("recharged") else "电费消耗"),
+            ("余额变化", delta_value, change_note),
         ]
     else:
         change_items = [
             ("上一次余额", "暂无历史数据", "首次采集或历史已清理"),
-            ("当前余额", _money(reading.amount), "本次读数"),
             ("本次余额变化", "暂无历史数据", "需要至少两条有效读数"),
         ]
 
@@ -1517,7 +1506,7 @@ def render_level_alert(
     # 只有 1 条读数、根本算不出用量。标签写明是「最近一个采样窗口」，避免被读成
     # 精确的整 60 分钟口径。
     window_note = (
-        f"按实测轮询间隔自适应（{window:.0f} 分钟）"
+        "按采样间隔调整"
         if abs(window - 60.0) >= 1.0 else "最近 60 分钟"
     )
     today_items = [
@@ -1525,10 +1514,10 @@ def render_level_alert(
          "00:00 至今" if today.get("sufficient") else "采集覆盖不足"),
         ("今日累计电费", _money(today.get("spend")), "按电价折算"),
         (f"最近 {window:.0f} 分钟用电", f"{usage.get('kwh_text')} kWh"
-         if usage.get("kwh_text") else "数据不足",
+         if usage.get("sufficient", True) and usage.get("kwh_text") else "数据不足",
          f"{int(usage.get('samples') or 0)} 条读数"),
         (f"最近 {window:.0f} 分钟电费", f"{usage.get('spend_text')} 元"
-         if usage.get("spend_text") else "数据不足", window_note),
+         if usage.get("sufficient", True) and usage.get("spend_text") else "数据不足", window_note),
     ]
 
     # ---- 图表
@@ -1548,15 +1537,14 @@ def render_level_alert(
         f"基于 {avg.get('valid_days')} 天有效数据"
         if avg.get("value_text") else f"有效数据 {avg.get('valid_days', 0)} 天，继续采集后自动恢复"
     )
-    analysis_cards = ui.stat_grid([
+    analysis_cards = ui.metric_rows([
         ("近 7 天平均日消费", avg_text, avg_sub),
         ("近 7 天日均用电",
          f"{avg.get('kwh_text')} kWh/天" if avg.get("kwh_text") else "数据不足",
          "按电价折算"),
-    ], cols=2)
+    ])
     analysis_note = (
-        "折算依据：余额 ÷ 日均消费。预计时间基于历史日均消费线性推算，"
-        "实际可用时间会随用电量变化；数据覆盖不足或采集中断时不做预测。"
+        "实际可用时间会随用电量变化。数据覆盖不足或采集中断时暂停预测。"
     )
 
     # ---- 提示条
@@ -1576,16 +1564,15 @@ def render_level_alert(
 
     blocks = [
         hero_block,
-        ui.row(top_cards, padding=f"0 {ui.PAD_X - 6}px"),
+        ui.balance_strip(balance_chart),
         ui.row(
-            ui.section("余额变化", ui.stat_grid(change_items, cols=3))
-            + ui.section("今日用电情况", ui.stat_grid(today_items, cols=2))
-            + (ui.section("历史用电趋势", chart_html) if chart_html else "")
+            ui.section("余额变化", ui.metric_rows([threshold_item, *change_items]))
+            + ui.section("今日用电情况", ui.metric_rows(today_items))
             + ui.section("消费分析", analysis_cards, note=analysis_note),
-            padding=f"0 {ui.PAD_X - 6}px",
         ),
         stale_block,
         advice_block,
+        ui.row(ui.section("历史用电趋势", chart_html) if chart_html else ""),
         ui.row(ui.spacer(20)),
     ]
 
@@ -1593,12 +1580,12 @@ def render_level_alert(
         title=spec.title,
         header=header,
         blocks=blocks,
-        footer_html=ui.footer(_footer_lines(stamp=stamp_text, room=room, code=code,
+        footer_html=ui.footer(_footer_lines(stamp=stamp_text, code=code,
                                             device=device)),
         preheader=f"{room} 当前余额 {amount}，{spec.name}",
         document=True,
     )
 
-    body = "\n".join(_digest_text(reading, digest, spec, decision))
+    body = "\n".join(_digest_text(reading, digest, spec, decision)) + _balance_trend_text(balance_chart)
     images = [img.as_tuple() for img in digest.get("charts") or []]
     return subject, body, html, images

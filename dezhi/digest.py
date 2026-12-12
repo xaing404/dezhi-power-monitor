@@ -20,15 +20,18 @@ from typing import Any
 
 from .charts import ChartImage, build_balance_chart, build_charts
 from .levels import LevelSpec
-from .models import BalanceReading
+from .models import BalanceReading, row_amount, money_text
 from .stats import (
     balance_change,
     daily_series,
     summarize_days,
     timezone_of,
 )
-from .store import ReadingStore, parse_ts
-from .summary import estimate_runtime, sample_interval_minutes, window as summary_window
+from .store import ReadingStore
+from .summary import (
+    estimate_runtime, format_runtime, runtime_is_stale, runtime_max_gap_minutes,
+    sample_interval_minutes, window as summary_window,
+)
 
 log = logging.getLogger("dezhi.digest")
 
@@ -44,10 +47,20 @@ def _runtime_block(
     *,
     basis: str,
     valid_days: int,
+    stale_reason: str,
 ) -> dict[str, Any]:
-    if amount is None:
+    if amount is None or not amount.is_finite():
         return {"hours": None, "days": None, "text": "暂无数据（未取到余额）", "basis": basis}
-    if avg is None or avg <= 0:
+    if amount <= 0:
+        return {"hours": 0.0, "days": 0.0, "text": format_runtime(amount, 0.0, 0.0), "basis": basis}
+    if stale_reason:
+        return {
+            "hours": None,
+            "days": None,
+            "text": "暂不预测（数据已过期，见下方说明）",
+            "basis": stale_reason,
+        }
+    if avg is None:
         return {
             "hours": None,
             "days": None,
@@ -56,9 +69,11 @@ def _runtime_block(
         }
     days, hours = estimate_runtime(amount, avg)
     if hours is None:
-        return {"hours": None, "days": None, "text": "数据不足", "basis": basis}
+        return {"hours": None, "days": None, "text": "暂无可用估算（有效区间内余额无下降）", "basis": basis}
     # 余额不足 1 天时「0.0 天」是纯噪音，只给小时；≥1 天才补上天数便于直观判断
-    if days is None or days < 1.0:
+    if hours == 0:
+        text = format_runtime(amount, days, hours)
+    elif hours < 24.0:
         text = f"约 {float(hours):.1f} 小时（不足 1 天）"
     else:
         text = f"约 {float(hours):.1f} 小时（{float(days):.1f} 天）"
@@ -80,16 +95,16 @@ def build_digest(
     room_code = (room.room_code if room else "") or ""
     price = reading.unit_price
     tz = timezone_of(cfg)
-    alert_cfg = (cfg or {}).get("alert", {}) or {}
-    stale_minutes = float((alert_cfg.get("levels", {}) or {}).get("stale_after_minutes", 180) or 180)
+    stale_minutes = runtime_max_gap_minutes(cfg)
 
     # 1) 上一次余额与变化
-    change = balance_change(store, room_code, reading.amount, moment)
+    change = balance_change(store, room_code, reading.amount, reading.fetched_at)
 
     # 2) 近 7 天日序列（含今天）
     try:
         series = daily_series(
             store, room_code, days=7, now=moment, unit_price=price, tz=tz,
+            max_gap_minutes=stale_minutes,
         )
     except Exception as exc:  # noqa: BLE001 - 统计失败不能拖垮告警
         log.warning("日统计失败 room=%s: %s", room_code or "-", exc)
@@ -99,14 +114,14 @@ def build_digest(
     # 3) 最近一个采样窗口（与 3 元提醒同口径，自适应采样间隔）
     watch_cfg = (cfg or {}).get("watch", {}) or {}
     planned = float(
-        watch_cfg.get("low_interval_minutes") or watch_cfg.get("interval_minutes") or 60
+        watch_cfg.get("low_interval_minutes") or watch_cfg.get("interval_minutes") or 30
     )
     interval = sample_interval_minutes(store, room_code, now=moment, default=planned)
     window_minutes = max(60.0, 2.0 * interval + 5.0)
     try:
         usage = summary_window(
             store, room_code, moment - timedelta(minutes=window_minutes), moment,
-            min_span_hours=interval / 60.0,
+            min_span_hours=interval / 60.0, max_gap_minutes=stale_minutes,
         ).as_dict(price)
     except Exception as exc:  # noqa: BLE001
         log.warning("窗口统计失败 room=%s: %s", room_code or "-", exc)
@@ -114,41 +129,18 @@ def build_digest(
                  "window_minutes": round(window_minutes, 1), "sufficient": False}
 
     # 4) 数据新鲜度：相邻读数间隔超过阈值就不预测
-    stale = False
-    stale_reason = ""
     previous_at = change.previous_at
-    if previous_at is not None:
-        gap_minutes = (moment - previous_at).total_seconds() / 60.0
-        if gap_minutes > stale_minutes:
-            stale = True
-            stale_reason = (
-                f"上一条读数在 {gap_minutes / 60.0:.1f} 小时前"
-                f"（阈值 {stale_minutes / 60.0:.1f} 小时），数据已过期"
-            )
-
+    gap_seconds = (reading.fetched_at - previous_at).total_seconds() if previous_at else None
+    stale = runtime_is_stale(moment, reading.fetched_at, gap_seconds, stale_minutes)
+    stale_reason = (
+        f"最新余额过旧或最近采样有断档（阈值 {stale_minutes / 60.0:.1f} 小时），数据已过期"
+        if stale else ""
+    )
     avg = summary["avg"]
-    basis = f"近 7 天日均（{summary['valid_days']} 天有效数据）"
-    if avg is None:
-        fallback = None
-        if room_code:
-            try:
-                fallback = store.daily_burn(room_code, days=7, now=moment)
-            except Exception:  # noqa: BLE001
-                fallback = None
-        if fallback is not None and fallback > 0:
-            avg = fallback
-            basis = "近 7 天余额净额斜率（覆盖不足，备用口径）"
-
-    if stale:
-        runtime = {
-            "hours": None,
-            "days": None,
-            "text": "暂不预测（数据已过期，见下方说明）",
-            "basis": stale_reason,
-        }
-    else:
-        runtime = _runtime_block(reading.amount, avg, basis=basis,
-                                 valid_days=summary["valid_days"])
+    basis = f"近 7 天按有效采样时长折算（{summary['valid_days']} 天有有效数据）"
+    runtime = _runtime_block(
+        reading.amount, avg, basis=basis, valid_days=summary["valid_days"], stale_reason=stale_reason,
+    )
 
     # 5) 图表（失败降级）
     charts: list[ChartImage] = []
@@ -174,9 +166,9 @@ def build_digest(
             history = store.readings_between(
                 room_code, moment - timedelta(days=7), moment,
             )
-            points = [(row.get("_ts"), row.get("amount")) for row in history]
+            points = [(row.get("_ts"), row_amount(row)) for row in history]
             balance_img = build_balance_chart(
-                points,
+                points, max_gap_minutes=stale_minutes,
                 width=float(settings.get("width", 5.5) or 5.5),
                 height=float(settings.get("balance_height", 1.9) or 1.9),
                 dpi=int(settings.get("dpi", 110) or 110),
@@ -194,7 +186,7 @@ def build_digest(
         "today_sufficient": summary["today_sufficient"],
         "avg": {
             "value": str(avg) if avg is not None else None,
-            "value_text": f"{float(avg):.2f}" if avg is not None else None,
+            "value_text": money_text(avg) if avg is not None else None,
             "kwh_text": (
                 f"{float(summary['avg_kwh']):.2f}" if summary["avg_kwh"] is not None else None
             ),

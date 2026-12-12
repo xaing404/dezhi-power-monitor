@@ -123,6 +123,7 @@ def test_dpapi_roundtrip():
     assert secure.unprotect(blob) == b"hello-token"
 
 
+@pytest.mark.skipif(not secure.available(), reason="Windows DPAPI 加密格式")
 def test_token_store_not_plaintext(tmp_path):
     path = tmp_path / "token.json"
     store = TokenStore(path)
@@ -133,6 +134,7 @@ def test_token_store_not_plaintext(tmp_path):
     assert store.load()["token"] == "SECRET-TOKEN-123"
 
 
+@pytest.mark.skipif(not secure.available(), reason="Windows DPAPI 迁移")
 def test_token_store_migrates_legacy_plaintext(tmp_path):
     path = tmp_path / "token.json"
     path.write_text(json.dumps({"token": "OLD-PLAIN", "saved_at": 1}), encoding="utf-8")

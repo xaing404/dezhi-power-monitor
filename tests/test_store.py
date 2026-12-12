@@ -70,13 +70,14 @@ def test_trend_reports_window_and_days_left(tmp_path):
     svc = DezhiService(cfg)
 
     svc.store.save(reading("20.00", NOW - timedelta(days=10)))
-    svc.store.save(reading("15.00", NOW - timedelta(days=6)))
-    svc.store.save(reading("9.00", NOW))
+    for step in range(49):
+        svc.store.save(reading(Decimal("15") - Decimal("0.125") * step,
+                               NOW - timedelta(hours=144 - 3 * step)))
 
     out = svc.trend(CODE, days=7, now=NOW)
     assert out["window_days"] == 7
     assert out["days_left"] == 9.0, out
     assert out["hours_left"] == 216.0, out
     assert out["runtime_text"] == "216.0 小时（9.0 天）", out
-    assert out["samples"] == 3
+    assert out["samples"] == 49
     assert out["daily_burn_text"] == "1.00", "CLI 需要 2 位小数的可读值"

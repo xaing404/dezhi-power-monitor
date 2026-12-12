@@ -3,6 +3,12 @@
 .gitignore
 .state
 .workbuddy-ai
+.workbuddy
+candidates.txt
+*.tar
+*.pem
+*.key
+*.har
 config.yaml
 .env
 .env.*

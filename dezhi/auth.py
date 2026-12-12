@@ -14,6 +14,7 @@ import json
 import logging
 import os
 import time
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -49,18 +50,31 @@ class TokenStore:
         except (OSError, ValueError):
             return None
 
-        if data.get("enc") == "dpapi" and data.get("blob"):
-            raw = secure.unprotect(base64.b64decode(data["blob"]), self.ENTROPY)
+        if not isinstance(data, dict):
+            return None
+        if data.get("enc") == "dpapi":
+            try:
+                raw = secure.unprotect(base64.b64decode(data.get("blob"), validate=True), self.ENTROPY)
+            except (ValueError, TypeError):
+                return None
             if raw is None:
                 log.warning("DPAPI 解密失败（可能换了 Windows 用户），忽略缓存 token")
                 return None
-            data["token"] = raw.decode("utf-8")
+            try:
+                data["token"] = raw.decode("utf-8")
+            except UnicodeError:
+                return None
             return data
 
-        if data.get("token"):
+        if isinstance(data.get("token"), str) and data["token"]:
             # 旧格式：迁移为加密存储
-            self.save(data["token"], username=data.get("username", ""),
-                      extra={"migrated_from": "v1"})
+            blob = secure.protect(data["token"].encode("utf-8"), self.ENTROPY)
+            if blob is not None:
+                try:
+                    self._write({"saved_at": data.get("saved_at", 0), "username": data.get("username", ""),
+                                 "v": 2, "enc": "dpapi", "blob": base64.b64encode(blob).decode("ascii")})
+                except OSError:
+                    log.warning("旧凭证缓存只读，无法迁移")
             return data
         return None
 
@@ -68,23 +82,26 @@ class TokenStore:
         payload: dict[str, Any] = {
             "saved_at": int(time.time()),
             "username": username,
-            **(extra or {}),
+            **{k: v for k, v in (extra or {}).items() if k not in {"token", "enc", "blob", "v"}},
         }
         blob = secure.protect(token.encode("utf-8"), self.ENTROPY)
         if blob is not None:
             payload.update({"v": 2, "enc": "dpapi", "blob": base64.b64encode(blob).decode("ascii")})
         else:
+            if secure.IS_WINDOWS:
+                raise ApiError("storage", "无法保护凭证，已取消保存")
             payload.update({"v": 1, "token": token})
             log.warning("DPAPI 不可用，token 以明文保存（权限 0600）")
+        self._write(payload)
 
-        tmp = self.path.with_suffix(".tmp")
-        with open(tmp, "w", encoding="utf-8") as fh:
-            json.dump(payload, fh, ensure_ascii=False, indent=2)
-        os.replace(tmp, self.path)
+    def _write(self, payload: dict[str, Any]) -> None:
+        fd, tmp = tempfile.mkstemp(dir=self.path.parent)
         try:
-            os.chmod(self.path, 0o600)
-        except OSError:
-            pass
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                json.dump(payload, fh, ensure_ascii=False, indent=2)
+            os.replace(tmp, self.path)
+        finally:
+            Path(tmp).unlink(missing_ok=True)
 
     def clear(self) -> None:
         if self.path.exists():
@@ -161,7 +178,7 @@ class Authenticator:
         if not self.username or not self.password:
             raise ApiError("config", "auth.username / auth.password 未配置，无法登录")
 
-        log.info("login as %s via %s", self.username, path)
+        log.info("开始登录")
         try:
             data = self.client.post(path, data=payload, need_auth=False, retries=1)
         except ParamError as exc:
@@ -175,7 +192,7 @@ class Authenticator:
 
         token = extract_token(data)
         if not token:
-            raise ApiError("parse", f"登录成功但未找到 token 字段，返回体：{data!r}", path=path)
+            raise ApiError("parse", "登录响应缺少 token 字段", path=path)
 
         self.client.token = token
         self.store.save(token, username=self.username, extra={"login_path": path})

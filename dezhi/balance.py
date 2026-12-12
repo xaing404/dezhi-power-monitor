@@ -1,39 +1,29 @@
-"""余额查询与字段解析。
-
-现实约束：C 端接口路径要等抓包确认，且不同学校/不同版本的返回结构不一致。
-因此解析器分三层：
-    L1  显式路径（config.parse.amount_paths）——精确、可回归；
-    L2  语义匹配（键名命中 balance/surplus/remain/余额 等）——容错；
-    L3  数值启发（最大候选 + 单位/分角判断）——兜底，需人工确认。
-命中哪一层都会写进 BalanceReading.source_path，方便一眼看出是否降级。
-"""
+"""按唯一房间身份查询，仅解析明确的预付费余额。"""
 
 from __future__ import annotations
 
 import json
 import logging
 import re
-from datetime import datetime
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal
+import time
+from uuid import uuid4
 from pathlib import Path
 from typing import Any, Iterable, Mapping
 
 from .client import GatewayClient
-from .errors import AuthError, CircuitOpenError, EndpointNotFound, ParseError
-from .models import BalanceReading, Room
+from .errors import EndpointNotFound, ParseError
+from .models import BalanceReading, Room, currency_amount, number
 
 log = logging.getLogger("dezhi.balance")
 
-AMOUNT_KEY = re.compile(
-    r"(balance|surplus|remain|remaining|left|money|amount|fee|charge|余额|剩余)", re.I
-)
-EXCLUDE_KEY = re.compile(r"(total|history|sum|count|id|time|date|rate|price|unit|type)", re.I)
+MONEY = re.compile(r"(?:[¥￥]|CNY|RMB)?\s*([+-]?(?:[0-9]{1,3}(?:,[0-9]{3})+|[0-9]+)(?:\.[0-9]+)?)\s*(?:元)?", re.I)
 CENT_KEY = re.compile(r"(fen|cent|分)$", re.I)
 STATUS_KEY = re.compile(r"(state|status|switch|relay|online)", re.I)
 
 ID_KEYS = ("roomId", "id", "roomID", "room_id")
 # 注意：页面上的「编码」是 communicationCode，不是 electricNumber
-CODE_KEYS = ("communicationCode", "electricNumber", "electricityNumber", "roomCode", "code", "meterNo")
+CODE_KEYS = ("communicationCode", "roomCode")
 NAME_KEYS = ("deviceName", "roomName", "name", "roomNo", "nickName")
 FULL_KEYS = ("address", "fullName", "pathName", "roomFullName", "allName")
 TYPE_KEYS = ("roomType", "type")
@@ -67,19 +57,12 @@ def dig(obj: Any, dotted: str) -> Any:
 
 
 def to_decimal(value: Any) -> Decimal | None:
-    if isinstance(value, bool) or value is None:
-        return None
-    if isinstance(value, (int, float, Decimal)):
-        return Decimal(str(value))
     if isinstance(value, str):
-        cleaned = re.sub(r"[^\d.\-]", "", value.replace(",", ""))
-        if cleaned in ("", "-", ".", "-."):
+        match = MONEY.fullmatch(value.strip())
+        if not match:
             return None
-        try:
-            return Decimal(cleaned)
-        except InvalidOperation:
-            return None
-    return None
+        value = match[1].replace(",", "")
+    return number(value)
 
 
 def first_present(mapping: Mapping[str, Any], keys: Iterable[str]) -> Any:
@@ -142,7 +125,7 @@ class BalanceService:
             items = [x for x in (find_list(data) or []) if isinstance(x, Mapping)]
 
         rooms: list[Room] = []
-        seen: set[str] = set()
+        seen: dict[str, Room] = {}
         # roomDetail 不含 address，用 roomInfoList 的 address 回填
         addr_map: dict[str, str] = {}
         if isinstance(data, Mapping) and isinstance(data.get("roomInfoList"), list):
@@ -151,11 +134,20 @@ class BalanceService:
                     addr_map[str(x["id"])] = str(x["address"])
 
         for item in items:
-            room_id = str(first_present(item, ID_KEYS) or "") or None
+            room_id = str(first_present(item, ID_KEYS) or "").strip() or None
+            if len({str(item[k]) for k in CODE_KEYS if item.get(k)}) > 1:
+                raise ParseError("房间列表中的通信编码不一致")
             if room_id and room_id in seen:
+                current = seen[room_id]
+                for attr, keys in (("room_code", CODE_KEYS), ("room_type", TYPE_KEYS),
+                                   ("device_id", DEVICE_KEYS)):
+                    other = str(first_present(item, keys) or "")
+                    previous = getattr(current, attr)
+                    if other and previous and other != previous:
+                        raise ParseError("房间列表中同一 ID 存在冲突身份")
+                    if other:
+                        setattr(current, attr, other)
                 continue
-            if room_id:
-                seen.add(room_id)
             rooms.append(
                 Room(
                     room_id=room_id,
@@ -168,66 +160,60 @@ class BalanceService:
                     raw=dict(item),
                 )
             )
+            if room_id:
+                seen[room_id] = rooms[-1]
         return rooms
 
-    def resolve(self, target: Room) -> Room | None:
-        """用 roomCode / roomId / 名称，在房间列表里补全 roomId + roomType。"""
-        try:
-            rooms = self.rooms()
-        except Exception as exc:  # noqa: BLE001
-            log.debug("resolve failed: %s", exc)
-            return None
-        if not rooms:
-            return None
-        for room in rooms:
-            if target.room_id and room.room_id == target.room_id:
-                return room
-        if target.room_code:
-            for room in rooms:
-                if room.room_code == target.room_code:
-                    return room
-                if room.raw.get("electricNumber") == target.room_code:
-                    return room
-        if target.name:
-            for room in rooms:
-                if room.name == target.name or (room.full_name and target.name in room.full_name):
-                    return room
-        return rooms[0]
+    def resolve(self, target: Room) -> Room:
+        """仅按显式身份求交集，禁止按名称、表号或位置猜测。"""
+        if not (target.room_code or target.room_id):
+            raise ParseError("需要指定房间通信编码或房间 ID")
+        matches = [
+            r for r in self.rooms()
+            if (not target.room_code or target.room_code == r.room_code)
+            and (not target.room_id or target.room_id == r.room_id)
+            and (not target.room_type or target.room_type == r.room_type)
+            and (not target.device_id or not r.device_id or target.device_id == r.device_id)
+        ]
+        if len(matches) != 1 or not all((matches[0].room_id, matches[0].room_type, matches[0].room_code)):
+            raise ParseError("房间身份不完整、冲突或无法唯一匹配，请核对通信编码、ID 和类型")
+        matches[0].device_id = matches[0].device_id or target.device_id
+        return matches[0]
 
-    # ----------------------------------------------------------------- 余额
     def balance(self, room: Room | None = None, *, room_code: str | None = None,
                 room_id: str | None = None, room_type: str | None = None) -> BalanceReading:
         target = room or Room(room_code=room_code, room_id=room_id, room_type=room_type)
-        if not target.room_id or not target.room_type:
-            resolved = self.resolve(target)
-            if resolved is not None:
-                target = resolved
-        params = self._build_params(target)
-        candidates = self._candidates()
+        configured = self.cfg.get("room") or {}
+        if target.room_code and str(configured.get("code") or "") == target.room_code:
+            target.device_id = target.device_id or str(configured.get("device_id") or "") or None
+        resolved = not all((target.room_code, target.room_id, target.room_type))
+        if resolved:
+            target = self.resolve(target)
 
-        last_error: Exception | None = None
-        for path in candidates:
+        missing = None
+        for path in self._candidates():
+            if path.rstrip("/").endswith("/deviceBalance"):
+                if not target.device_id or not self.cfg["params"].get("device_id"):
+                    continue
+                params = {self.cfg["params"]["device_id"]: target.device_id}
+            else:
+                params = self._build_params(target)
             try:
                 data = self.client.request("GET", path, params=params)
-            except AuthError:
-                raise  # 登录态问题，换端点没有意义
-            except CircuitOpenError:
-                raise  # 熔断中，换端点只会加重负担
             except EndpointNotFound as exc:
-                last_error = exc
-                log.debug("endpoint not mapped: %s", path)
+                missing = exc
                 continue
-            except Exception as exc:  # 业务错误也换下一个候选
-                last_error = exc
-                log.debug("candidate %s failed: %s", path, exc)
-                continue
-
+            if isinstance(data, Mapping) and any(
+                    k in data and str(data[k]) != str(value)
+                    for k, value in (("roomId", target.room_id), ("roomType", target.room_type))):
+                self._reject(data, "room_mismatch")
+            if not resolved and isinstance(data, Mapping) and not first_present(data, CODE_KEYS):
+                target = self.resolve(target)
             reading = self.parse(data, target)
             reading.endpoint = path
             self._resolved_endpoint = path
             return reading
-
-        raise ParseError(f"所有候选端点均失败，最后一个错误：{last_error}")
+        raise missing or ParseError("没有参数齐备的余额端点")
 
     def _candidates(self) -> list[str]:
         out: list[str] = []
@@ -247,7 +233,6 @@ class BalanceService:
         pairs = (
             (p.get("room_id"), room.room_id),
             (p.get("room_type"), room.room_type),
-            (p.get("device_id"), room.device_id),
             (p.get("room_code"), room.room_code),
         )
         for key, value in pairs:
@@ -257,26 +242,80 @@ class BalanceService:
 
     # ----------------------------------------------------------------- 解析
     def parse(self, data: Any, room: Room | None = None) -> BalanceReading:
-        # L1 显式路径
-        for path in self.cfg["parse"].get("amount_paths", []):
+        cfg = self.cfg["parse"]
+        if not isinstance(data, Mapping) or data.get("roomChargeType", "CHARGE") != "CHARGE":
+            self._reject(data, "unsupported_type")
+        if data.get("success") is False or ("code" in data and data["code"] != 100):
+            self._reject(data, "invalid_response")
+        detail = data.get("chargeTypeDetail")
+        if "chargeTypeDetail" in data and not isinstance(detail, Mapping):
+            self._reject(data, "missing_balance")
+        if data.get("online") is False:
+            self._reject(data, "offline")
+        for node in (data, detail or {}):
+            if currency_amount(0, node.get("unit", "CNY"), node.get("deviceStatus")) is None:
+                self._reject(data, "invalid_unit_or_status")
+        paths = list(dict.fromkeys(cfg.get("amount_paths", [])))
+        # 兼容旧模板里的分字段。存在正式详情时禁止用外层其他金额补位。
+        if isinstance(detail, Mapping):
+            paths = [p for p in paths if p.startswith("chargeTypeDetail.")]
+            if "chargeTypeDetail.balance" in paths and "chargeTypeDetail.balanceFen" not in paths:
+                paths.append("chargeTypeDetail.balanceFen")
+            if "balance" in detail and detail["balance"] is None:
+                self._reject(data, "missing_balance")
+        items = dig(data, "data.dataList")
+        if isinstance(items, list) and len(items) != 1:
+            self._reject(data, "ambiguous_object")
+        candidates = []
+        for path in paths:
+            key = path.split(".")[-1].lower()
+            if (key in {"amount", "money", "electricbalance", "fee", "charge", "chargefee"}
+                    or path.startswith(("billTypeDetail.", "buyElecTypeDetail."))):
+                continue
             value = dig(data, path)
+            if value is None:
+                parent, _, field = path.rpartition(".")
+                node = dig(data, parent) if parent else data
+                if isinstance(node, Mapping) and field in node:
+                    self._reject(data, "missing_balance")
+                continue
             amount = to_decimal(value)
-            if amount is not None:
-                return self._make(amount, path, value, data, room)
+            if amount is None:
+                self._reject(data, "invalid_amount")
+            if CENT_KEY.search(key):
+                if amount != amount.to_integral_value() or (isinstance(value, str) and "元" in value):
+                    self._reject(data, "invalid_cents")
+                amount /= 100
+            candidates.append((amount, path, value))
+        if len(candidates) != 1:
+            self._reject(data, "ambiguous_balance" if candidates else "missing_balance")
+        # 路径上的包装对象也可能携带另一房间的身份或非货币单位。
+        parent = candidates[0][1].rpartition(".")[0]
+        while True:
+            node = dig(data, parent) if parent else data
+            if isinstance(node, Mapping):
+                if (node.get("online") is False or node.get("roomChargeType", "CHARGE") != "CHARGE"
+                        or currency_amount(0, node.get("unit", "CNY"), node.get("status")) is None
+                        or currency_amount(0, node.get("currency", "CNY"), node.get("deviceStatus")) is None):
+                    self._reject(data, "invalid_unit_or_status")
+                if room:
+                    for key, expected in (("communicationCode", room.room_code), ("roomCode", room.room_code),
+                                          ("roomId", room.room_id), ("roomType", room.room_type),
+                                          ("deviceId", room.device_id)):
+                        if expected and key in node and str(node[key]) != str(expected):
+                            self._reject(data, "room_mismatch")
+            if not parent:
+                break
+            parent = parent.rpartition(".")[0]
+        reading = self._make(*candidates[0], data, room)
+        if currency_amount(reading.amount, reading.unit, reading.status) is None:
+            self._reject(data, "invalid_unit_or_status")
+        reading.unit = "CNY"
+        return reading
 
-        # L2/L3 语义 + 数值
-        hits: list[tuple[float, str, Any, Decimal]] = []
-        self._walk(data, "", hits, depth=0)
-        if not hits:
-            dump_path = self._dump_failed(data, "parse")
-            hint = f"，原始响应已存 {dump_path}" if dump_path else ""
-            raise ParseError(f"未能从返回体中定位余额字段：{str(data)[:300]}{hint}")
-
-        hits.sort(key=lambda x: x[0], reverse=True)
-        _, path, value, amount = hits[0]
-        if CENT_KEY.search(path.split(".")[-1] or ""):
-            amount = amount / Decimal(100)
-        return self._make(amount, path, value, data, room)
+    def _reject(self, data, reason):
+        ref = self._dump_failed(data, reason)
+        raise ParseError(f"无法确认人民币余额（{reason}）" + (f"，诊断编号 {ref}" if ref else ""))
 
     def _make(self, amount: Decimal, path: str, value: Any, data: Any,
               room: Room | None) -> BalanceReading:
@@ -292,8 +331,9 @@ class BalanceService:
         today_kwh = None
         for tp in self.cfg["parse"].get("today_kwh_paths", []):
             today_kwh = to_decimal(dig(data, tp))
-            if today_kwh is not None:
+            if today_kwh is not None and today_kwh >= 0:
                 break
+            today_kwh = None
         return BalanceReading(
             amount=amount,
             unit=self.cfg["parse"].get("unit", "CNY"),
@@ -306,18 +346,27 @@ class BalanceService:
         )
 
     def _dump_failed(self, data: Any, reason: str) -> str | None:
-        """解析失败时把原始响应落盘，便于事后补规则；脱敏交给上层目录权限。"""
+        """仅留结构摘要，最多 100 份、7 天，不保存响应中的键或值。"""
         try:
             target = Path(self.cfg["storage"].get("failed_dir", ".state/failed"))
-            target.mkdir(parents=True, exist_ok=True)
-            stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
-            path = target / f"{stamp}-{reason}.json"
-            text = json.dumps(data, ensure_ascii=False, indent=2, default=str)
-            path.write_text(text[:500_000], encoding="utf-8")
-            log.warning("parse failed, raw saved to %s", path)
-            return str(path)
-        except (OSError, TypeError) as exc:
-            log.debug("dump failed: %s", exc)
+            target.mkdir(mode=0o700, parents=True, exist_ok=True)
+            ref = uuid4().hex
+            path = target / f"diagnostic-{ref}.json"
+            summary = {"id": ref, "reason": reason, "type": type(data).__name__,
+                       "has_detail": isinstance(data, Mapping) and "chargeTypeDetail" in data}
+            with path.open("x", encoding="utf8") as fh:
+                json.dump(summary, fh)
+            files = sorted(
+                (p for p in target.glob("diagnostic-*.json")
+                 if re.fullmatch(r"diagnostic-[a-f0-9]{32}\.json", p.name)),
+                key=lambda p: p.stat().st_mtime, reverse=True,
+            )
+            for i, old in enumerate(files):
+                if i >= 100 or old.stat().st_mtime < time.time() - 7 * 86400:
+                    old.unlink(missing_ok=True)
+            return ref
+        except OSError:
+            log.warning("无法写入或清理解析诊断摘要")
             return None
 
     def _find_status(self, node: Any, depth: int = 0) -> str | None:
@@ -338,30 +387,3 @@ class BalanceService:
                 if found:
                     return found
         return None
-
-    def _walk(self, node: Any, prefix: str, out: list, depth: int) -> None:
-        if depth > 6:
-            return
-        if isinstance(node, Mapping):
-            for key, value in node.items():
-                path = f"{prefix}.{key}" if prefix else str(key)
-                if isinstance(value, (Mapping, list)):
-                    self._walk(value, path, out, depth + 1)
-                    continue
-                if not AMOUNT_KEY.search(str(key)) or EXCLUDE_KEY.search(str(key)):
-                    continue
-                amount = to_decimal(value)
-                if amount is None:
-                    continue
-                score = 1.0
-                key_l = str(key).lower()
-                if "balance" in key_l or "surplus" in key_l or "remain" in key_l:
-                    score += 2.0
-                if "money" in key_l or "amount" in key_l:
-                    score += 0.5
-                if isinstance(value, float):
-                    score += 0.2
-                out.append((score, path, value, amount))
-        elif isinstance(node, list):
-            for idx, value in enumerate(node[:20]):
-                self._walk(value, f"{prefix}[{idx}]", out, depth + 1)

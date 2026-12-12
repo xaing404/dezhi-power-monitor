@@ -1,8 +1,8 @@
-"""读数与告警落库：SQLite，三表，够用且零依赖。
+"""SQLite 读数、告警与投递记录。
 
 用途：
     1. 余额趋势 / 日均消耗估算（剩余可用天数）
-    2. 告警去重（同一余额不重复推送，跨进程重启仍生效）
+    2. 汇总按周期去重，告警按事件和渠道记录结果
     3. 静默期挂起与次日补记（alerts.status = deferred）
     4. 按类型告警：余额预警 / 余额告警 / 短时高耗（alerts.kind）
     5. 缓存会变但不常变的值：电价、上次趋势拉取时间（meta 表）
@@ -12,14 +12,20 @@
 from __future__ import annotations
 
 import json
+import random
 import sqlite3
+import time
+from uuid import uuid4
 from contextlib import contextmanager
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any, Iterator
 
-from .models import BalanceReading
+from .models import BalanceReading, number, row_amount
+from .errors import ParseError
+
+DB_ZONE = timezone(timedelta(hours=8))
 
 SCHEMA_TABLES = """
 CREATE TABLE IF NOT EXISTS readings (
@@ -47,6 +53,19 @@ CREATE TABLE IF NOT EXISTS alerts (
     sent_at     TEXT
 );
 
+CREATE TABLE IF NOT EXISTS reading_conflicts (
+    reading_id INTEGER NOT NULL, old_amount TEXT, new_amount TEXT,
+    recorded_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+CREATE TABLE IF NOT EXISTS alert_delivery (
+    alert_id INTEGER NOT NULL, channel TEXT NOT NULL, state TEXT NOT NULL,
+    result TEXT, updated_at TEXT NOT NULL,
+    PRIMARY KEY(alert_id,channel)
+);
+CREATE TABLE IF NOT EXISTS summary_delivery (
+    period TEXT PRIMARY KEY, owner TEXT NOT NULL, stage TEXT NOT NULL, message_id TEXT NOT NULL,
+    updated_at TEXT NOT NULL, result TEXT
+);
 CREATE TABLE IF NOT EXISTS meta (
     key         TEXT PRIMARY KEY,
     value       TEXT,
@@ -58,6 +77,7 @@ CREATE TABLE IF NOT EXISTS meta (
 # 会直接报 no such column，把整个初始化炸掉
 SCHEMA_INDEXES = """
 CREATE INDEX IF NOT EXISTS idx_readings_room_time ON readings(room_code, fetched_at DESC);
+CREATE INDEX IF NOT EXISTS idx_readings_instant ON readings(room_code, julianday(fetched_at));
 CREATE INDEX IF NOT EXISTS idx_alerts_room_time ON alerts(room_code, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_alerts_status ON alerts(status);
 CREATE INDEX IF NOT EXISTS idx_alerts_kind ON alerts(kind, created_at DESC);
@@ -71,12 +91,12 @@ MIGRATIONS = (
 
 
 def _iso(value: datetime | None) -> str | None:
-    """统一时间戳格式（带本地时区，秒级），保证字符串比较与范围查询可用。"""
+    """新写入统一到东八区。旧数据通过 julianday 按实际时间比较。"""
     if value is None:
         return None
     if value.tzinfo is None:
-        value = value.astimezone()
-    return value.isoformat(timespec="seconds")
+        value = value.replace(tzinfo=DB_ZONE)
+    return value.astimezone(DB_ZONE).isoformat(timespec="seconds")
 
 
 def _amount_text(value: Any) -> str | None:
@@ -91,19 +111,24 @@ def _amount_text(value: Any) -> str | None:
 def parse_ts(value: Any) -> datetime | None:
     """把库里的 ISO 字符串还原成带时区的 datetime；解析失败返回 None。"""
     if isinstance(value, datetime):
-        return value if value.tzinfo else value.astimezone()
+        return value if value.tzinfo else value.replace(tzinfo=DB_ZONE)
     if isinstance(value, str) and value:
         try:
             parsed = datetime.fromisoformat(value)
         except ValueError:
             return None
-        return parsed if parsed.tzinfo else parsed.astimezone()
+        return parsed if parsed.tzinfo else parsed.replace(tzinfo=DB_ZONE)
     return None
 
 
 class ReadingStore:
-    def __init__(self, path: str | Path = ".state/readings.db"):
+    def __init__(self, path: str | Path = ".state/readings.db", *, readonly: bool = False):
         self.path = Path(path)
+        self.readonly = readonly
+        if readonly:
+            if not self.path.is_file():
+                raise FileNotFoundError("找不到指定数据库")
+            return
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with self._conn() as conn:
             conn.executescript(SCHEMA_TABLES)
@@ -119,13 +144,14 @@ class ReadingStore:
                 conn.execute(ddl)
 
     @contextmanager
-    def _conn(self) -> Iterator[sqlite3.Connection]:
+    def _conn(self, *, timeout: float = 10) -> Iterator[sqlite3.Connection]:
         """每次操作独立连接，正常结束提交、异常回滚，用完立即关闭。
 
         不用 ``with sqlite3.connect(...)``：它只提交不关闭，Windows 上会一直占着
         文件句柄（临时目录删不掉、备份也拷不走）。
         """
-        conn = sqlite3.connect(self.path, timeout=10)
+        uri = self.path.resolve().as_uri() + "?mode=ro" if self.readonly else self.path
+        conn = sqlite3.connect(uri, uri=self.readonly, timeout=timeout)
         conn.row_factory = sqlite3.Row
         try:
             yield conn
@@ -138,31 +164,53 @@ class ReadingStore:
 
     # ------------------------------------------------------------------ 读数
     def save(self, reading: BalanceReading) -> None:
+        # 仅重试可幂等的读数事务，包含告警或外部投递的整轮不能重放。
+        try:
+            self._save_once(reading)
+        except sqlite3.OperationalError as exc:
+            if getattr(exc, "sqlite_errorname", "") not in {"SQLITE_BUSY", "SQLITE_LOCKED"}:
+                raise
+            time.sleep(random.uniform(0.05, 0.25))
+            self._save_once(reading)
+
+    def _save_once(self, reading: BalanceReading) -> None:
         room_code = reading.room.room_code if reading.room else None
-        room_name = reading.room.name if reading.room else None
-        with self._conn() as conn:
+        if not room_code or not room_code.strip() or number(reading.amount) is None:
+            raise ParseError("拒绝保存空房间或无效读数")
+        stamp = _iso(reading.fetched_at)
+        with self._conn(timeout=5) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            old = conn.execute(
+                "SELECT id,amount,fetched_at FROM readings WHERE room_code=? "
+                "AND julianday(fetched_at)=julianday(?) ORDER BY id DESC LIMIT 1",
+                (room_code, stamp),
+            ).fetchone()
+            if old:
+                # 同秒异值保留证据及原主键，兼容旧偏移，禁止 REPLACE 删除历史行。
+                stamp = old["fetched_at"]
+                if number(old["amount"]) != reading.amount:
+                    conn.execute("INSERT INTO reading_conflicts(reading_id,old_amount,new_amount) VALUES (?,?,?)",
+                                 (old["id"], old["amount"], str(reading.amount)))
             conn.execute(
-                """INSERT OR REPLACE INTO readings
+                """INSERT INTO readings
                    (room_code, room_name, amount, unit, status, endpoint, source_path, fetched_at)
-                   VALUES (?,?,?,?,?,?,?,?)""",
-                (
-                    room_code,
-                    room_name,
-                    str(reading.amount) if reading.amount is not None else None,
-                    reading.unit,
-                    reading.status,
-                    reading.endpoint,
-                    reading.source_path,
-                    reading.fetched_at.isoformat(timespec="seconds"),
-                ),
+                   VALUES (?,?,?,?,?,?,?,?)
+                   ON CONFLICT(room_code,fetched_at) DO UPDATE SET
+                   room_name=excluded.room_name, amount=excluded.amount, unit=excluded.unit,
+                   status=excluded.status, endpoint=excluded.endpoint, source_path=excluded.source_path""",
+                (room_code, reading.room.name, str(reading.amount), reading.unit, reading.status,
+                 reading.endpoint, reading.source_path, stamp),
             )
 
-    def history(self, room_code: str, limit: int = 50) -> list[dict[str, Any]]:
+    def history(self, room_code: str, limit: int = 50, *, through: datetime | None = None) -> list[dict[str, Any]]:
+        sql = "SELECT * FROM readings WHERE room_code=?"
+        params = [room_code]
+        if through is not None:
+            sql += " AND julianday(fetched_at)<=julianday(?)"
+            params.append(_iso(through))
         with self._conn() as conn:
-            rows = conn.execute(
-                "SELECT * FROM readings WHERE room_code=? ORDER BY fetched_at DESC LIMIT ?",
-                (room_code, limit),
-            ).fetchall()
+            rows = conn.execute(sql + " ORDER BY julianday(fetched_at) DESC LIMIT ?",
+                                (*params, limit)).fetchall()
         return [dict(r) for r in rows]
 
     def readings_between(
@@ -171,22 +219,21 @@ class ReadingStore:
         start: datetime,
         end: datetime,
         *,
-        limit: int = 50000,
+        limit: int = -1,
     ) -> list[dict[str, Any]]:
         """按时间升序取窗口内读数，``_ts`` 已解析为 datetime。
 
         供 runtime 画像使用：``history(limit=2000)`` 在高频采样（如 1 分钟一次）
-        时会把 7 天窗口截断到前几小时，这里直接按时间范围查询，默认上限 5 万条。
+        时会把 7 天窗口截断到前几小时，这里直接按时间范围查询，默认不截断。
         """
         if end <= start:
             raise ValueError("end 必须晚于 start")
         with self._conn() as conn:
             rows = conn.execute(
-                """SELECT room_code, room_name, amount, unit, status, endpoint,
-                          source_path, fetched_at
+                """SELECT *
                    FROM readings
-                   WHERE room_code=? AND fetched_at>=? AND fetched_at<=?
-                   ORDER BY fetched_at ASC LIMIT ?""",
+                   WHERE room_code=? AND julianday(fetched_at) BETWEEN julianday(?) AND julianday(?)
+                   ORDER BY julianday(fetched_at) ASC LIMIT ?""",
                 (room_code, _iso(start), _iso(end), int(limit)),
             ).fetchall()
         out: list[dict[str, Any]] = []
@@ -201,19 +248,14 @@ class ReadingStore:
         return rows[0] if rows else None
 
     def previous(self, room_code: str, before: datetime) -> dict[str, Any] | None:
-        """严格早于 ``before`` 的最近一条**有效**读数（amount 非空）。
-
-        用于「上一次余额 / 本次余额变化」：当前读数通常已经落库，
-        按 ``fetched_at`` 回退一条即可，不能简单取 ``history[1]``——
-        同一秒可能有重复写入（INSERT OR REPLACE 只保留一条，但跨房间/重试仍可能乱序）。
-        """
+        """只读紧邻前一条。同一时刻可能已落库，遇到坏点由调用方中断比较。"""
         if not room_code:
             return None
         with self._conn() as conn:
             row = conn.execute(
                 """SELECT * FROM readings
-                   WHERE room_code=? AND fetched_at<? AND amount IS NOT NULL AND amount!=''
-                   ORDER BY fetched_at DESC, id DESC LIMIT 1""",
+                   WHERE room_code=? AND julianday(fetched_at)<julianday(?)
+                   ORDER BY julianday(fetched_at) DESC LIMIT 1""",
                 (room_code, _iso(before)),
             ).fetchone()
         return dict(row) if row else None
@@ -235,18 +277,12 @@ class ReadingStore:
             raise ValueError("days 必须为正数")
         end = now or datetime.now().astimezone()
         start = end - timedelta(days=days)
-        rows = [
-            row
-            for row in self.history(room_code, limit=2000)
-            if (stamp := parse_ts(row.get("fetched_at"))) is not None
-            and start <= stamp <= end
-        ]
+        rows = self.readings_between(room_code, start, end)
+        rows.reverse()
         if len(rows) < 2:
             return None
-        try:
-            newest = Decimal(rows[0]["amount"])
-            oldest = Decimal(rows[-1]["amount"])
-        except (TypeError, ArithmeticError):
+        newest, oldest = row_amount(rows[0]), row_amount(rows[-1])
+        if newest is None or oldest is None:
             return None
         t_new = parse_ts(rows[0]["fetched_at"])
         t_old = parse_ts(rows[-1]["fetched_at"])
@@ -262,86 +298,77 @@ class ReadingStore:
         room_code: str,
         start: datetime,
         end: datetime,
+        *,
+        max_gap_minutes: float | None = None,
+        through: datetime | None = None,
     ) -> dict[str, Any]:
-        """窗口内消费估算：只累加相邻读数中余额下降的部分。
+        """按正长度交集分摊。仅历史子窗口可取截至 through 的后一条读数。
 
-        充值造成的余额上升不会被当成负消费；若两次读数之间「先充值后消费」，
-        该区间会被低估，这是本地稀疏采样的固有限制。
-
-        返回 ``{"spend", "samples", "coverage_hours", "max_gap_minutes",
-        "first_at", "last_at", "prev_at"}``；有效读数少于 2 条时 ``spend`` 为 None。
-
-        ``coverage_hours`` 是「窗口内首尾有效读数的时间跨度」，不是窗口被填满的比例：
-        窗口边界到首尾读数之间的空档、窗口内部的断档都不会被计入。
-        ``max_gap_minutes`` 是窗口内最大相邻间隔，用于识别采集断档。
-        ``prev_at`` 是窗口起点之前最近一条读数的时间，用于在窗口内读数不足时
-        说明「上一条读数离现在多久」，把「采集断档」和「覆盖率不够」区分开。
+        样本数和最后读数严格限于窗口。坏点断开两侧，充值、长断档不计有效时长。
         """
         if end <= start:
             raise ValueError("end 必须晚于 start")
+        start, end = (d.replace(microsecond=0) for d in (start, end))
         with self._conn() as conn:
-            rows = conn.execute(
-                """SELECT amount, fetched_at FROM readings
-                   WHERE room_code=? AND fetched_at>=? AND fetched_at<=?
-                   ORDER BY fetched_at ASC""",
-                (room_code, _iso(start), _iso(end)),
-            ).fetchall()
-            prev_row = conn.execute(
-                """SELECT fetched_at FROM readings
-                   WHERE room_code=? AND fetched_at<?
-                   ORDER BY fetched_at DESC LIMIT 1""",
-                (room_code, _iso(start)),
-            ).fetchone()
-        prev_at = parse_ts(prev_row["fetched_at"]) if prev_row else None
+            if not conn.in_transaction:
+                conn.execute("BEGIN")
+            prefix = "SELECT * FROM readings WHERE room_code=? AND julianday(fetched_at)"
+            prev = conn.execute(prefix + "<julianday(?) ORDER BY julianday(fetched_at) DESC LIMIT 1",
+                                (room_code, _iso(start))).fetchone()
+            rows = conn.execute(prefix + " BETWEEN julianday(?) AND julianday(?) ORDER BY julianday(fetched_at)",
+                                (room_code, _iso(start), _iso(end))).fetchall()
+            if prev:
+                rows.insert(0, prev)
+            if through and through > end:
+                nxt = conn.execute(prefix + ">julianday(?) AND julianday(fetched_at)<=julianday(?) "
+                                   "ORDER BY julianday(fetched_at) LIMIT 1",
+                                   (room_code, _iso(end), _iso(through))).fetchone()
+                if nxt:
+                    rows.append(nxt)
 
-        spend = Decimal("0")
-        samples = 0
-        first_at: datetime | None = None
-        last_at: datetime | None = None
-        max_gap_minutes = 0.0
-        prev: tuple[Decimal, datetime] | None = None
-        for row in rows:
-            try:
-                amount = Decimal(str(row["amount"]))
-            except (InvalidOperation, TypeError, ValueError):
+        limit = (180 if max_gap_minutes is None else max_gap_minutes) * 60
+        previous = first_at = last_at = last_row = last_gap = None
+        spend = visible = Decimal(0)
+        samples = seconds = longest = invalid = 0
+        for raw in rows:
+            row = dict(raw)
+            stamp, amount = parse_ts(row["fetched_at"]), row_amount(row)
+            if stamp is None or amount is None:
+                previous = None
+                invalid += 1
                 continue
-            stamp = parse_ts(row["fetched_at"])
-            if stamp is None:
-                continue
-            if prev is not None:
-                gap = (stamp - prev[1]).total_seconds() / 60.0
-                if gap > max_gap_minutes:
-                    max_gap_minutes = gap
-                if prev[0] > amount:
-                    spend += prev[0] - amount
-            prev = (amount, stamp)
-            samples += 1
-            if first_at is None:
-                first_at = stamp
-            last_at = stamp
-
-        if samples < 2 or first_at is None or last_at is None:
-            return {
-                "spend": None,
-                "samples": samples,
-                "coverage_hours": 0.0,
-                "max_gap_minutes": round(max_gap_minutes, 1) if samples else None,
-                "first_at": first_at,
-                "last_at": last_at,
-                "prev_at": prev_at,
-            }
-        coverage = (last_at - first_at).total_seconds() / 3600.0
+            inside = start <= stamp <= end
+            if inside:
+                first_at = first_at or stamp
+                last_at, last_row = stamp, row
+                samples += 1
+            if previous is not None:
+                t0, a0 = previous
+                gap = int((stamp - t0).total_seconds())
+                overlap = int((min(end, stamp) - max(start, t0)).total_seconds())
+                if inside:
+                    last_gap = gap
+                if gap > 0 and overlap > 0:
+                    longest = max(longest, gap)
+                    drop = a0 - amount
+                    if drop >= 0:
+                        piece = drop if gap == overlap else drop * overlap / gap
+                        visible += piece
+                        if gap <= limit:
+                            spend += piece
+                            seconds += overlap
+            previous = stamp, amount
         return {
-            "spend": spend,
-            "samples": samples,
-            "coverage_hours": round(coverage, 3),
-            "max_gap_minutes": round(max_gap_minutes, 1),
-            "first_at": first_at,
-            "last_at": last_at,
-            "prev_at": prev_at,
+            "spend": spend if seconds else None,
+            "visible_drop": visible,
+            "invalid_samples": invalid,
+            "samples": samples, "coverage_hours": round(seconds / 3600, 3),
+            "coverage_seconds": seconds,
+            "max_gap_minutes": round(longest / 60, 1) if samples else None,
+            "last_gap_seconds": last_gap, "first_at": first_at, "last_at": last_at,
+            "last_row": last_row, "prev_at": parse_ts(prev["fetched_at"]) if prev else None,
         }
 
-    # ------------------------------------------------------------------ 告警
     def add_alert(
         self,
         room_code: str | None,
@@ -353,6 +380,7 @@ class ReadingStore:
         detail: dict[str, Any] | None = None,
         created_at: datetime | None = None,
         sent_at: datetime | None = None,
+        level_state: tuple[str, int] | None = None,
     ) -> int:
         """写一条告警记录，返回主键。
 
@@ -369,7 +397,68 @@ class ReadingStore:
                    VALUES (?,?,?,?,?,?,?,?)""",
                 (room_code, _amount_text(amount), status, reason, kind, detail_text, created, sent),
             )
-            return int(cur.lastrowid or 0)
+            event_id = int(cur.lastrowid)
+            if status == "sent":
+                self._register_delivery(conn, event_id, created)
+            if level_state:
+                key, level = level_state
+                conn.execute("INSERT OR REPLACE INTO meta(key,value,updated_at) VALUES (?,?,?)",
+                             (key, str(level), created))
+            return event_id
+
+    @staticmethod
+    def _register_delivery(conn, event_id, stamp):
+        # alerts.sent 表示策略触发，不能用作外部渠道回执。
+        conn.executemany("INSERT OR IGNORE INTO alert_delivery(alert_id,channel,state,updated_at) "
+                         "VALUES (?,?,'pending',?)",
+                         [(event_id, channel, stamp) for channel in ("email", "webhook")])
+
+    def begin_delivery(self, event_id, channel) -> bool:
+        """只有未提交或明确失败的渠道可以开始。提交期间崩溃按未知处理。"""
+        with self._conn() as conn:
+            return conn.execute(
+                "UPDATE alert_delivery SET state='unknown',updated_at=? WHERE alert_id=? "
+                "AND channel=? AND state IN ('pending','failed','unavailable')",
+                (_iso(datetime.now().astimezone()), event_id, channel),
+            ).rowcount == 1
+
+    def finish_delivery(self, event_id, channel, delivery) -> None:
+        with self._conn() as conn:
+            conn.execute("UPDATE alert_delivery SET state=?,result=?,updated_at=? "
+                         "WHERE alert_id=? AND channel=? AND state='unknown'",
+                         (delivery.state, delivery.result, _iso(datetime.now().astimezone()), event_id, channel))
+
+    def delivery_states(self, event_id) -> dict[str, str]:
+        with self._conn() as conn:
+            return dict(conn.execute("SELECT channel,state FROM alert_delivery WHERE alert_id=?", (event_id,)))
+
+    def last_accepted(self, room_code, kind):
+        with self._conn() as conn:
+            row = conn.execute(
+                """SELECT a.* FROM alerts a JOIN alert_delivery d ON d.alert_id=a.id
+                   WHERE a.room_code=? AND a.kind=? AND d.channel='email' AND d.state IN ('accepted','partial')
+                   ORDER BY julianday(a.created_at) DESC, a.id DESC LIMIT 1""", (room_code, kind),
+            ).fetchone()
+            return dict(row) if row else None
+
+    def recovery_event(self, room_code, now, *, valid: bool, retry: bool) -> int | None:
+        """只重试同一恢复事件，余额回落、切换策略或超过 24 小时即作废。"""
+        with self._conn() as conn:
+            row = conn.execute(
+                """SELECT a.id,a.created_at FROM alerts a JOIN alert_delivery d ON a.id=d.alert_id
+                   WHERE a.room_code=? AND a.kind='balance_recovered'
+                   AND d.state IN ('pending','failed','unavailable')
+                   ORDER BY a.id DESC LIMIT 1""", (room_code,),
+            ).fetchone()
+            if not row:
+                return None
+            created = parse_ts(row["created_at"])
+            if not valid or not created or now - created >= timedelta(days=1):
+                conn.execute("UPDATE alert_delivery SET state='expired',updated_at=? WHERE alert_id=? "
+                             "AND state IN ('pending','failed','unavailable')", (_iso(now), row["id"]))
+            elif retry and now >= created:
+                return row["id"]
+            return None
 
     def mark_alert_sent(
         self,
@@ -391,6 +480,8 @@ class ReadingStore:
                     "UPDATE alerts SET status='sent', sent_at=?, amount=? WHERE id=?",
                     (stamp, _amount_text(amount), alert_id),
                 )
+            if cur.rowcount:
+                self._register_delivery(conn, alert_id, stamp)
             return cur.rowcount > 0
 
     def cancel_alert(self, alert_id: int, reason: str = "") -> bool:
@@ -415,7 +506,7 @@ class ReadingStore:
         if kind:
             sql += " AND kind=?"
             args.append(kind)
-        sql += " ORDER BY COALESCE(sent_at, created_at) DESC, id DESC LIMIT 1"
+        sql += " ORDER BY julianday(COALESCE(sent_at, created_at)) DESC, id DESC LIMIT 1"
         with self._conn() as conn:
             row = conn.execute(sql, args).fetchone()
         return dict(row) if row else None
@@ -429,7 +520,7 @@ class ReadingStore:
         if kind:
             sql += " AND kind=?"
             args.append(kind)
-        sql += " ORDER BY created_at DESC, id DESC LIMIT 1"
+        sql += " ORDER BY julianday(created_at) DESC, id DESC LIMIT 1"
         with self._conn() as conn:
             row = conn.execute(sql, args).fetchone()
         return dict(row) if row else None
@@ -456,13 +547,62 @@ class ReadingStore:
             args.append(kind)
         if where:
             sql += " WHERE " + " AND ".join(where)
-        sql += " ORDER BY created_at DESC, id DESC LIMIT ?"
+        sql += " ORDER BY julianday(created_at) DESC, id DESC LIMIT ?"
         args.append(int(limit))
         with self._conn() as conn:
             rows = conn.execute(sql, args).fetchall()
         return [dict(r) for r in rows]
 
     # ------------------------------------------------------------------ 缓存
+    def summary_available(self, key, value, now) -> bool:
+        period = f"{key}:{value}"
+        with self._conn() as conn:
+            row = conn.execute("SELECT * FROM summary_delivery WHERE period=?", (period,)).fetchone()
+            if row and row["stage"] == "building":
+                return now - parse_ts(row["updated_at"]) >= timedelta(minutes=15)
+            if row and row["stage"] not in ("failed", "build_failed"):
+                return False
+            return not conn.execute("SELECT 1 FROM meta WHERE key=? OR (key=? AND value=?)",
+                                    (period, key, value)).fetchone()
+
+    def start_summary(self, key, value, now):
+        """BEGIN IMMEDIATE 下同时维护旧版占位与构建租约。仅构建阶段可超时接管。"""
+        period = f"{key}:{value}"
+        owner = uuid4().hex
+        with self._conn() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            if conn.execute("SELECT 1 FROM meta WHERE key=? AND value=?", (key, value)).fetchone():
+                return None
+            row = conn.execute("SELECT * FROM summary_delivery WHERE period=?", (period,)).fetchone()
+            if row and row["stage"] == "building":
+                if now - parse_ts(row["updated_at"]) < timedelta(minutes=15):
+                    return None
+            elif row and row["stage"] not in ("failed", "build_failed"):
+                return None
+            elif conn.execute("SELECT 1 FROM meta WHERE key=?", (period,)).fetchone():
+                return None
+            message_id = row["message_id"] if row else f"<{uuid4().hex}@dezhi.local>"
+            conn.execute("INSERT OR REPLACE INTO meta(key,value,updated_at) VALUES (?,?,?)",
+                         (period, value, _iso(now)))
+            conn.execute("INSERT OR REPLACE INTO summary_delivery(period,owner,stage,message_id,updated_at) "
+                         "VALUES (?,?,'building',?,?)", (period, owner, message_id, _iso(now)))
+        return period, owner, message_id
+
+    def advance_summary(self, ticket, stage, now, result="") -> bool:
+        period, owner, _ = ticket
+        expected = "building" if stage in ("submitting", "build_failed") else "unknown"
+        # 在 SMTP 调用前持久化未知，进程退出时禁止自动重投。
+        state = "unknown" if stage == "submitting" else stage
+        with self._conn() as conn:
+            updated = conn.execute(
+                "UPDATE summary_delivery SET stage=?,updated_at=?,result=? "
+                "WHERE period=? AND owner=? AND stage=?",
+                (state, _iso(now), result, period, owner, expected),
+            ).rowcount
+            if updated and stage in ("failed", "build_failed"):
+                conn.execute("DELETE FROM meta WHERE key=?", (period,))
+            return bool(updated)
+
     def meta_get(self, key: str) -> str | None:
         with self._conn() as conn:
             row = conn.execute("SELECT value FROM meta WHERE key=?", (key,)).fetchone()
@@ -477,6 +617,43 @@ class ReadingStore:
                                                   updated_at=excluded.updated_at""",
                 (key, None if value is None else str(value), stamp),
             )
+
+    def meta_claim(self, key: str, value: Any, *, now: datetime | None = None) -> bool:
+        """原子占位：仅当 ``meta[key] != value`` 时写入，返回是否抢到。
+
+        「读—判—写」压成一条 SQL，靠 SQLite 写锁串行化。多个进程共享同一个库
+        （例如两个容器挂同一个卷）时，只有一个调用方拿到 ``True``。
+
+        ``meta_get`` + ``meta_set`` 两步走做不到这一点：两个进程可能同时读到
+        「还没发」，然后各发一封——去重键在这种情况下形同虚设。
+
+        ``ON CONFLICT ... DO UPDATE ... WHERE`` 在条件不满足时不产生更新，
+        ``rowcount`` 为 0；条件满足或首次插入时为 1。
+        """
+        stamp = _iso(now or datetime.now().astimezone())
+        text = None if value is None else str(value)
+        with self._conn() as conn:
+            cur = conn.execute(
+                """INSERT INTO meta (key, value, updated_at) VALUES (?,?,?)
+                   ON CONFLICT(key) DO UPDATE SET value=excluded.value,
+                                                  updated_at=excluded.updated_at
+                   WHERE meta.value IS NOT excluded.value""",
+                (key, text, stamp),
+            )
+            return cur.rowcount == 1
+
+    def meta_release(self, key: str, value: Any) -> bool:
+        """仅当 ``meta[key]`` 仍等于 ``value`` 时删除，返回是否真的删掉。
+
+        给「抢到占位但后续动作失败」回滚用。带值比较是为了不误删别人后来写进去
+        的键——那说明另一个进程已经接手，回滚它只会把它的去重标记抹掉。
+        """
+        text = None if value is None else str(value)
+        with self._conn() as conn:
+            cur = conn.execute("DELETE FROM meta WHERE key=? AND value IS ? "
+                               "AND NOT EXISTS (SELECT 1 FROM summary_delivery WHERE period=? "
+                               "AND stage NOT IN ('failed','build_failed'))", (key, text, key))
+            return cur.rowcount == 1
 
     def meta_updated_at(self, key: str) -> datetime | None:
         with self._conn() as conn:
@@ -493,8 +670,7 @@ class ReadingStore:
     ) -> dict[str, int]:
         """删除 days 天前的读数与已结束的告警；挂起中的告警保留（仍是待办）。
 
-        返回 {"readings": n, "alerts": m}。时间戳统一为本地时区秒级 ISO 字符串，
-        同机同时区下可直接做字符串比较。
+        返回 {"readings": n, "alerts": m}。时间戳按实际时间比较。
         """
         if days < 0:
             raise ValueError("days 不能为负数")
@@ -502,12 +678,16 @@ class ReadingStore:
         cutoff_text = _iso(cutoff)
         with self._conn() as conn:
             readings = conn.execute(
-                "DELETE FROM readings WHERE fetched_at < ?", (cutoff_text,)
+                "DELETE FROM readings WHERE julianday(fetched_at) < julianday(?)", (cutoff_text,)
             ).rowcount
             alerts = conn.execute(
-                "DELETE FROM alerts WHERE created_at < ? AND status != 'deferred'",
+                "DELETE FROM alerts WHERE julianday(created_at) < julianday(?) AND status != 'deferred'",
                 (cutoff_text,),
             ).rowcount
+            conn.execute("DELETE FROM reading_conflicts WHERE reading_id NOT IN (SELECT id FROM readings)")
+            conn.execute("DELETE FROM alert_delivery WHERE alert_id NOT IN (SELECT id FROM alerts)")
+            conn.execute("DELETE FROM meta WHERE key LIKE 'alert:last_error:%' "
+                         "AND key NOT IN (SELECT 'alert:last_error:' || id FROM alerts)")
         if vacuum:
             with self._conn() as conn:
                 conn.execute("VACUUM")

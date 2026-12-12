@@ -31,7 +31,7 @@ CLI 负责输出与投递（邮件在 `dezhi/notify.py`）。
 status      含义
 ==========  ==========================================================
 ok          余额正常或未取到金额，无需告警
-sent        已发送（含静默期补记），应输出一行 ``ALERT``
+sent        已触发（含静默期补记），渠道结果见 alert_delivery，输出 ``ALERT``
 deferred    静默期命中，已挂起，输出一行 ``DEFER``
 cancelled   挂起后余额恢复，撤销，不输出 ALERT
 suppressed  仅剩静默时段这一种拦截原因
@@ -46,7 +46,8 @@ from datetime import datetime, time as dtime
 from decimal import Decimal, InvalidOperation
 from typing import Any, Callable
 
-from .models import BalanceReading
+from .models import rate_text, BalanceReading, currency_amount, money_text
+from .summary import business_time
 from .store import ReadingStore
 from . import levels as levels_mod
 
@@ -119,7 +120,7 @@ class AlertDecision:
         stamp = self.at.isoformat(timespec="seconds") if self.at else "-"
         level_part = f" level={self.level}" if self.level is not None else ""
         if self.kind == KIND_SPIKE:
-            rate = f"{self.amount:.2f}" if self.amount is not None else "-"
+            rate = rate_text(self.amount, (self.detail or {}).get("exact_rate"), self.threshold)
             gap = "-"
             if self.detail and self.detail.get("gap_minutes") is not None:
                 gap = f"{float(self.detail['gap_minutes']):.0f}m"
@@ -128,7 +129,7 @@ class AlertDecision:
                 f"code={self.room_code or '-'} rate={rate} threshold={self.threshold:.2f} "
                 f"gap={gap} reason={self.reason} at={stamp}"
             )
-        amount = f"{self.amount:.2f}" if self.amount is not None else "-"
+        amount = money_text(self.amount) if self.amount is not None else "-"
         return (
             f"{verb} kind={self.kind}{level_part} room={self.room_name or '-'} "
             f"code={self.room_code or '-'} amount={amount} threshold={self.threshold:.2f} "
@@ -139,13 +140,13 @@ class AlertDecision:
         """给邮件 / 控制台看的中文文案。"""
         name = self.room_name or self.room_code or "房间"
         if self.kind == KIND_SPIKE:
-            rate = f"{self.amount:.2f}" if self.amount is not None else "-"
+            rate = rate_text(self.amount, (self.detail or {}).get("exact_rate"), self.threshold)
             gap = float((self.detail or {}).get("gap_minutes") or 60)
             return (
                 f"【德智用电】{name} 短时用电异常：最近约 {gap:.0f} 分钟 "
                 f"{rate} 元/小时，超过阈值 {self.threshold:.2f} 元/小时"
             )
-        amount = f"{self.amount:.2f}" if self.amount is not None else "-"
+        amount = money_text(self.amount) if self.amount is not None else "-"
         if self.kind == levels_mod.KIND_RECOVERED:
             return f"【德智用电】{name} 电费已充值，余额恢复至 {amount} 元"
         if self.level:
@@ -187,6 +188,7 @@ class AlertPolicy:
         clock: Callable[[], datetime] | None = None,
     ):
         section = (cfg or {}).get("alert", {}) if isinstance(cfg, dict) else {}
+        self.settings = cfg
         self.cfg = section
         self.store = store
         self._clock = clock or (lambda: datetime.now().astimezone())
@@ -213,7 +215,7 @@ class AlertPolicy:
         if self.quiet is None:
             return False
         start, end = self.quiet
-        now = moment.timetz().replace(tzinfo=None)
+        now = business_time(self.settings, moment).timetz().replace(tzinfo=None)
         if start == end:
             return False
         if start < end:
@@ -231,7 +233,10 @@ class AlertPolicy:
 
         # 四级预警开启时接管余额链路；旧的 10/5/3 元三级逻辑保留在 else 分支，
         # 老配置（没有 alert.levels 段）行为完全不变。
+        if reading.amount is not None and currency_amount(reading.amount, reading.unit, reading.status) is None:
+            return [AlertDecision(status="ok", reason="invalid_reading")]
         if self.levels.enabled:
+            self._supersede_pending(room_code, reason="policy_changed")
             return self._process_levels(reading, at, room_code, room_name)
 
         decisions: list[AlertDecision] = []
@@ -257,7 +262,7 @@ class AlertPolicy:
         except (InvalidOperation, ValueError):
             return False
 
-    def _supersede_pending(self, room_code: str) -> None:
+    def _supersede_pending(self, room_code: str, reason="superseded_by_repeat") -> None:
         """高频提醒接管后，原两级的静默挂起项不再补发。"""
         if not room_code:
             return
@@ -265,7 +270,7 @@ class AlertPolicy:
             row = self.store.pending_alert(room_code, kind)
             if row:
                 self.store.cancel_alert(
-                    int(row["id"]), reason="superseded_by_repeat"
+                    int(row["id"]), reason=reason
                 )
 
     def _evaluate_repeat(
@@ -320,7 +325,11 @@ class AlertPolicy:
         if not pending:
             return None
         if self.in_quiet_hours(at):
-            return None  # 仍在静默期，继续挂着
+            for row in pending:
+                limit = self.mail_threshold if row["kind"] == KIND_CRITICAL else self.threshold
+                if reading.amount is not None and reading.amount > Decimal(str(limit)):
+                    self.store.cancel_alert(row["id"], reason="recharged")
+            return None
         amount = reading.amount
         if amount is None:
             return None  # 读不到余额就先不动，等下一次
@@ -491,8 +500,8 @@ class AlertPolicy:
         alert_id = self.store.add_alert(
             room_code, amount, status="sent", reason=reason,
             kind=hit.kind, detail=detail, created_at=at, sent_at=at,
+            level_state=(levels_mod.LEVEL_STATE_KEY.format(room=room_code), hit.level),
         )
-        levels_mod.set_notified_level(self.store, room_code, hit.level, now=at)
         return AlertDecision(
             status="sent", reason=reason, amount=amount, threshold=float(threshold),
             room_code=room_code, room_name=room_name, at=at, alert_id=alert_id,
@@ -537,8 +546,8 @@ class AlertPolicy:
         alert_id = self.store.add_alert(
             room_code, amount, status="sent", reason="recharged",
             kind=levels_mod.KIND_RECOVERED, detail=detail, created_at=at, sent_at=at,
+            level_state=(levels_mod.LEVEL_STATE_KEY.format(room=room_code), 0),
         )
-        levels_mod.set_notified_level(self.store, room_code, 0, now=at)
         return AlertDecision(
             status="sent", reason="recharged", threshold=float(conf.recovery_threshold),
             room_code=room_code, room_name=room_name, at=at, alert_id=alert_id,
@@ -559,7 +568,14 @@ class AlertPolicy:
                     detail=rate.as_dict())
         if not room_code or not getattr(rate, "usable", False):
             return None
-        if rate.rate is None or rate.rate <= Decimal(str(self.spike_threshold)):
+        threshold = Decimal(str(self.spike_threshold))
+        if rate.rate is None:
+            return None
+        if getattr(rate, "exact_rate", None) is not None:
+            seconds = int((rate.at - rate.prev_at).total_seconds())
+            if rate.delta * 3600 <= threshold * seconds:
+                return None
+        elif rate.rate <= threshold:
             return None
         if self.in_quiet_hours(at) and not self.spike_ignore_quiet:
             return AlertDecision(status="suppressed", reason="quiet_hours",

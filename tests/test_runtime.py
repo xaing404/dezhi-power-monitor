@@ -136,7 +136,7 @@ def test_day_coverage_threshold():
 
     d_hist, d_p75, profile, valid = _daily_profile(intervals, s)
     assert valid == 3
-    assert d_hist == pytest.approx(0.5 * 21.0, abs=0.01)
+    assert d_hist == pytest.approx(0.5 * 24.0, abs=0.01)
     assert d_p75 == pytest.approx(d_hist, abs=0.01)   # 各日相同 → 分位相同
     assert max(profile) < 0.1                          # 恒定速率 → 画像均匀
 
@@ -153,7 +153,7 @@ def test_profile_uses_configured_timezone():
     s = settings({"stats": {"timezone": TZ_NAME, "runtime": {
         "mode": "on", "min_day_coverage_hours": 0.5, "min_day_intervals": 1,
     }}})
-    # 每天仅在 UTC 10:00-11:00（= 北京 18:00-19:00）消费 2 元
+    # 每天仅在 UTC 10:00-11:00（= 北京 18:00-19:00）消费 2 元，其余小时观测为零。
     intervals = []
     for d in (1, 2, 3):
         start = datetime(2026, 12, d, 10, 0, tzinfo=utc)
@@ -161,6 +161,10 @@ def test_profile_uses_configured_timezone():
             "start": start, "end": start + timedelta(hours=1), "gap": 1.0,
             "delta": Decimal("2.0"), "rate": 2.0,
         })
+        for offset in range(-18, 6):
+            if offset:
+                t = start + timedelta(hours=offset)
+                intervals.append(dict(start=t, end=t + timedelta(hours=1), gap=1, delta=Decimal(0)))
     _, _, profile, valid = _daily_profile(intervals, s)
     assert valid == 3
     assert profile[18] == pytest.approx(max(profile))  # 峰值在北京小时 18
@@ -289,18 +293,14 @@ def test_rt12_dense_sampling_not_truncated(tmp_path):
 
 
 def test_rt14_recent_2x_scales_up(store):
-    """RT-14：近期速率 2× 历史同时刻 → scale 上调（未触及 10.0 上限）。
-
-    P1-1 后 r_recent 改比率估计量 Σdelta/Σgap：近期 6h 窗口按 `end >= now-6h` 取区间，
-    边界上那条历史末尾区间（1 元/小时）也计入 → (1.0 + 6×2.0) / 7 = 1.857 元/小时。
-    分母同步改成窗口对齐的画像均值（P1-6，FLAT 画像下仍为 1.0 元/小时）。
-    """
+    """最近 6 个完整小时，速率 2.0，融合权重 6/(6+4)。"""
     final = build_hourly(store, NOW - timedelta(hours=6), FLAT, start_balance=200.0)
     overwrite_tail(store, final, 2.0, 6, NOW)
     est = estimate_time_to_empty(store, CODE, Decimal("3.00"), NOW, cfg())
-    assert est.rate_recent == pytest.approx(13.0 / 7.0, abs=0.01)
-    assert est.scale == pytest.approx(0.636 * (13.0 / 7.0) + 0.364, abs=0.02)  # ≈1.545
-    assert est.hours_p50 == pytest.approx(3.0 / 1.545, abs=0.2)
+    assert est.rate_recent == pytest.approx(2.0, abs=0.001)
+    scale = 0.6 * 2.0 + 0.4
+    assert est.scale == pytest.approx(scale, abs=0.02)
+    assert est.hours_p50 == pytest.approx(3.0 / scale, abs=0.2)
 
 
 def test_rt15_recent_slow_scales_down(store):
@@ -313,30 +313,25 @@ def test_rt15_recent_slow_scales_down(store):
 
 
 def test_rt16_real_high_rate_not_filtered(store):
-    """RT-16：真实高耗 10 元/小时（< max_rate）不被过滤，T 明显缩短。
-
-    P1-1 后 r_recent = (1.0 + 6×10.0) / 7 = 8.714 元/小时（边界区间计入）。
-    """
+    """最近 6 个完整小时，速率 10.0，融合权重 6/(6+4)。"""
     final = build_hourly(store, NOW - timedelta(hours=6), FLAT, start_balance=200.0)
     overwrite_tail(store, final, 10.0, 6, NOW)
     est = estimate_time_to_empty(store, CODE, Decimal("3.00"), NOW, cfg())
-    assert est.rate_recent == pytest.approx(61.0 / 7.0, abs=0.05)
-    # n_eff=7（近期窗口边界上还有一条历史末尾的 1 元/h 区间），w=7/11≈0.636
-    assert est.scale == pytest.approx(0.636 * (61.0 / 7.0) + 0.364, abs=0.05)  # ≈5.91，未触及上限 10.0
-    assert est.hours_p50 < 1.0                          # 3/5.91 ≈ 0.51
+    assert est.rate_recent == pytest.approx(10.0, abs=0.001)
+    scale = 0.6 * 10.0 + 0.4
+    assert est.scale == pytest.approx(scale, abs=0.02)
+    assert est.hours_p50 == pytest.approx(3.0 / scale, abs=0.2)
 
 
 def test_rt17_night_low_rate_kept(store):
-    """RT-17：夜间低耗 0.05 元/小时不被剔除，T 走保守方向不被高估。
-
-    P1-1 后 r_recent = (1.0 + 6×0.05) / 7 = 0.186 元/小时（边界区间计入）。
-    """
+    """最近 6 个完整小时，速率 0.05，融合权重 6/(6+4)。"""
     final = build_hourly(store, NOW - timedelta(hours=6), FLAT, start_balance=200.0)
     overwrite_tail(store, final, 0.05, 6, NOW)
     est = estimate_time_to_empty(store, CODE, Decimal("3.00"), NOW, cfg())
-    assert est.rate_recent == pytest.approx(1.3 / 7.0, abs=0.005)
-    assert est.scale == pytest.approx(0.636 * (1.3 / 7.0) + 0.364, abs=0.02)  # ≈0.482，n_eff=7
-    assert est.hours_p50 > 5.0                          # 3/0.482 ≈ 6.2
+    assert est.rate_recent == pytest.approx(0.05, abs=0.001)
+    scale = 0.6 * 0.05 + 0.4
+    assert est.scale == pytest.approx(scale, abs=0.02)
+    assert est.hours_p50 == pytest.approx(3.0 / scale, abs=0.2)
 
 
 # ------------------------------------------------------------------ 集成：repeat_context / render_repeat

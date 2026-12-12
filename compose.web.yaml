@@ -1,0 +1,23 @@
+services:
+  dezhi-web:
+    image: dezhi-electricity-web:1.8.2-dashboard
+    build:
+      context: .
+      dockerfile: Dockerfile.web
+    restart: unless-stopped
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    environment:
+      DEZHI_WEB_ROOM_CODE: ${DEZHI_WEB_ROOM_CODE:?配置 Web 的房间编码}
+      DEZHI_WEB_INTERVAL_MINUTES: ${DEZHI_WEB_INTERVAL_MINUTES:-30}
+    ports:
+      - "${DEZHI_WEB_BIND_IP:-127.0.0.1}:${DEZHI_WEB_PORT:-8081}:8080"
+    volumes:
+      - dezhi-state:/data:ro
+
+volumes:
+  dezhi-state:
+    external: true

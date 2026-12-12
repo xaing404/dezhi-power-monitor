@@ -71,5 +71,9 @@ class NotifyError(DezhiError):
     """通知发送失败：SMTP 连不上、认证失败、收件人未配置。"""
 
 
+class DeliveryUnknown(NotifyError):
+    """正文提交后缺少明确回执，不允许自动重投。"""
+
+
 class ConfigError(DezhiError):
     """配置非法：阈值关系倒置、负数间隔等，启动时就该失败而不是运行到一半才炸。"""

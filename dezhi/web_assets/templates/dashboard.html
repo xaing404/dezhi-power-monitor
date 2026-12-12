@@ -1,0 +1,154 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <meta name="theme-color" content="#090f1b">
+  <title>德智用电 · 宿舍用电监测</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='dashboard.css') }}">
+  <script defer src="{{ url_for('static', filename='dashboard.js') }}"></script>
+</head>
+<body>
+  {% macro icon(path) -%}
+    <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="{{ path }}"/></svg>
+  {%- endmacro %}
+  <header class="masthead">
+    <div class="masthead-inner">
+      <div class="brand">
+        <svg class="brand-mark" viewBox="0 0 36 36" aria-hidden="true">
+          <path fill="currentColor" d="M19 2H9L1 20h12l-3 14 24-23H20L26 2Z"/>
+          <path fill="#0699ac" d="M13 20h12L10 34Z"/>
+        </svg>
+        德智用电
+      </div>
+      <h1>宿舍用电监测</h1>
+      <div class="sync">
+        <p id="data-status" class="data-status" role="status">正在读取</p>
+        <p id="sample-time">最后采集 · —</p>
+      </div>
+      <div class="actions">
+        <button id="refresh" title="立即刷新本地读数" aria-label="立即刷新">{{ icon('M20 10a8 8 0 1 0-1.9 7.2 M20 4v6h-6') }}</button>
+        <button id="fullscreen" title="进入全屏" aria-label="进入全屏" hidden>
+          {{ icon('M4 9V4h5 M15 4h5v5 M4 15v5h5 M15 20h5v-5') }}
+          {{ icon('M9 4v5H4 M20 9h-5V4 M4 15h5v5 M15 20v-5h5') }}
+        </button>
+      </div>
+    </div>
+  </header>
+  <main>
+    <p id="refresh-failure" class="notice" role="alert" hidden></p>
+    <section class="metrics" aria-label="用电概况">
+      <article class="metric balance-card">
+        <svg class="waves" viewBox="0 0 264 110" preserveAspectRatio="none" aria-hidden="true">
+          {% for line in range(15) %}
+          <path d="M0 {{ 88 + line * 2 }} Q65 {{ 47 + line * 5 }} 128 {{ 77 + line * 2 }} T233 {{ 50 - line * 2 }} T300 {{ 28 + line * 3 }}"/>
+          {% endfor %}
+        </svg>
+        <h2>{{ icon('M20 8H5a2 2 0 0 1 0-4h13v4 M3 6v12a2 2 0 0 0 2 2h15V8 M20 12h-4a2 2 0 0 0 0 4h4') }}当前余额</h2>
+        <p class="metric-value"><span id="balance">—</span><small>元</small></p>
+        <p class="metric-note" id="balance-change">较上次 —</p>
+      </article>
+      <article class="metric runtime-card">
+        <h2>{{ icon('M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0 M12 7v5l3.5 2') }}预计可用时间</h2>
+        <p class="metric-value" id="runtime">—</p>
+        <p class="metric-note" id="runtime-note">按近 7 天日均估算</p>
+      </article>
+      <article class="metric today-card">
+        <h2>{{ icon('M20 10H4 M7 3v4 M17 3v4 M6 5h12q2 0 2 2v12q0 2-2 2H6q-2 0-2-2V7q0-2 2-2 M8 14h2 M14 14h2 M8 17h2') }}今日估算电费</h2>
+        <p class="metric-value" id="today">—</p>
+        <p class="metric-note" id="today-note">北京时间 00:00 起</p>
+      </article>
+      <article class="metric rolling-card">
+        <h2>{{ icon('M3 11a9 9 0 1 1 1.5 6 M3 5v6h6 M12 7v5l-3 2') }}近 24 小时估算电费</h2>
+        <p class="metric-value" id="expense">—</p>
+        <p class="metric-note" id="expense-change">较前 24 小时 —</p>
+      </article>
+      <article class="metric average-card">
+        <h2>{{ icon('M4 4v16h16 M8 16v-4 M13 16V6 M18 16V9') }}近 7 天日均电费</h2>
+        <p class="metric-value" id="average">—</p>
+        <p class="metric-note" id="average-note">按有效采样时长折算</p>
+      </article>
+    </section>
+
+    <div class="board">
+      <section class="panel trend" aria-labelledby="trend-title">
+        <header class="panel-heading">
+          <h2 id="trend-title">余额走势 <small>元</small></h2>
+          <div class="range-buttons" role="group" aria-label="趋势时间范围">
+            <button type="button" data-range="24h" aria-pressed="true">24 小时</button>
+            <button type="button" data-range="7d" aria-pressed="false">7 天</button>
+            <button type="button" data-range="30d" aria-pressed="false">30 天</button>
+          </div>
+        </header>
+        <div class="chart-frame">
+          <p id="chart-empty" class="empty">正在读取趋势</p>
+          <canvas id="chart" aria-label="余额折线图，单位元。左右方向键查看读数，按住 Shift 使用方向键框选" tabindex="0" hidden></canvas>
+        </div>
+        <div class="chart-footer">
+          <div id="chart-selection" hidden>
+            <span id="chart-point-time"></span>
+            <strong id="chart-point-balance"></strong>
+            <span id="chart-point-change"></span>
+          </div>
+          <div id="chart-controls" hidden>
+            <p id="chart-range-label">拖动框选时段</p>
+            <button id="chart-reset" hidden>恢复完整范围</button>
+          </div>
+        </div>
+        <span id="chart-announcement" class="sr-only" role="status"></span>
+      </section>
+
+      <section class="panel spend-trend" aria-labelledby="spend-title">
+        <header class="panel-heading">
+          <h2 id="spend-title">近 7 天花费 <small>元</small></h2>
+          <span class="legend" id="spend-legend">按自然日估算</span>
+        </header>
+        <p id="spend-empty" class="empty">正在读取花费</p>
+        <div id="spend-chart" class="bar-chart" hidden>
+          <div id="spend-axis" class="axis" aria-hidden="true"></div>
+          <ol id="spend-days" class="bars" aria-label="每日估算花费"></ol>
+        </div>
+        <div id="spend-caption" class="chart-footer" hidden>
+          <span id="spend-peak"></span><span id="spend-as-of"></span>
+        </div>
+      </section>
+
+      <section class="panel hourly" aria-labelledby="hour-title">
+        <header class="panel-heading">
+          <h2 id="hour-title">分时电费 <small>元</small></h2>
+          <span class="legend">近 24 小时估算</span>
+        </header>
+        <p class="empty" id="hour-empty">正在读取分时数据</p>
+        <div id="hour-chart" class="bar-chart" hidden>
+          <div id="hour-axis" class="axis" aria-hidden="true"></div>
+          <ol id="hour-bars" class="bars" aria-label="每小时估算电费，可用左右键切换"></ol>
+        </div>
+        <div class="chart-footer" id="hour-footer" hidden>
+          <p id="hour-detail" role="status"></p>
+          <div class="coverage"><span id="sample-count"></span><span id="coverage-label"></span><meter id="coverage" min="0" max="100" aria-label="近24小时有效覆盖率"></meter></div>
+        </div>
+      </section>
+
+      <section class="panel alerts" aria-labelledby="alerts-title">
+        <header class="panel-heading">
+          <h2 id="alerts-title">最近告警</h2>
+          <div class="pager" id="alert-pager" hidden>
+            <span id="alert-page" role="status"></span>
+            <button id="prev-alerts" aria-label="上一页告警">{{ icon('M15 6l-6 6 6 6') }}</button>
+            <button id="next-alerts" aria-label="下一页告警">{{ icon('M9 6l6 6-6 6') }}</button>
+          </div>
+        </header>
+        <p id="alerts-empty" class="empty">正在读取告警</p>
+        <div id="alerts-table" hidden>
+          <table aria-labelledby="alerts-title">
+            <thead><tr><th scope="col">发生时间</th><th scope="col">类型</th><th scope="col">记录值</th><th scope="col">状态</th></tr></thead>
+            <tbody id="alert-rows"></tbody>
+          </table>
+        </div>
+      </section>
+    </div>
+    <footer><span id="history-start">本地电表记录 · 每 60 秒刷新</span><span>北京时间 · 电费按余额下降额估算 · 分时段覆盖不足 75% 时显示「—」</span></footer>
+  </main>
+</body>
+</html>
