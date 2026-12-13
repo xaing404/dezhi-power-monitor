@@ -35,6 +35,8 @@ WEEKLY_KEY = "weekly_summary_week"
 MIN_COVERAGE_RATIO = 0.75
 RUNTIME_MAX_GAP_MINUTES = 180.0
 RATE_HOLD = timedelta(hours=3)
+# 原本两次 30 分钟轮询可积累一小时证据。加密采样时保留这个时长门槛。
+RATE_RECOVERY_COVERAGE = timedelta(hours=1)
 
 
 @dataclass(frozen=True)
@@ -412,6 +414,7 @@ def runtime_forecast(
         rows = store.readings_between(code, at - RATE_HOLD - gap, at)
         anchor = origin = last_end = None
         recovered = 0
+        recovered_coverage = timedelta()
         for segment in consumption_intervals(rows, gap):
             if last_end != segment.start:
                 anchor = origin = None
@@ -422,15 +425,17 @@ def runtime_forecast(
                     if at - origin <= RATE_HOLD:
                         anchor = best(origin)
                 recovered = 0
+                recovered_coverage = timedelta()
             elif origin is not None:
                 if segment.spend is None:
                     anchor = origin = None
                     continue
                 recovered += 1
+                recovered_coverage += segment.end - segment.start
                 seconds = Decimal(str((segment.end - segment.start).total_seconds()))
                 rate_changed = anchor and segment.metered and segment.spend * 86400 / seconds >= anchor[1] * 2
                 recovered_rate = False
-                if recovered >= 2:
+                if recovered >= 2 and recovered_coverage >= RATE_RECOVERY_COVERAGE:
                     current = choice if segment.end == at else best(segment.end)
                     recovered_rate = current is not None and (anchor is None or current[0] == anchor[0])
                 if rate_changed or recovered_rate:

@@ -227,6 +227,43 @@ def test_real_sqlite_lock_recovery_and_no_replay(review_cfg, ledger, sample, mon
     assert cli.cmd_health(SimpleNamespace(config=None)) == 1  # 固定历史时间已过期
 
 
+@pytest.mark.parametrize("floor,expected", [
+    (0, [1800, 1800, 1200, 1200, 600, 600, 600, 1800]),
+    (900, [1800, 1800, 1200, 1200, 900, 900, 900, 1800]),
+])
+def test_watch_changes_poll_and_email_cadence(review_cfg, ledger, sample, monkeypatch, floor, expected):
+    review_cfg["watch"]["min_interval_seconds"] = floor
+    review_cfg["alert"]["levels"]["enabled"] = True
+    review_cfg["alert"]["spike"]["enabled"] = False
+    review_cfg["stats"]["daily_summary"]["enabled"] = False
+    review_cfg["stats"]["weekly_summary"]["enabled"] = False
+    amounts = iter(["6", "1.01", "1", "0.30", "0.29", "0.29", "0", "5"])
+    delays = []
+    sender = mail()
+
+    def collect(**kw):
+        amount = next(amounts, None)
+        if amount is None:
+            raise KeyboardInterrupt
+        item = sample(amount, seconds=sum(delays))
+        ledger.save(item)
+        return item
+
+    svc = SimpleNamespace(store=ledger, notifier=sender, balance=collect)
+    monkeypatch.setattr(cli, "DezhiService", lambda _: svc)
+    monkeypatch.setattr(cli, "load_config", lambda _: review_cfg)
+    monkeypatch.setattr(cli, "time", SimpleNamespace(monotonic=lambda: 0, sleep=delays.append))
+    assert cli.cmd_watch(cli.build_parser().parse_args(["watch"])) == 0
+    assert delays == expected
+    events = ledger.alerts("sample")
+    assert [event["kind"] for event in reversed(events)] == [
+        levels.kind_for(1), levels.kind_for(2), levels.kind_for(3), levels.kind_for(3),
+        levels.kind_for(3), levels.kind_for(4), levels.KIND_RECOVERED,
+    ]
+    assert sender.send.call_count == len(events)
+    assert all(ledger.delivery_states(event["id"])["email"] == "accepted" for event in events)
+
+
 @pytest.mark.parametrize("switch", [True, False])
 def test_recharge_or_policy_switch_cancels_deferred(review_cfg, ledger, sample, switch):
     first = AlertPolicy(review_cfg, ledger).process(sample(4, hours=1))[0]

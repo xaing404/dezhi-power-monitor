@@ -91,7 +91,7 @@ alert:
     enabled: true
     threshold: 4.0         # 元/小时，超过即告警
     window_minutes: 60     # 目标窗口：最近一小时
-    min_gap_minutes: 20    # 间隔太短，噪声大，不判
+    min_gap_minutes: 20    # 紧邻读数间隔不足时，向前找满足最小间隔的读数
     max_gap_minutes: 90    # 间隔太长，错过巡检，不判
     ignore_quiet_hours: true  # 安全告警，默认突破静默
 
@@ -177,7 +177,9 @@ stats:
 
 watch:
   interval_minutes: 30     # 余额正常时的轮询间隔
-  low_interval_minutes: 30 # 余额 ≤ alert.repeat.threshold 时的轮询间隔
+  low_interval_minutes: 30 # 四级预警 1 级或传统高频档
+  urgent_interval_minutes: 20   # 四级模式，余额 ≤ 紧急线（默认 1 元）
+  blackout_interval_minutes: 10 # 四级模式，余额严格低于断电线（默认 0.30 元）
   # 频率下限（秒）。0 = 不限制，日请求次数不受任何上限约束。
   # 设成正数可恢复自我保护，例如 300（5 分钟）/ 1800（30 分钟）。
   # 注意：高频轮询可能触发平台风控（token 返回 103），请自行权衡。

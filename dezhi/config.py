@@ -171,7 +171,9 @@ DEFAULTS: dict[str, Any] = {
     },
     "watch": {
         "interval_minutes": 30,          # 余额正常时的轮询间隔
-        "low_interval_minutes": 30,      # 余额 ≤ alert.repeat.threshold 时的轮询间隔
+        "low_interval_minutes": 30,      # 四级预警 1 级或传统高频档
+        "urgent_interval_minutes": 20,   # 四级模式，余额 ≤ 紧急线
+        "blackout_interval_minutes": 10, # 四级模式，余额严格低于断电线
         # 频率下限：0 = 不限制（日请求次数无上限）。设成正数可恢复自我保护，
         # 例如 300（5 分钟）或 1800（30 分钟）。
         "min_interval_seconds": 0,

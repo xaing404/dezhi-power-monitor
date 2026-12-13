@@ -492,6 +492,8 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     _floor = int(float(watch_cfg.get("min_interval_seconds", 0) or 0))
     print(f"watch        : 正常 {watch_cfg.get('interval_minutes', 30)} 分钟，"
           f"低余额 {watch_cfg.get('low_interval_minutes', 30)} 分钟，"
+          f"四级模式紧急档 {watch_cfg.get('urgent_interval_minutes', 20)} 分钟，"
+          f"低于断电线 {watch_cfg.get('blackout_interval_minutes', 10)} 分钟，"
           f"频率下限 {'无限制' if _floor <= 0 else str(_floor) + ' 秒'}")
     stats_cfg = cfg.get("stats", {}) or {}
     daily = stats_cfg.get("daily_summary", {}) or {}
@@ -1037,10 +1039,12 @@ def cmd_watch(args: argparse.Namespace) -> int:
     low = max(floor, int(low))
     low = min(low, normal)          # 正常间隔更短时，不退化成更慢
     repeat = cfg["alert"].get("repeat", {}) or {}
-    repeat_threshold = float(repeat.get("threshold", 3.0))
-    # 四级预警开启时，低余额档位以 1 级阈值为准，轮询加速才跟得上
-    if policy.levels.enabled:
-        repeat_threshold = float(policy.levels.threshold_of(1))
+    levels = policy.levels
+    low_threshold = levels.threshold_of(1) if levels.enabled else Decimal(str(repeat.get("threshold", 3.0)))
+    urgent = blackout = low
+    if levels.enabled:
+        urgent = max(floor, min(low, int(float(watch_cfg.get("urgent_interval_minutes", 20)) * 60)))
+        blackout = max(floor, min(urgent, int(float(watch_cfg.get("blackout_interval_minutes", 10)) * 60)))
     room_code = args.room or cfg["room"].get("code") or ""
     print(
         f"开始监控 room={room_code or '-'} interval={normal}s low={low}s "
@@ -1048,11 +1052,11 @@ def cmd_watch(args: argparse.Namespace) -> int:
         f"warn={policy.threshold} mail={policy.mail_threshold} "
         f"spike={policy.spike_threshold}/h "
         + (
-            f"levels=on(≤{policy.levels.threshold_of(1)}/"
-            f"{policy.levels.threshold_of(2)}/{policy.levels.threshold_of(3)}/"
-            f"{policy.levels.threshold_of(4)}) "
-            if policy.levels.enabled else
-            f"repeat={repeat_threshold:.2f}元/每次命中即发 "
+            f"levels=on(≤{levels.threshold_of(1)}/{levels.threshold_of(2)}/"
+            f"{levels.threshold_of(3)}/{levels.threshold_of(4)}) "
+            f"urgent={urgent}s blackout={blackout}s "
+            if levels.enabled else
+            f"repeat={low_threshold:.2f}元/每次命中即发 "
         )
         + f"quiet={cfg['alert'].get('quiet_hours') or 'off'} db={svc.store.path}"
     )
@@ -1102,7 +1106,13 @@ def cmd_watch(args: argparse.Namespace) -> int:
             failed, notified = 0, False
         if cached_amount is None and not (error or "").startswith("SQLITE_"):
             cached_amount = _last_known_amount(svc.store, room_code)
-        interval = low if cached_amount is not None and float(cached_amount) <= repeat_threshold else normal
+        interval = normal
+        if cached_amount is not None and cached_amount <= low_threshold:
+            interval = low
+            if levels.enabled and cached_amount < levels.threshold_of(3):
+                interval = blackout
+            elif levels.enabled and cached_amount <= levels.threshold_of(2):
+                interval = urgent
         if not (error or "").startswith("SQLITE_"):
             try:
                 if reading:

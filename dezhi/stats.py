@@ -6,7 +6,7 @@
                   todayElectricUsed 随余额响应免费带回；电价来自
                   getElectricUnitPrice，缓存 stats.unit_price_ttl_hours 小时。
 
-    最近一小时  = (上一条余额 − 当前余额) / 间隔小时数
+    最近一小时  = (满足最小间隔的上一笔余额 − 当前余额) / 间隔小时数
                   平台的 2 小时桶是「累计到现在」的，不能当完整桶用，
                   所以短时速率只能靠本地读数差分。间隔过短（噪声）或过长
                   （错过巡检）都返回不可用，不猜。
@@ -183,7 +183,7 @@ def hourly_rate(
     max_gap_minutes: float = 90,
     now: datetime | None = None,
 ) -> HourlyRate:
-    """用最近两条读数估算「最近一小时」的费用速率。
+    """用最近一笔达到最小间隔的读数估算「最近一小时」的费用速率。
 
     之所以按速率而不是绝对差额：巡检间隔会有抖动（±几分钟），
     用 delta / 实际间隔小时数 换算成元/小时，才能和阈值直接比较。
@@ -197,6 +197,26 @@ def hourly_rate(
     if t_curr is None or t_prev is None:
         return HourlyRate(None, None, None, "insufficient_data")
     gap_minutes = (t_curr - t_prev).total_seconds() / 60.0
+    if 0 < gap_minutes < min_gap_minutes <= max_gap_minutes:
+        # 高频轮询仍需跨足够长的时间来计算速率。向前找起点时，不能跨过
+        # 无效读数或可见充值，否则两端净差会掩盖中途的余额变化。
+        start = t_curr - timedelta(minutes=max_gap_minutes)
+        newer_at, newer_amount = t_curr, row_amount(curr)
+        for candidate in reversed(store.readings_between(room_code, start, t_curr)):
+            stamp = candidate["_ts"]
+            if stamp is None or stamp >= newer_at:
+                continue
+            amount = row_amount(candidate)
+            if amount is None or newer_amount is None:
+                return HourlyRate(None, None, None, "insufficient_data")
+            if amount < newer_amount:
+                rise_gap = (newer_at - stamp).total_seconds() / 60.0
+                return HourlyRate(None, amount - newer_amount, rise_gap, "recharge", stamp, newer_at)
+            span = (t_curr - stamp).total_seconds() / 60.0
+            if span >= min_gap_minutes:
+                prev, t_prev, gap_minutes = candidate, stamp, span
+                break
+            newer_at, newer_amount = stamp, amount
     if gap_minutes < min_gap_minutes:
         return HourlyRate(None, None, gap_minutes, "too_close", t_prev, t_curr)
     if gap_minutes > max_gap_minutes:

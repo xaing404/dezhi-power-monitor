@@ -102,6 +102,36 @@ def test_rate_recovers_after_two_observed_intervals(store):
     assert forecast(store, second).reason == "ROLLING"
 
 
+def test_fast_reads_preserve_hour_of_recharge_recovery_evidence(store):
+    for age in range(169, 0, -1):
+        save(store, NOW - HOUR * age, Decimal("0.20") + Decimal("0.06") * (age - 1))
+    save(store, NOW, "0.29")
+    for minute in range(10, 61, 10):
+        reading = save(store, NOW + timedelta(minutes=minute),
+                       Decimal("0.29") - Decimal("0.01") * (minute // 10))
+        expected = "BALANCE_RISE" if minute < 60 else "ROLLING"
+        assert forecast(store, reading).reason == expected
+
+
+def test_denser_samples_preserve_window_cost_and_runtime(tmp_path):
+    def collect(step):
+        store = ReadingStore(tmp_path / f"{step}.db")
+        for minute in range(14 * 24 * 60, -1, -step):
+            item = save(store, NOW - timedelta(minutes=minute),
+                        Decimal("0.25") + Decimal("0.001") * minute)
+        daily = build_daily_summary(store, item)
+        weekly = build_weekly_summary(store, item)
+        return daily, weekly
+
+    standard = collect(30)
+    fast = collect(10)
+    for old, new in zip(standard, fast):
+        assert new["usage"]["spend_text"] == old["usage"]["spend_text"]
+        assert new["prev_usage"]["spend_text"] == old["prev_usage"]["spend_text"]
+        assert new["usage"]["coverage_hours"] == old["usage"]["coverage_hours"]
+        assert new["hours_left"] == old["hours_left"]
+
+
 @pytest.mark.parametrize("amount,reason", [("2", "STALE"), ("0", "DEPLETED"), ("-1", "DEPLETED")])
 def test_stale_balance_and_depletion_are_independent(store, amount, reason):
     reading = save(store, NOW, amount)

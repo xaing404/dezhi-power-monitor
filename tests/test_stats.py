@@ -140,6 +140,28 @@ def test_hourly_rate_too_close_is_unusable(store):
     assert rate.usable is False
 
 
+def test_hourly_rate_uses_nearest_eligible_point_at_fast_cadence(store):
+    for minutes, amount in [(30, "0.60"), (20, "0.45"), (10, "0.31"), (0, "0.25")]:
+        save(store, amount, NOW - timedelta(minutes=minutes))
+    rate = hourly_rate(store, CODE)
+    assert rate.status == "ok"
+    assert rate.gap_minutes == 20
+    assert rate.rate == Decimal("0.60")
+
+
+@pytest.mark.parametrize("middle_amount, middle_status, expected", [
+    ("0.48", "ok", "recharge"),
+    ("0.30", "offline", "insufficient_data"),
+])
+def test_hourly_rate_does_not_bridge_recharge_or_invalid_points(store, middle_amount, middle_status, expected):
+    save(store, "0.40", NOW - timedelta(minutes=20))
+    middle = reading(middle_amount, NOW - timedelta(minutes=10))
+    middle.status = middle_status
+    store.save(middle)
+    save(store, "0.25", NOW)
+    assert hourly_rate(store, CODE).status == expected
+
+
 def test_hourly_rate_stale_is_unusable(store):
     save(store, "9.50", NOW - timedelta(minutes=120))
     save(store, "9.00", NOW)
