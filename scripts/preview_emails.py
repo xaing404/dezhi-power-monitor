@@ -189,21 +189,20 @@ def daily_report() -> dict:
     }
 
 
-def weekly_report() -> dict:
-    return {
-        "kind": "weekly",
-        "room": {"name": ROOM, "room_code": CODE, "device_id": DEVICE},
-        "at": NOW.isoformat(timespec="seconds"),
-        "period": {"start": "2026-12-02", "end": "2026-12-09"},
-        "balance": "38.80", "balance_text": "38.80", "unit_price": "0.5500",
-        "usage": usage("18.10", "32.91", samples=312, hours=168.0),
-        "prev_usage": usage("16.40", "29.82", samples=298, hours=168.0),
-        "delta": "1.70", "delta_text": "+1.70", "delta_pct": 10.4,
-        "daily_avg": "2.59", "daily_avg_text": "2.59",
-        "daily_avg_kwh": "4.71", "daily_avg_kwh_text": "4.71",
-        "days_left": 15.0, "hours_left": 360.0,
-        "runtime_text": "360.0 小时（15.0 天）",
-    }
+def weekly_report(hours=336) -> dict:
+    from tempfile import TemporaryDirectory
+    from dezhi.store import ReadingStore
+    from dezhi.summary import build_weekly_summary
+
+    with TemporaryDirectory() as folder:
+        store = ReadingStore(Path(folder) / "demo.db")
+        amount = Decimal("8.31")
+        for i in range(hours + 1):
+            when = NOW - timedelta(hours=i)
+            store.save(reading(str(amount), when=when))
+            cents = [6, 3, 9, 19][when.hour // 6] + (i * 7 % 11)
+            amount += Decimal(cents + (5 if when.weekday() >= 5 else 0) + (2 if i >= 168 else 0)) / 100
+        return build_weekly_summary(store, reading("8.31"), now=NOW)
 
 
 def write(out: Path, name: str, subject: str, body: str, html: str, images) -> None:
@@ -308,8 +307,12 @@ def build_cases() -> list[dict]:
     chart_tuples = [chart.as_tuple() for chart in charts]
     add("09-daily", "每日用电报告",
         render_daily_summary(daily_report(), charts=charts, balance_chart=balance), images=chart_tuples)
-    add("10-weekly", "每周用电分析",
-        render_weekly_summary(weekly_report(), charts=charts, balance_chart=balance), images=chart_tuples)
+    from dezhi.charts import build_weekly_charts
+    for name, hours in (("10-weekly", 336), ("10-weekly-partial", 103)):
+        report = weekly_report(hours)
+        weekly = build_weekly_charts(report["review"])
+        add(name, "每周用电分析", render_weekly_summary(report, charts=weekly),
+            images=[c.as_tuple() for c in weekly])
     add("11-auth-failure", "Token 失效提醒", render_auth_failure(
         AuthError(103, "请先登录", path="api/applet/user/bill/overview"),
         {"room": {"name": ROOM, "code": CODE, "device_id": DEVICE},

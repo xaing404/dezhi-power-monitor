@@ -27,6 +27,7 @@ from .runtime import settings as runtime_settings
 from .runtime import estimate_time_to_empty, shadow_compare
 from .store import ReadingStore, parse_ts
 from .consumption import consumption_intervals
+from .weekly import weekly_review
 
 log = logging.getLogger("dezhi.summary")
 
@@ -554,6 +555,11 @@ def build_weekly_summary(
 
     return {
         "kind": "weekly",
+        "review": weekly_review(
+            store, code, moment, max_gap=timedelta(minutes=runtime_max_gap_minutes(cfg)),
+            ratio=MIN_COVERAGE_RATIO, average=avg_daily,
+            balance=None if forecast.stale else balance, compare=delta is not None,
+        ),
         "room": room.as_dict() if room else None,
         "at": moment.isoformat(timespec="seconds"),
         "period": {

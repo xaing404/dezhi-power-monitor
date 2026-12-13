@@ -325,10 +325,10 @@ def test_daily_change_row_keeps_amount_and_percentage_intact():
 def test_weekly_narrative_states_fact_without_judging():
     chart = ChartImage(cid="chart_usage", filename="usage.png", data=b"png")
     _, body, html = render_weekly_summary(weekly_report(), charts=[chart])
-    assert "本周用电情况" in html
-    assert "较前 7 天增加 10.4%" in html
-    assert "具体原因请结合实际用电情况判断" in html
-    assert "每日趋势" in html
+    assert "近 7 天累计电费" in html
+    assert "前 7 天电费" in html
+    assert "具体原因" not in html
+    assert "近 24 小时余额" not in html
     assert re.search(r'\+1\.70&nbsp;元</span> <span[^>]+><span[^>]+>\+10\.4%</span>', html)
     assert "+1.70 元（+10.4%）" in body
 
@@ -337,8 +337,8 @@ def test_weekly_handles_missing_previous_period():
     report = weekly_report(prev_usage=usage(None, None, samples=0, sufficient=False),
                            delta=None, delta_text=None, delta_pct=None)
     _, body, html = render_weekly_summary(report)
-    assert "缺少完整的前 7 天数据" in body
-    assert "数据不足，暂不比较" in html
+    assert "环比" not in body
+    assert "暂不比较" not in html and "环比" not in html
 
 
 # ------------------------------------------------------------------ 组件
@@ -369,7 +369,7 @@ def test_summary_keeps_long_room_and_meter_information_in_reading_order():
     assert html.index("每周用电分析") < html.index("&lt;A&amp;B&gt;") < html.index("当前电费余额")
     assert html.index("当前电费余额") < html.index(DEVICE)
     assert CODE in html and "overflow-wrap:anywhere" in html
-    assert "近 7 天读数：312 条" in body
+    assert "近 7 天读数" not in body and "有效覆盖" in body
 
 
 def test_command_block_escapes_and_keeps_indentation():

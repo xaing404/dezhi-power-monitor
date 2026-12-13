@@ -362,3 +362,57 @@ def build_balance_chart(
     finally:
         plt.close(fig)
     return ChartImage(cid="chart_balance", filename="balance.png", data=buf.getvalue())
+
+
+def build_weekly_charts(review: dict) -> list[ChartImage]:
+    """同一组滚动日绘制两张独立 CID 图片，白色格表示未知。"""
+    if not any(review.get("daily", [])):
+        return []
+    from matplotlib.figure import Figure
+    from matplotlib.colors import LinearSegmentedColormap
+
+    images = []
+
+    def save(fig, cid):
+        buf = io.BytesIO()
+        fig.savefig(buf, format="png", dpi=175, bbox_inches="tight", pad_inches=.13)
+        images.append(ChartImage(cid, cid + ".png", buf.getvalue()))
+
+    fig = Figure(figsize=(6.3, 2.45))
+    ax = fig.subplots()
+    _style(ax, title="", ylabel="")
+    paired = any(review["prior"])
+    daily = review["daily"]
+    high = max(float(x) for x in daily if x)
+    for i, (today, before) in enumerate(zip(daily, review["prior"])):
+        if before:
+            ax.bar(i - .18, float(before), .33, color=EMPTY)
+        if today:
+            x = i + (.18 if paired else 0)
+            color = "#c65c18" if float(today) == high and high > 0 and daily.count(today) == 1 else KWH_COLOR
+            ax.bar(x, float(today), .33 if paired else .56, color=color)
+            ax.annotate(today, (i, max(float(today), float(before or 0))), xytext=(0, 4), textcoords="offset points",
+                        ha="center", color=color, fontsize=11, weight="bold",
+                        bbox=dict(facecolor="white", edgecolor="none", pad=.4))
+    if all(daily):
+        ax.axhline(sum(map(float, daily)) / 7, color=FEE_COLOR, ls="--", lw=1)
+    ax.set_xticks(range(7), review["labels"])
+    ax.set_ylim(0, max(.1, ax.get_ylim()[1] * 1.2))
+    save(fig, "week_days")
+
+    heat = [[float(v) if v else float("nan") for v in row] for row in review["heat"]]
+    if not any(any(row) for row in review["heat"]):
+        return images
+    fig = Figure(figsize=(6.3, 2.35))
+    ax = fig.subplots()
+    cmap = LinearSegmentedColormap.from_list("usage", ["#e7f0fa", "#7ccfca", KWH_COLOR, "#123461"])
+    ax.pcolormesh(heat, cmap=cmap, edgecolors="white", linewidth=.85, vmin=0)
+    ax.invert_yaxis()
+    ax.set_yticks([i + .5 for i in range(7)], review["labels"])
+    hour, minute = review["cutoff"].split(":")
+    ax.set_xticks(range(0, 25, 4), [f"{(int(hour)+i)%24:02d}:{minute}" for i in range(0, 25, 4)])
+    ax.tick_params(colors=MUTED, length=0, pad=6, labelsize=10)
+    for spine in ax.spines.values():
+        spine.set_visible(False)
+    save(fig, "week_heat")
+    return images

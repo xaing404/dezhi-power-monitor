@@ -364,6 +364,8 @@ python cli.py summary weekly --send       # 立即发送一封周报
 
 - 自动发送时间：日报每天 22:00，周报周日 22:00（`stats.*_summary`）；
 - 统计窗口：日报最近 24h，周报滚动 7 天 vs 前 7 天；
+- 周报以电费与环比开头，展示每天截至发报时刻的 24 小时消费、分时扣费热力图、工作日与周末日均、可比日期变化和未来七天预算。白格表示有效覆盖不足，时段按相邻读数分摊，无法判断具体用电设备。
+- 周、日、小时分别要求 75% 有效覆盖。周不足时只展示覆盖进度与可用分段，前期不足不计算环比。累计金额仅计有效区间，预算按有效时长折算日均乘七，资金缺口最低为零。详见[周报验收](docs/20-周报验收.md)。
 - 覆盖不足 75% 时邮件标注“数据不足”，图表数据不足时不画假图；
 - 手动 `--send` 不写自动调度去重键，不影响当天自动发送；
 - `summary` 会新增一条读数。若 `report` 找不到达到最小间隔的读数，速率会显示 `too_close`。
@@ -400,7 +402,7 @@ docker compose logs --tail 50
 python scripts/verify-upgrade.py
 ```
 
-两种采集镜像均默认运行 `watch --interval 1800`，时区为 `Asia/Shanghai`。`docker-compose.yaml` 与自检共用进程环境变量 `DEZHI_IMAGE`。私有部署省略该变量时使用 `dezhi-electricity:1.8.3-dashboard-private`。升级可传 `--expect-id` 和 `--baseline` 核对镜像摘要与历史数据。Windows DPAPI 密文无法在 Linux 容器内解密。
+两种采集镜像均默认运行 `watch --interval 1800`，时区为 `Asia/Shanghai`。`docker-compose.yaml` 与自检共用进程环境变量 `DEZHI_IMAGE`。私有部署省略该变量时使用 `dezhi-electricity:1.9.0-weekly-private`。升级可传 `--expect-id` 和 `--baseline` 核对镜像摘要与历史数据。Windows DPAPI 密文无法在 Linux 容器内解密。
 
 ### 本机与可信内网 Web 看板
 
@@ -472,8 +474,8 @@ docker run -d --name dezhi-electricity --restart unless-stopped `
 .\scripts\build-private-image.ps1
 ```
 
-默认生成 `dist/dezhi-electricity-1.8.3-dashboard-private.tar` 和 `.sha256`。
-采集服务和看板的默认标签分别为 `dezhi-electricity:1.8.3-dashboard-private` 与 `dezhi-electricity-web:1.8.3-dashboard-hover`，可分别用 `DEZHI_IMAGE` 和 `DEZHI_WEB_IMAGE` 切换。
+默认生成 `dist/dezhi-electricity-1.9.0-weekly-private.tar` 和 `.sha256`。
+采集服务和看板的默认标签分别为 `dezhi-electricity:1.9.0-weekly-private` 与 `dezhi-electricity-web:1.8.3-dashboard-hover`，可分别用 `DEZHI_IMAGE` 和 `DEZHI_WEB_IMAGE` 切换。
 两者复用 `dezhi-state`，看板以只读方式挂载。
 目标机升级时复用原命名卷 `dezhi-state`，按「停容器 → 备份 → `docker load` →
 删旧容器 → 同卷启动新容器」执行，完整命令见

@@ -770,12 +770,14 @@ def cmd_summary(args: argparse.Namespace) -> int:
         print(dump(report))
         return 0
 
-    balance_chart = _mail_balance_chart(cfg, svc.store, last_reading)
-    charts, chart_error = _summary_charts(cfg, svc.store, last_reading)
     if args.kind == "daily":
+        balance_chart = _mail_balance_chart(cfg, svc.store, last_reading)
+        charts, chart_error = _summary_charts(cfg, svc.store, last_reading)
         subject, body, html = render_daily_summary(report, charts=charts, balance_chart=balance_chart)
     else:
-        subject, body, html = render_weekly_summary(report, charts=charts, balance_chart=balance_chart)
+        balance_chart = None
+        charts, chart_error = _weekly_charts(cfg, report)
+        subject, body, html = render_weekly_summary(report, charts=charts)
     print(f"主题        : {subject}")
     print(body)
     if not args.send:
@@ -867,8 +869,20 @@ def _mail_balance_chart(cfg: dict[str, Any], store, reading):
         return None
 
 
+def _weekly_charts(cfg, report):
+    settings = ((cfg or {}).get("stats") or {}).get("charts") or {}
+    if not settings.get("enabled", True):
+        return [], None
+    try:
+        from dezhi.charts import build_weekly_charts
+        return build_weekly_charts(report.get("review") or {}), None
+    except Exception as exc:
+        logging.warning("周报图表未生成：%s", type(exc).__name__)
+        return [], type(exc).__name__
+
+
 def _summary_charts(cfg: dict[str, Any], store, reading, *, days: int = 7):
-    """为日报 / 周报生成详细趋势 PNG；失败时继续发送汇总。"""
+    """为日报生成详细趋势 PNG；失败时继续发送汇总。"""
     room_code = reading.room.room_code if (reading and reading.room) else ""
     if not room_code:
         return [], None
@@ -917,12 +931,13 @@ def _maybe_summaries(svc: DezhiService, cfg: dict[str, Any], reading) -> None:
             report = summary_mod.build_summary(
                 kind, svc.store, reading, unit_price=reading.unit_price, now=now, cfg=cfg,
             )
-            balance_chart = _mail_balance_chart(cfg, svc.store, reading)
-            charts, _chart_error = _summary_charts(cfg, svc.store, reading)
             if kind == "daily":
+                balance_chart = _mail_balance_chart(cfg, svc.store, reading)
+                charts, _chart_error = _summary_charts(cfg, svc.store, reading)
                 subject, body, html = render_daily_summary(report, charts=charts, balance_chart=balance_chart)
             else:
-                subject, body, html = render_weekly_summary(report, charts=charts, balance_chart=balance_chart)
+                charts, _chart_error = _weekly_charts(cfg, report)
+                subject, body, html = render_weekly_summary(report, charts=charts)
             images = [c.as_tuple() for c in charts]
         except Exception as exc:
             svc.store.advance_summary(ticket, "build_failed", now, type(exc).__name__)

@@ -1111,139 +1111,135 @@ def render_weekly_summary(
     charts: Sequence[Any] | None = None,
     balance_chart: CompactBalanceChart | None = None,
 ) -> tuple[str, str, str]:
-    """每周日 22:00 用电周报。``charts`` 语义同 :func:`render_daily_summary`。
-
-    余额摘要和日报一致，下方展示近 7 天用电、环比、详细趋势及文字结论。
-    """
+    """周报以消费和覆盖情况为首屏，余额仅用于预算。"""
     room = report.get("room") or {}
-    period = report.get("period") or {}
-    room_name = room.get("name") or "房间"
-    code = room.get("room_code") or "-"
-    device = room.get("device_id") or "-"
+    name = room.get("name") or "房间"
     stamp = _stamp_text(report.get("at"))
-    period_text = f"{period.get('start') or '-'} ~ {period.get('end') or '-'}"
-    period_short = (
-        f"{str(period.get('start'))[5:]} ~ {str(period.get('end'))[5:]}"
-        if period.get("start") and period.get("end") else ""
-    )
+    period = report.get("period") or {}
+    dates = " ~ ".join(str(period.get(k) or "")[5:] for k in ("start", "end"))
     title = "每周用电分析"
-    subject = _subject(room_name, title, period_short)
-
     usage = report.get("usage") or {}
-    prev_usage = report.get("prev_usage") or {}
-    price = report.get("unit_price")
-    balance_text = report.get("balance_text") or "-"
+    previous = report.get("prev_usage") or {}
+    data = report.get("review") or {}
+    cutoff = data.get("cutoff", stamp[-5:])
+    coverage = f"{usage.get('coverage_hours', 0):g} / 168 小时"
+    valid = usage.get("sufficient") and usage.get("spend_text")
+    rows = [("房间", name), ("统计周期", f"{dates} · {cutoff}")]
+    blocks = [ui.brand_header(title=title, status="brand", meta=[f"房间 {name}", rows[-1][1]],
+                              stamp=_short_stamp(stamp))]
+    insights = []
+    if valid:
+        amount = usage["spend_text"]
+        caption = f"累计用电 {usage['kwh_text']} kWh" if usage.get("kwh_text") else ""
+        rows.append(("近 7 天累计电费", amount + " 元"))
+        if caption:
+            rows.append(("累计用电", usage["kwh_text"] + " kWh"))
+        avg = _daily_avg_text(report, "daily_avg")
+        rows.append(("每日平均", avg))
+        avg_cost, _, avg_power = avg.partition("（")
+        blocks.append(ui.hero(label="近 7 天累计电费", value=amount, unit="元", caption=caption,
+                              secondary=("每日平均", avg_cost, avg_power.rstrip("）"))))
+        if previous.get("sufficient") and report.get("delta_pct") is not None:
+            text, value, pct = _summary_delta(report["delta_text"], report["delta_pct"])
+            before = previous["spend_text"] + " 元"
+            rows.extend([("前 7 天电费", before), ("环比", text)])
+            blocks.append(ui.row(ui.metric_rows([("前 7 天电费", before),
+                                                 ("环比", value, pct, _delta_tone(report["delta_pct"]))])))
+        preheader = f"近 7 天电费 {amount} 元，日均 {avg}"
+    else:
+        note = f"累计有效覆盖达到 {usage.get('required_hours') or 126:g} 小时后展示周总额与预算。"
+        rows.extend([("有效覆盖", coverage), ("统计说明", note)])
+        blocks.append(ui.hero(label="正在积累本周数据 · 有效覆盖", value=coverage, caption=note))
+        preheader = "有效覆盖 " + coverage
 
-    delta_text, delta_value, delta_pct = _summary_delta(report.get("delta_text"), report.get("delta_pct"))
-    delta_tone = _delta_tone(report.get("delta_pct"))
-    daily_avg_text = _daily_avg_text(report, "daily_avg")
-    runtime_text = report.get("runtime_text") or "数据不足"
+    cids = {c.cid for c in charts or []}
+    days = [(label, cost, prior) for label, cost, prior in
+            zip(data.get("labels", []), data.get("daily", []), data.get("prior", [])) if cost]
+    if days:
+        paired = any(data["prior"])
+        day_rows = [(label, cost + " 元" + (f"  /  {prior} 元" if prior else "")) for label, cost, prior in days]
+        note = f"按每天 {cutoff} 截止的 24 小时统计，覆盖不足留空。"
+        legend = "近 7 天 / 前 7 天" if paired else "近 7 天"
+        if "week_days" in cids:
+            note += "灰蓝为前期，数字为本期。" if paired else ""
+            if len(days) == 7:
+                note += "虚线为七日平均。"
+            visual = ui.chart_block("week_days", legend + " · 元", "每日消费对比")
+        else:
+            visual = ui.metric_rows(day_rows)
+        rows.append(("每日消费", legend + " · " + note.split("。")[0] + "。"))
+        if "week_days" not in cids:
+            rows.extend(day_rows)
+        blocks.append(ui.row(ui.section("每日消费", visual, note=note)))
+        low, high = (fn(days, key=lambda x: Decimal(x[1])) for fn in (min, max))
+        if high[1] != low[1]:
+            insights.append(f"有效日期中，{high[0]} 最高（{high[1]} 元），"
+                            f"{low[0]} 最低（{low[1]} 元）。")
+        paired_days = [(Decimal(v) - Decimal(old), day) for day, v, old in days if old]
+        if paired_days:
+            diff, day = max(paired_days, key=lambda x: abs(x[0]))
+            if diff:
+                direction = "多" if diff > 0 else "少"
+                insights.append(f"{day} 变化最大，比一周前同期{direction}花 {abs(diff):.2f} 元。")
 
-    rows: list[tuple[str, str]] = [
-        ("房间", f"{room_name}（{code}）"),
-        ("统计区间", period_text),
-        ("统计时间", stamp),
-        ("近 7 天", _usage_text(usage)),
-        ("近 7 天读数", f"{int(usage.get('samples') or 0)} 条"),
-        ("前 7 天", _usage_text(prev_usage)),
-        ("环比", delta_text),
-        ("每日平均", daily_avg_text),
-        ("当前余额", f"{balance_text} 元"),
-        ("预计可用", runtime_text),
-        ("电价", f"{price} 元/kWh" if price else "未配置"),
-    ]
-    if (report.get("runtime_basis") or {}).get("note"):
-        rows.append(("估算依据", report["runtime_basis"]["note"]))
+    habits = []
+    if "week_heat" in cids:
+        habits.append(ui.chart_block("week_heat", "每小时扣费估算", "七天分时热力图",
+                                     note="颜色越深扣费越多，白色为缺测"))
+    slots = data.get("slots")
+    if slots and all(slots):
+        names = ("凌晨 00–06", "上午 06–12", "下午 12–18", "晚间 18–24")
+        costs = list(map(Decimal, slots))
+        peak = max(costs)
+        if costs.count(peak) == 1:
+            label = names[costs.index(peak)]
+            insights.append(f"{label} 时扣费最多，共 {peak:.2f} 元，占有效消费的 {peak / sum(costs):.0%}。")
+        if "week_heat" not in cids:
+            slot_rows = [(name, cost + " 元") for name, cost in zip(names, slots)]
+            rows.extend(slot_rows)
+            habits.append(ui.metric_rows(slot_rows))
+    if data.get("weekday") and data.get("weekend"):
+        weekday, weekend = data["weekday"], data["weekend"]
+        groups = [("工作日日均", weekday + " 元"), ("周末日均", weekend + " 元")]
+        rows.extend(groups)
+        habits.append(ui.metric_rows(groups))
+        diff = Decimal(weekend) - Decimal(weekday)
+        if diff:
+            insights.append(f"周末平均每天比工作日{'多' if diff > 0 else '少'}花 {abs(diff):.2f} 元。")
+    if habits:
+        blocks.append(ui.row(ui.section("用电习惯", "".join(habits),
+                                        note="按采样区间分摊，扣费时刻可能滞后。工作日按周一至周五统计。")))
+    if insights:
+        rows.append(("本周洞察", " ".join(insights[:3])))
+        blocks.append(ui.row(ui.callout("本周洞察", insights[0], actions=insights[1:3], status="brand"),
+                             padding=f"{ui.GAP}px {ui.PAD_X}px 0"))
 
-    caliber = "统计口径：滚动 7 天 vs 前 7 天，数据来自本地读数。"
-
-    total_cards = [
-        ("近 7 天累计电费", f"{usage['spend_text']} 元" if usage.get("sufficient", True) and usage.get("spend_text") else "数据不足"),
-        ("近 7 天累计用电",
-         f"{usage['kwh_text']} kWh" if usage.get("sufficient", True) and usage.get("kwh_text") else "数据不足",
-         f"{int(usage.get('samples') or 0)} 条读数"),
-    ]
-    daily_avg_value, daily_avg_sub = _daily_avg_card(report, "daily_avg")
-    runtime_value, runtime_sub = _runtime_card(report)
-    compare_cards = [
-        ("前 7 天电费",
-         f"{prev_usage['spend_text']} 元" if prev_usage.get("sufficient", True) and prev_usage.get("spend_text") else "数据不足",
-         f"{prev_usage.get('kwh_text')} kWh" if prev_usage.get("sufficient", True) and prev_usage.get("kwh_text") else "无用电量数据"),
-        ("环比变化", delta_value, delta_pct, delta_tone),
-        ("每日平均", daily_avg_value, daily_avg_sub),
-    ]
-    summary_text = _weekly_narrative(report, usage, prev_usage)
-    chart_html = _charts_html(charts)
-
-    blocks = [
-        ui.brand_header(
-            title=title,
-            status="brand",
-            meta=[f"房间 {room_name}"],
-            stamp=_short_stamp(stamp),
-        ),
-        ui.hero(
-            label="当前电费余额",
-            value=balance_text,
-            unit="元",
-            status="brand",
-            secondary=("预计剩余可用", runtime_value, runtime_sub),
-        ),
-        ui.balance_strip(balance_chart),
-        ui.row(ui.section("近 7 天用电", ui.metric_rows(total_cards))),
-        ui.row(ui.section("与前 7 天对比", ui.metric_rows(compare_cards))),
-        ui.row(ui.section("每日趋势", chart_html) if chart_html else ""),
-        ui.row(ui.callout("本周用电情况", summary_text, status="brand"),
-               padding=f"{ui.GAP}px {ui.PAD_X}px 0"),
-        ui.row(ui.section("详细信息", ui.detail_table([
-            ("房间", f"{room_name}（{code}）"),
-            ("统计区间", period_text),
-            ("电价", f"{price} 元/kWh" if price else "未配置"),
-            ("近 7 天读数", f"{int(usage.get('samples') or 0)} 条"),
-        ]))),
-        ui.row(ui.spacer(18)),
-    ]
-
-    html = ui.build_email(
-        title=title,
-        header="",
-        blocks=blocks,
-        footer_html=ui.footer(_footer_lines(stamp=stamp, code=code,
-                                            device=device, extra=(caliber,))),
-        preheader=f"{room_name} 近 7 天 {_usage_text(usage)}，"
-                  f"日均 {daily_avg_text}",
-    )
-    body = _rows_text(rows) + _balance_trend_text(balance_chart) + f"\n\n{summary_text}\n\n{caliber}"
-    return subject, body, html
-
-
-def _weekly_narrative(
-    report: dict[str, Any],
-    usage: dict[str, Any],
-    prev_usage: dict[str, Any],
-) -> str:
-    """周报结论：只陈述数据能支撑的事实，不替用户判断「用电是否异常」。"""
-    spend = usage.get("spend_text")
-    prev = prev_usage.get("spend_text")
-    delta = report.get("delta_text")
-    pct = report.get("delta_pct")
-    if spend is None or not usage.get("sufficient", True):
-        return "本周数据覆盖不足，暂不给出趋势结论；读数继续积累后自动恢复。"
-    if delta is None or prev is None or pct is None:
-        why = "前 7 天消费为零" if prev_usage.get("sufficient") and prev == "0.00" else "缺少完整的前 7 天数据"
-        return f"近 7 天累计电费 {spend} 元，{why}，暂不做环比判断。"
-    value = float(pct)
-    if value >= 10:
-        return (
-            f"近 7 天累计电费 {spend} 元，较前 7 天增加 {abs(value):.1f}%。"
-            "用电支出有所上升，具体原因请结合实际用电情况判断。"
-        )
-    if value <= -10:
-        return (
-            f"近 7 天累计电费 {spend} 元，较前 7 天减少 {abs(value):.1f}%。"
-            "用电支出有所下降。"
-        )
-    return f"近 7 天累计电费 {spend} 元，与前 7 天基本持平（变化 {value:+.1f}%）。"
+    budget = []
+    if report.get("balance_text"):
+        budget.append(("当前电费余额", report["balance_text"] + " 元"))
+    if report.get("hours_left") is not None and not report.get("runtime_stale"):
+        budget.append(("预计可用", report["runtime_text"]))
+        basis = (report.get("runtime_basis") or {}).get("note")
+        if basis:
+            budget.append(("估算依据", basis))
+    if data.get("budget"):
+        budget.append(("未来 7 天预计电费", data["budget"] + " 元"))
+        if data.get("shortfall"):
+            budget.append(("预计资金缺口", data["shortfall"] + " 元"))
+    if budget:
+        rows.extend(budget)
+        blocks.append(ui.row(ui.section("下周预算" if data.get("budget") else "余额参考",
+                                        ui.metric_rows(budget),
+                                        note="按有效时段日均消费外推。" if data.get("budget") else "")))
+    extra = []
+    if valid:
+        extra.append("有效覆盖 " + coverage)
+    if report.get("unit_price"):
+        extra.append(f"电价 {report['unit_price']} 元/kWh")
+    footer = _footer_lines(stamp=stamp, code=room.get("room_code"), device=room.get("device_id"), extra=extra)
+    html = ui.build_email(title=title, header="", blocks=blocks + [ui.row(ui.spacer(18))],
+                          footer_html=ui.footer(footer), preheader=preheader)
+    return _subject(name, title, dates), _rows_text(rows) + "\n\n" + "\n".join(footer), html
 
 
 def _charts_html(charts: Sequence[Any] | None) -> str:
