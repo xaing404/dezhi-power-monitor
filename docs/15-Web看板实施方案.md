@@ -47,7 +47,7 @@
 
 独立 Compose 项目包含一个 `dezhi-web` 服务，通过 `external: true` 引用 `dezhi-state`。首次单独启动，之后按 `restart: unless-stopped` 随 Docker 恢复运行。独立部署可以在现有监控容器继续运行时上线或退回。
 
-- 默认发布到 `127.0.0.1:8081`。启用内网访问时，显式设置 `DEZHI_WEB_BIND_IP` 为可信网络的宿主机 IPv4。此时本机和可信内网设备都使用 `http://<宿主机内网IP>:8081`。端口由 `DEZHI_WEB_PORT` 覆盖。仓库的抓包工具默认使用 `8080`，因此看板选 `8081`。 [抓包默认端口](03-抓包与解包手册.md) · [Docker Desktop 网络](https://docs.docker.com/desktop/features/networking/)
+- 默认发布到 `127.0.0.1:8081`。启用内网访问时，显式设置 `DEZHI_WEB_BIND_IP` 为可信网络的宿主机 IPv4。此时本机和可信内网设备都使用 `http://<宿主机内网IP>:8081`。端口由 `DEZHI_WEB_PORT` 覆盖，看板默认选 `8081`。 [Docker Desktop 网络](https://docs.docker.com/desktop/features/networking/)
 - Windows 防火墙的入站规则限定为该本地 IP、看板 TCP 端口、可信专用网络和选定子网。使用可信路由器或 Wi‑Fi，路由器侧保持端口转发关闭。若宿主机内网 IP 变更，重建 Web 服务的端口映射并更新防火墙范围。若 Windows 把这条可信连接归为「公用」，先在系统设置中将该连接标记为「专用」。管理员可用以下模板首次创建规则，替换示例网卡、地址和子网。 [Windows 防火墙规则](https://learn.microsoft.com/windows/security/operating-system-security/network-security/windows-firewall/rules)
 
   ```powershell

@@ -25,8 +25,11 @@
 - 一键报表与告警记录查询。
 
 **合规边界**：仅查询本人账号有权访问的房间；禁止遍历 `roomCode`、禁止使用他人 token；
-不得用于代充、套现、对外提供查询 API。逆向与抓包仅用于个人学习研究，
-对外提供服务需取得厂商或学校书面授权。
+不得用于代充、套现、对外提供查询 API。对外提供服务需取得厂商或学校书面授权。
+
+> **接口信息说明**：本仓库不包含任何抓取工具、抓包教程或抓取步骤。在合法授权的场景下，
+> 使用前需要自行确认所用平台的网关主机、余额查询端点路径、房间标识参数名、鉴权请求头名称
+> 与余额字段路径，并填入 `config.yaml` / `.env`。
 
 ---
 
@@ -119,8 +122,7 @@ dezhi-power-monitor/
 │   ├── config.py              默认配置 + YAML + .env + 环境变量
 │   └── errors.py              异常体系
 ├── tests/                     291 个用例，7 份结构 fixture
-├── docs/                      调研、方案、抓包、验收、运维文档
-└── recon/                     小程序解包、抓包与代理辅助脚本
+└── docs/                      方案、验收、运维文档
 ```
 
 ---
@@ -164,14 +166,9 @@ python -m pytest -q
 python cli.py balance --room YOUR_ROOM_CODE
 ```
 
-> **token 获取**：C 端只有「短信验证码 + `wx.login()` code」，没有密码登录。
-> token 需通过抓包获得：
->
-> ```bash
-> python recon/pc_capture.py --save-token
-> ```
->
-> 然后在电脑版微信打开小程序、首页下拉刷新一次。token 过期报 `103`，需重新抓包。
+> **token 获取**：C 端只有「短信验证码 + `wx.login()` code」，没有密码登录，
+> 因此 token 需要自行获取后填入 `.env` 的 `DEZHI_TOKEN`。本仓库不提供获取工具或步骤。
+> token 过期报 `103`，需要重新获取。
 > `watch` 检测到 `103` 会按 `alert.auth_failure` 在每次失效时尝试提醒。
 > 更新令牌后需保证常驻进程已加载新配置。
 
@@ -457,7 +454,7 @@ docker load -i .\dezhi-electricity-1.2.2.tar
 
 docker run -d --name dezhi-electricity --restart unless-stopped `
   -e TZ=Asia/Shanghai `
-  -e DEZHI_TOKEN="<抓包 token>" `
+  -e DEZHI_TOKEN="<你的 token>" `
   -e DEZHI_ROOM_CODE="<房间编码>" `
   -e DEZHI_ROOM_ID="<roomId>" `
   -e DEZHI_ROOM_TYPE=PROPERTY `
@@ -495,7 +492,7 @@ docker run -d --name dezhi-electricity --restart unless-stopped `
 - 只存储余额读数、告警记录和少量缓存（电价、日报日期），不存储姓名、手机号；
 - token 在 Windows 使用 DPAPI 加密；日志只显示前 6 位；
 - 邮箱地址在日志中脱敏为 `1234***@qq.com`；
-- `config.yaml`、`.env`、`.state/`、抓包产物、CA 私钥均已 gitignore；
+- `config.yaml`、`.env`、`.state/` 均已 gitignore；
 - 日请求次数与告警邮件条数无上限（1.8.0）；不并发、不遍历房间。高频可能触发风控（103）。
   日报 / 周报是定时任务，按天 / ISO 周各发一封（1.8.1），不受「无上限」影响。
 - **不要让多个容器挂同一个 `dezhi-state` 卷同时跑 `watch`**：1.8.1 的原子占位能保证
@@ -532,11 +529,8 @@ Docker 静态校验。
 | 文件 | 内容 |
 |---|---|
 | `docs/00-交接文档.md` | 接手说明、进度、已知问题 |
-| `docs/01-调研报告.md` | 平台归属与实测证据 |
-| `docs/02-实施方案.md` | 架构与方案（路径以 05 为准） |
-| `docs/03-抓包与解包手册.md` | 抓包、解包与排错 |
+| `docs/02-实施方案.md` | 架构与方案 |
 | `docs/04-验收标准.md` | P0–P6 验收基线与 AC 清单 |
-| `docs/05-端点结论.md` | 真实端点、参数、响应结构 |
 | `docs/06-故障演练.md` | 故障注入与演练矩阵 |
 | `docs/07-运维手册.md` | 安装、告警、邮件、清理、排障 |
 | `docs/08-验收报告.md` | 验收结果与冒烟记录 |
@@ -551,7 +545,7 @@ Docker 静态校验。
 
 ## 12. 已知限制
 
-- **token 会过期且无法自动续期**：C 端无密码登录，过期需重新抓包；
+- **token 会过期且无法自动续期**：C 端无密码登录，过期需重新获取；
   `watch` 会发提醒邮件，但无法代替人工更新 token；
 - **抄表延迟**：平台抄表有 15–60 分钟延迟，不适合做「余额为 0 立即断电」判断；
 - **扣费非线性**：短时间内余额可能跳变，阈值需留缓冲；

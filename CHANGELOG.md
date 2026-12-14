@@ -122,7 +122,7 @@
 ### 风险（明确知悉）
 
 - 高频轮询可能触发平台风控，token 返回 `103` 后**无法自动续期**（C 端只有短信验证码 +
-  `wx.login()`，无密码登录），届时是「查不到」而非「查更多」，需重新抓包。
+  `wx.login()`，无密码登录），届时是「查不到」而非「查更多」，需更新 token。
 - 未填 `room.id` / `room.type` 时每次查询会退回 2 次请求，请求量翻倍。
 - 保留 `min_interval_seconds` 就是为了在风控出现时能立刻降频，无需改代码。
 
@@ -561,11 +561,11 @@ Token 失效主动提醒。版本号 1.2.1 → 1.2.2。
 - `watch` 捕获 `103` 后不再只写日志：按 `alert.auth_failure` 发送提醒邮件，
   配置了 `alert.webhook` 时同时推送；
   - 默认 `enabled: true`，同一失效状态每 6 小时最多提醒一次；
-  - 邮件包含房间、网关、错误、发生时间，以及重新抓包和重建容器的步骤；
+  - 邮件包含房间、网关、错误、发生时间，以及更新 token 和重建容器的步骤；
   - 任一查询恢复成功后自动清空节流键，下次失效立即提醒；
   - 邮件未就绪时退回 webhook / 日志，不中断 `watch` 循环。
 - 一次性命令（`balance` / `report` / `rooms` 等）遇到 `103` 时输出
-  「token 已失效，请重新抓包」并以退出码 1 结束。
+  「token 已失效，请更新 token」并以退出码 1 结束。
 - `dezhi/notify.py`：新增 `render_auth_failure()` 纯文本 + HTML 模板。
 - 配置：`alert.auth_failure.enabled` / `alert.auth_failure.min_interval_hours`。
 
@@ -720,8 +720,8 @@ Token 失效主动提醒。版本号 1.2.1 → 1.2.2。
   算日均。数据攒过一个月后，「可用天数」会被更早的用电习惯稀释，越用越不准。
   现只统计窗口内读数（默认 7 天），窗口内样本不足返回 `None`，充值后仍返回 0。
 - **缺 token 时的报错指向错误**：原先提示「auth.username / auth.password 未配置，无法登录」，
-  但 C 端没有密码入口，使用者会被引向一条走不通的路。现明确提示本地无 token 并给出
-  `python recon/pc_capture.py --save-token`。
+  但 C 端没有密码入口，使用者会被引向一条走不通的路。现明确提示本地无 token，
+  需要补充 `DEZHI_TOKEN`。
 - `ApiError` 在 `path` 为空时不再输出尾随的 ` @ `。
 
 ### 新增
@@ -789,7 +789,7 @@ P0–P3 完成：端点锁定、配置驱动、解析固化、健壮性加固。
 
 ### 新增
 
-- `dezhi/client.py`：信封解包、业务码映射（100/103/999）、限流、指数退避、
+- `dezhi/client.py`：信封解析、业务码映射（100/103/999）、限流、指数退避、
   429 退避 ≥60s、连续 3 次失败熔断 600s、103 只重放一次
 - `dezhi/auth.py`：token 三来源（config / 缓存 / 账号密码）、DPAPI 加密存储、
   旧明文格式自动迁移、无密码时先用旧 token
@@ -799,13 +799,11 @@ P0–P3 完成：端点锁定、配置驱动、解析固化、健壮性加固。
 - `dezhi/store.py`：SQLite `readings` 表、日均消耗、可用天数
 - `dezhi/secure.py`：Windows DPAPI 封装（ctypes，零依赖）
 - `cli.py`：doctor / login / rooms / balance / trend / probe / watch
-- `recon/`：wxapkg 解密解包、接口情报提取、抓包（mitmproxy 插件 + 零依赖兜底）、
-  系统代理开关、HAR 转 curl
 - `tests/`：36 个用例，7 份真实结构 fixture
-- `docs/00`–`docs/06`：交接、调研、方案、抓包手册、验收标准、端点结论、故障演练
+- `docs/00`–`docs/06`：交接、方案、验收标准、故障演练
 
 ### 关键结论
 
 - 网关 `https://dm.example-electric.com`，C 端前缀 `/api/applet/**`
 - 余额字段 `chargeTypeDetail.balance`，编码字段 `communicationCode`
-- C 端无密码登录（短信 + `wx.login` code），token 只能抓包获得且无法自动续期
+- C 端无密码登录（短信 + `wx.login` code），token 需自行获取且无法自动续期

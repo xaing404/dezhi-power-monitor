@@ -1,6 +1,6 @@
 # 复制为 config.yaml 后修改。凭证建议走环境变量（见 .env.example），不要提交到仓库。
 #
-# 端点来源：docs/05-端点结论.md（已通过 103 响应验证路径存在）
+# 端点、参数名与解析路径请按你所用平台的实际情况填写。
 # 注意：C 端与 B 端同一主机，前缀不同 —— /api/applet/** 与 /api/web/**
 gateway:
   # 占位主机：请替换为你所用平台的真实网关主机根（不带 /api），
@@ -13,7 +13,7 @@ gateway:
   user_agent: "dezhi-probe/1.0"
 
 auth:
-  # token  : 从小程序抓包获得的 token（C 端唯一可行方式）
+  # token  : 自行获取的 token（C 端唯一可行方式）
   # password: 仅 B 端账号可用；C 端登录是短信 + wx.login，无法离线复现
   mode: token
   header_name: "token"

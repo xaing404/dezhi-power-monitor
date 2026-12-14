@@ -4,7 +4,7 @@
 平台没有公开的 refresh 接口，因此策略是：
     1. 优先复用本地缓存的 token；
     2. 收到 103 时用账号密码重新登录换新 token，并重放原请求一次；
-    3. 密码模式不可用时，退回「手工粘贴 token」模式（从小程序抓包获得）。
+    3. 密码模式不可用时，退回「手工粘贴 token」模式（token 需自行获取）。
 """
 
 from __future__ import annotations
@@ -208,7 +208,7 @@ class Authenticator:
             raise ApiError(
                 "config",
                 "无可用 token：本地缓存为空或已被清除，且未配置账号密码。"
-                "C 端只能抓包获取，执行 python recon/pc_capture.py --save-token",
+                "请自行获取 token 后填入 .env 的 DEZHI_TOKEN 或 auth.token",
             )
         return self.login()
 

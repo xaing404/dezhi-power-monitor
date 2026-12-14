@@ -167,8 +167,8 @@ def test_stale_token_still_used_when_no_credentials(tmp_path):
     assert client.token == "STALE-TOKEN"
 
 
-def test_missing_token_points_to_capture(tmp_path):
-    """没有 token 也没有密码时，报错应指向抓包，而不是让人去配账号密码。"""
+def test_missing_token_points_to_token_config(tmp_path):
+    """没有 token 也没有密码时，报错应指向补充 token，而不是让人去配账号密码。"""
     import json as _json
     from dezhi.auth import Authenticator
     from dezhi.config import DEFAULTS
@@ -184,5 +184,5 @@ def test_missing_token_points_to_capture(tmp_path):
     with pytest.raises(ApiError) as exc:
         auth.ensure()
     message = str(exc.value)
-    assert "pc_capture.py" in message, "报错应给出抓包命令"
+    assert "DEZHI_TOKEN" in message, "报错应提示补充 token"
     assert "无法登录" not in message, "不应把主因说成账号密码登录失败"

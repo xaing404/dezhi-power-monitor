@@ -19,7 +19,7 @@
 | Docker | Docker Desktop 4.102.0 / Engine 29.10.1，linux/amd64（2026-12-08 实测） |
 | 数据 | SQLite `.state/readings.db`（readings / alerts / meta） |
 | 配置 | `config.yaml` + `.env` + 环境变量；后两者优先级更高 |
-| 敏感文件 | `config.yaml`、`.env`、`.state/`、`dist/`、`*.tar`、抓包产物、CA 私钥均已 gitignore |
+| 敏感文件 | `config.yaml`、`.env`、`.state/`、`dist/`、`*.tar` 均已 gitignore |
 | 仓库状态 | 已脱敏并公开；不要提交真实房间编码、token、邮箱或地址 |
 
 ---
@@ -33,7 +33,7 @@
 核心约束：
 
 - C 端小程序只有「短信验证码 + `wx.login()` code」，**没有密码登录**；
-  token 只能通过抓包获得，无法自动续期；
+  token 需要自行获取，无法自动续期；本仓库不包含任何抓取工具、教程或步骤；
 - 只查询本人账号有权限的房间，**不遍历 `roomCode`、不使用他人 token**；
 - 日请求次数与**告警类**邮件发送条数**均不受任何上限约束**（1.8.0 起；轮询下限由 `watch.min_interval_seconds` 控制，默认 0 = 不限制）；
 - 日报 / 周报是**定时任务**，按自然日 / ISO 周**各发一封**（1.8.1 修复 1.5.0 误删去重导致的重复发送；
@@ -85,8 +85,7 @@
 │   ├── config.py               默认配置与加载
 │   └── errors.py               异常体系
 ├── tests/                      回归测试与 fixtures
-├── docs/                       00–14 项目文档
-└── recon/                      小程序解包、抓包、代理辅助脚本
+└── docs/                       00–20 项目文档
 ```
 
 运行时会生成（均不入库）：
@@ -110,7 +109,6 @@ config.yaml            本机配置
 ```text
 requests>=2.31
 PyYAML>=6.0
-pycryptodome>=3.20     # 可选：解包工具
 pytest>=8.0
 ```
 
@@ -235,13 +233,8 @@ DEZHI_MAIL_FROM / DEZHI_MAIL_TO
 
 ### 4.4 token 获取
 
-C 端没有密码登录：
-
-```bash
-python recon/pc_capture.py --save-token
-```
-
-然后在电脑版微信打开小程序、首页下拉刷新一次。token 过期返回 `103`，需重新抓包；
+C 端没有密码登录，token 需要自行获取后填入 `.env` 的 `DEZHI_TOKEN`。
+本仓库不提供获取工具、教程或步骤。token 过期返回 `103`，需要重新获取；
 `doctor` 只显示年龄提示，不代表 token 已失效。
 
 ---
@@ -370,7 +363,7 @@ cli.py
 
 - `TokenStore`：Windows DPAPI；非 Windows 回退 0600 明文；
 - `Authenticator.bootstrap()`：配置/env token > 本地缓存；
-- `ensure()`：无 token 且无密码时抛出带抓包指引的 `ApiError`；
+- `ensure()`：无 token 且无密码时抛出提示补充 token 的 `ApiError`；
 - `login()`：仅 B 端账号密码；C 端不可用；
 - `refresh()`：失败返回 `None`，由客户端抛 `AuthError`。
 
@@ -688,7 +681,7 @@ docker build -f Dockerfile.web -t dezhi-electricity-web:1.8.3-dashboard .
 docker load -i .\dezhi-electricity-1.2.2.tar
 docker run -d --name dezhi-electricity --restart unless-stopped `
   -e TZ=Asia/Shanghai `
-  -e DEZHI_TOKEN="<抓包 token>" `
+  -e DEZHI_TOKEN="<你的 token>" `
   -e DEZHI_ROOM_CODE="<房间编码>" `
   -e DEZHI_ROOM_ID="<roomId>" `
   -e DEZHI_ROOM_TYPE=PROPERTY `
@@ -728,7 +721,7 @@ docker logs -f --tail 100 dezhi-electricity
 ## 13. 已知的坑与规避建议
 
 1. **token 不能自动续期**  
-   C 端没有密码登录。`AuthError [103]` 时只能重新抓包；`doctor` 的年龄提示不是失效判据。
+   C 端没有密码登录。`AuthError [103]` 时只能重新获取 token；`doctor` 的年龄提示不是失效判据。
 
 2. **`login` 不是 C 端登录**  
    `login` 走 B 端账号密码，C 端不可用；不要把它当作 token 失效的修复手段。
@@ -906,8 +899,7 @@ docker logs -f --tail 100 dezhi-electricity
 - 修改 SQLite 结构时，保持「建表 → 补列 → 建索引」顺序。
 - 新增告警类型时，保留 `kind` 独立去重语义，并补 `tests/test_alert.py` / `test_spike.py`。
 - 新增统计指标时，先写清单测口径，再改 CLI 展示。
-- 不要提交：`config.yaml`、`.env`、`.state/`、`dist/`、`*.tar`、`unpacked/`、`.recon/`、
-  `recon/certs/`、`recon_report.*`、`candidates.txt`、抓包/证书文件。
+- 不要提交：`config.yaml`、`.env`、`.state/`、`dist/`、`*.tar`。
 - 私有镜像 tar 只允许本地保存；严禁 `docker push`、上传 GitHub/Gitee/镜像仓库/公开网盘。
 - 请求频率与邮件条数无上限（1.8.0）；需要自我保护时用 `watch.min_interval_seconds`。
 - 不要改 `communicationCode` 的语义；不要把业务错误加入重试。
@@ -931,7 +923,7 @@ python cli.py doctor
 
 | 现象 | 原因 | 处理 |
 |---|---|---|
-| `AuthError [103]` | token 失效 | `watch` 已发提醒；重新抓包并更新 `DEZHI_TOKEN`；无法自动续期 |
+| `AuthError [103]` | token 失效 | `watch` 已发提醒；重新获取并更新 `DEZHI_TOKEN`；无法自动续期 |
 | `token 失效提醒未发送：...` | 邮件未就绪且无 webhook | 补 `.env` 或配置 `alert.webhook`；节流键见 §9.4 |
 | `TransportError` / `ConnectionError` | 网络/代理/网关抖动 | 恢复网络；连续 3 次失败会熔断 600s |
 | `CircuitOpenError` | 熔断中 | 等冷却或重启进程（熔断是内存态） |

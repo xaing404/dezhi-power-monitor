@@ -6,11 +6,5 @@ tzdata>=2024.1  # zoneinfo 时区库：Windows/容器无系统 IANA 库时必须
 # 邮件图表（可选）：缺失时邮件自动降级为纯文字，不影响余额预警
 matplotlib>=3.8
 
-# 可选：解包 PC 微信小程序包（recon/wxapkg_unpack.py）
-pycryptodome>=3.20
-
-# 可选：抓包（recon/capture_addon.py）
-# mitmproxy>=10.0
-
 # 开发/测试
 pytest>=8.0

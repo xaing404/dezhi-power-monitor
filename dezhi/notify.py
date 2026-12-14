@@ -633,7 +633,7 @@ def render_auth_failure(
     *,
     when: datetime | None = None,
 ) -> tuple[str, str, str]:
-    """Token 失效通知：登录态 103 时监控已无法查询，需要人工重新抓包。"""
+    """Token 失效通知：登录态 103 时监控已无法查询，需要人工更新 token。"""
     room = (cfg or {}).get("room", {}) or {}
     room_name = room.get("name") or "房间"
     code = room.get("code") or "-"
@@ -651,12 +651,11 @@ def render_auth_failure(
     ]
 
     steps = [
-        "电脑版微信打开小程序，首页下拉刷新一次，重新抓包",
+        "获取新的 token，更新 .env 的 DEZHI_TOKEN",
         "Docker 部署时用新 token 重建容器",
         "token 更新后监控自动恢复，无需修改其他配置",
     ]
     commands = ui.command_block([
-        "python recon/pc_capture.py --save-token",
         "docker rm -f dezhi-electricity",
         "docker run -d --name dezhi-electricity --restart unless-stopped \\",
         '  -e TZ=Asia/Shanghai -e DEZHI_TOKEN="<新 token>" \\',
@@ -691,12 +690,11 @@ def render_auth_failure(
             stamp=stamp, code=code, device=device,
             extra=("完整技术细节请查看本地运行日志。",),
         )),
-        preheader="余额监控已暂停，需要重新抓包更新 Token",
+        preheader="余额监控已暂停，需要更新 Token",
         document=False,
     )
     text_steps = [
-        "电脑版微信打开小程序，首页下拉刷新一次，重新抓包：\n"
-        "   python recon/pc_capture.py --save-token",
+        "获取新的 token，更新 .env 的 DEZHI_TOKEN",
         "Docker 部署时用新 token 重建容器：\n"
         "   docker rm -f dezhi-electricity\n"
         "   docker run -d --name dezhi-electricity --restart unless-stopped \\\n"

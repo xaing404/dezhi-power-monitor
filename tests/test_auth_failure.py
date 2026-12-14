@@ -55,7 +55,7 @@ def test_render_auth_failure_has_actionable_fields():
     subject, body, html = render_auth_failure(auth_error(), make_cfg(), when=at())
     assert "Token" in subject and "监控暂停" in subject
     for token in ("TEST000000001", "[103] 请先登录", "2026-12-07 12:00:00",
-                  "pc_capture.py", "DEZHI_TOKEN"):
+                  "DEZHI_TOKEN"):
         assert token in body, f"邮件正文缺少 {token}"
     assert "余额告警、日报、周报都不会触发" in body
     assert "Token" in html

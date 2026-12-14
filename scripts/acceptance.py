@@ -154,23 +154,24 @@ def live_service():
 
 
 # ------------------------------------------------------------------ P0 端点锁定
-@check("P0-1", "解包情报报告存在且含 baseURL / 余额候选")
+@check("P0-1", "配置中已填写网关主机与余额端点")
 def p0_1() -> str:
-    report = ROOT / "recon_report.md"
-    assert report.exists(), "缺少 recon_report.md（可用 recon/extract_api.py 重新生成）"
-    text = report.read_text(encoding="utf-8", errors="ignore")
-    assert "baseURL" in text or "baseUrl" in text, "报告里没有 baseURL 段"
-    assert "余额候选" in text, "报告里没有余额候选段"
-    return f"{report.name} {len(text)} 字符"
+    cfg = load_config()
+    base_url = str((cfg.get("gateway") or {}).get("base_url") or "").strip()
+    assert base_url, "gateway.base_url 为空"
+    assert "example-electric.com" not in base_url, "gateway.base_url 仍是占位主机"
+    return f"base_url={base_url}"
 
 
-@check("P0-2", "候选端点清单存在（probe 输入）")
+@check("P0-2", "余额端点与解析路径已配置")
 def p0_2() -> str:
-    path = ROOT / "candidates.txt"
-    assert path.exists(), "缺少 candidates.txt"
-    lines = [x for x in path.read_text(encoding="utf-8").splitlines() if x.strip()]
-    assert lines, "candidates.txt 为空"
-    return f"{len(lines)} 条候选"
+    cfg = load_config()
+    endpoints = cfg.get("endpoints") or {}
+    balance = str(endpoints.get("balance") or "").strip()
+    assert balance, "endpoints.balance 为空"
+    paths = [p for p in (cfg.get("parse") or {}).get("amount_paths", []) if str(p).strip()]
+    assert paths, "parse.amount_paths 为空"
+    return f"balance={balance}，解析路径 {len(paths)} 条"
 
 
 @check("P0-3", "真实查询返回金额且端点与配置一致", online=True)
@@ -358,7 +359,7 @@ def p3_5() -> str:
 def p3_6() -> str:
     path = ROOT / ".state" / "token.json"
     if not path.exists():
-        raise Skip("无 .state/token.json（未抓包）")
+        raise Skip("无 .state/token.json（未配置 token）")
     raw = path.read_text(encoding="utf-8")
     data = json.loads(raw)
     assert data.get("enc") == "dpapi", f"未加密：enc={data.get('enc')}"
@@ -743,9 +744,8 @@ def run(online: bool, verbose: bool, strict: bool = False) -> int:
     print()
 
     for item in CHECKS:
-        material = {"P0-1": "recon_report.md", "P0-2": "candidates.txt"}.get(item.item)
-        if material and not strict and not (ROOT / material).is_file():
-            results.append(Result(item.item, item.title, "SKIP", f"未提供私有资料 {material}"))
+        if item.item in {"P0-1", "P0-2"} and not strict:
+            results.append(Result(item.item, item.title, "SKIP", "公开离线模式不读取本机配置"))
             continue
         if item.item in {"P3-6", "AC-3"} and not (online or strict):
             results.append(Result(item.item, item.title, "SKIP", "公开离线模式不读取本机凭证"))

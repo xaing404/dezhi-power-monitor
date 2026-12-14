@@ -371,7 +371,7 @@ def notify_auth_failure(
         channels = " + ".join(
             name for name, ok in ((email_label, email_sent), ("webhook", webhook)) if ok
         )
-        return f"已发送 Token 失效提醒（{channels}），请重新抓包后更新 token"
+        return f"已发送 Token 失效提醒（{channels}），请更新 token"
     return f"Token 失效提醒未发送：{why}"
 
 
@@ -460,7 +460,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         age = _token_age_hours(cached)
         if age is not None:
             ttl = float(cfg["auth"].get("token_ttl_hours", 12))
-            hint = "已超过本地 TTL，建议重新抓包" if age >= ttl else "正常"
+            hint = "已超过本地 TTL，建议更新 token" if age >= ttl else "正常"
             print(f"age          : {age:.1f}h（本地 TTL {ttl:.0f}h，{hint}）")
     else:
         print("(无缓存)")
@@ -1248,8 +1248,7 @@ def main(argv: list[str] | None = None) -> int:
         return int(args.func(args) or 0)
     except AuthError as exc:
         logging.error(
-            "%s；token 已失效，请重新抓包（python recon/pc_capture.py --save-token）"
-            "后更新 DEZHI_TOKEN",
+            "%s；token 已失效，请获取新 token 后更新 DEZHI_TOKEN",
             exc,
         )
         return 1

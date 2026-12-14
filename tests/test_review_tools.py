@@ -53,7 +53,8 @@ def test_public_and_strict_material_checks(tmp_path, monkeypatch, capsys):
     assert acceptance.run(False, False) == 0
     assert "SKIP 2" in capsys.readouterr().out
     assert acceptance.run(False, False, strict=True) == 1
-    assert "FAIL 2" in capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert "FAIL" in out and "P0-1" in out
 
 
 def test_backtest_missing_file_is_not_created(tmp_path, monkeypatch, review_cfg):
