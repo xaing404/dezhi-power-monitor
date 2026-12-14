@@ -159,6 +159,7 @@ DEFAULTS: dict[str, Any] = {
             "height": 2.2,
             "dpi": 110,
         },
+        "morning_summary": {"enabled": True, "at": "09:30"},
         "daily_summary": {
             "enabled": True,
             "at": "22:00",

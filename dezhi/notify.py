@@ -987,6 +987,50 @@ def _daily_avg_card(report: dict[str, Any], key: str) -> tuple[str, str]:
     return f"{amount} 元/天", (f"{kwh} kWh/天 · 按覆盖天数折算" if kwh else "按覆盖天数折算")
 
 
+def render_morning_summary(report: dict[str, Any]) -> tuple[str, str, str]:
+    """晨报以夜间估算用量为主，正文与纯文本共享相同指标。"""
+    title = "夜间用电晨报"
+    name = (report.get("room") or {}).get("name") or "房间"
+    start, end = (_stamp_text(report[key])[5:] for key in ("start", "end"))
+    stamp = _stamp_text(report["at"])
+    usage = report["usage"]
+    price = report["unit_price"]
+    valid = usage["sufficient"]
+    energy = (usage["kwh_text"] or "电价缺失") if valid else "数据不足"
+    unit = "kWh" if valid and price else ""
+    cost = usage["spend_text"] + " 元" if valid else "数据不足"
+    period = f"{start} 至 {end}"
+    headline = [("夜间用电", f"{energy} {unit}".strip()), ("夜间电费", cost)]
+
+    def amount(data):
+        return _usage_text(data) if data["sufficient"] else "数据不足"
+
+    delta = _summary_delta(report["delta_prev_text"], report["delta_prev_pct"])[0]
+    comparison = [("前一晚同期", amount(report["prev_usage"])), ("电费变化", delta)]
+    segments = [(label, amount(data)) for label, data in report["segments"]]
+    details = [
+        ("有效覆盖", f"{usage['coverage_seconds'] / 3600:.2f} / {usage['window_hours']:.2f} 小时"),
+        ("电价", f"{price} 元/kWh" if price else "电价缺失"),
+        ("当前余额", report["balance_text"] + " 元" if report["balance_text"] else "未知"),
+        ("余额更新", stamp),
+    ]
+    note = ("按相邻余额下降估算电费，按当前电价折算用电量。充值和断档区间不计，"
+            "覆盖不足 75% 的时段不显示用量。分段独立取整，合计可能略有差异。")
+    rows = [("房间", name), ("时段", period), *headline, *comparison, *segments, *details]
+    blocks = [
+        ui.brand_header(title=title, status="brand", meta=[name], stamp=period),
+        ui.hero(label=headline[0][0], value=energy, unit=unit,
+                secondary=(headline[1][0], cost, "有效时段合计")),
+        ui.row(ui.section("同期对比", ui.metric_rows(comparison))),
+        ui.row(ui.section("分时用电", ui.detail_table(segments))),
+        ui.row(ui.section("余额与采样", ui.detail_table(details))),
+        ui.row(ui.spacer(18)),
+    ]
+    html = ui.build_email(title=title, header="", blocks=blocks, footer_html=ui.footer([note]),
+                          preheader=f"{period} · {headline[0][1]} · {cost}")
+    return _subject(name, title, end[:5]), _rows_text(rows) + "\n\n" + note, html
+
+
 def render_daily_summary(
     report: dict[str, Any],
     *,

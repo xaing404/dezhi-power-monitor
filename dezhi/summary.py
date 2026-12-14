@@ -454,6 +454,54 @@ def runtime_forecast(
     return RuntimeForecast(balance, primary, False, average, None, None, None, reason)
 
 
+def _morning_target(cfg) -> dtime | None:
+    target = _parse_at(_section(cfg, "morning_summary").get("at"), default="09:30")
+    if target and dtime(6) < target < dtime(12):
+        return target
+    log.warning("晨报时间须晚于 06:00 且早于 12:00")
+    return None
+
+
+def build_morning_summary(store, reading, *, unit_price=None, now=None, cfg=None):
+    """按最近已结束的夜间窗口统计，迟发时仍按计划时刻截断。"""
+    moment = business_time(cfg, now or reading.fetched_at)
+    target = _morning_target(cfg)
+    if target is None:
+        raise ValueError("晨报时间无效")
+    end = datetime.combine(moment.date(), target, moment.tzinfo)
+    day = timedelta(days=1)
+    if moment < end:
+        end -= day
+    start = (end - day).replace(hour=22, minute=0)
+    room = reading.room
+    code = room.room_code if room else ""
+    price = unit_price if unit_price is not None else reading.unit_price
+    if price is not None and (not price.is_finite() or price <= 0):
+        price = None
+
+    def interval(left, right):
+        return window(store, code, left, right, through=moment,
+                      max_gap_minutes=runtime_max_gap_minutes(cfg))
+
+    current = interval(start, end)
+    previous = interval(start - day, end - day)
+    delta = _delta(current.spend, previous.spend) if current.sufficient and previous.sufficient else None
+    edges = [start, end.replace(hour=0, minute=0), end.replace(hour=6, minute=0), end]
+    return {
+        "kind": "morning", "at": moment.isoformat(timespec="seconds"),
+        "start": start.isoformat(), "end": end.isoformat(),
+        "room": room.as_dict() if room else None,
+        "balance_text": _fmt2(currency_amount(reading.amount, reading.unit, reading.status)),
+        "unit_price": str(price) if price else None,
+        "usage": current.as_dict(price), "prev_usage": previous.as_dict(price),
+        "delta_prev_text": _signed2(delta), "delta_prev_pct": _delta_pct(delta, previous.spend),
+        "segments": [
+            (f"{left:%H:%M}–{right:%H:%M}", interval(left, right).as_dict(price))
+            for left, right in zip(edges, edges[1:])
+        ],
+    }
+
+
 def build_daily_summary(
     store: ReadingStore,
     reading: BalanceReading,
@@ -711,6 +759,8 @@ def build_summary(
     now: datetime | None = None,
     cfg: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
+    if kind == "morning":
+        return build_morning_summary(store, reading, unit_price=unit_price, now=now, cfg=cfg)
     if kind == "daily":
         return build_daily_summary(store, reading, unit_price=unit_price, now=now, cfg=cfg)
     if kind == "weekly":
@@ -784,6 +834,11 @@ def due_summaries(
     store: ReadingStore,
 ) -> list[str]:
     due: list[str] = []
+    now = business_time(cfg, now)
+    if _section(cfg, "morning_summary").get("enabled"):
+        target = _morning_target(cfg)
+        if target and target <= now.time() < dtime(12) and _summary_unclaimed("morning", store, now):
+            due.append("morning")
     if daily_due(cfg, now, store):
         due.append("daily")
     if weekly_due(cfg, now, store):
@@ -793,6 +848,8 @@ def due_summaries(
 
 def _dedup_value(kind: str, now: datetime) -> tuple[str, str]:
     """返回旧版去重键及其周期值。日报按自然日，周报按 ISO 周。"""
+    if kind == "morning":
+        return "morning_summary_date", now.strftime("%Y-%m-%d")
     if kind == "daily":
         return DAILY_KEY, now.strftime("%Y-%m-%d")
     if kind == "weekly":
@@ -844,6 +901,11 @@ def next_summary_wake(cfg: dict[str, Any], now: datetime) -> datetime | None:
     """下一个严格晚于 now 的汇总时刻；用于把下一次轮询提前到点。"""
     now = business_time(cfg, now)
     candidates: list[datetime] = []
+
+    if _section(cfg, "morning_summary").get("enabled"):
+        target = _morning_target(cfg)
+        if target:
+            candidates.append(_next_daily(now, target))
 
     daily = _section(cfg, "daily_summary")
     if daily.get("enabled"):

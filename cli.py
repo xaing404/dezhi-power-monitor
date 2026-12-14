@@ -42,6 +42,7 @@ from dezhi.notify import (
     render_alert,
     render_auth_failure,
     render_daily_summary,
+    render_morning_summary,
     render_level_alert,
     render_repeat,
     render_self_test,
@@ -496,6 +497,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
           f"低于断电线 {watch_cfg.get('blackout_interval_minutes', 10)} 分钟，"
           f"频率下限 {'无限制' if _floor <= 0 else str(_floor) + ' 秒'}")
     stats_cfg = cfg.get("stats", {}) or {}
+    morning = stats_cfg.get("morning_summary", {}) or {}
     daily = stats_cfg.get("daily_summary", {}) or {}
     weekly = stats_cfg.get("weekly_summary", {}) or {}
     weekdays = "一二三四五六日"
@@ -507,6 +509,8 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     print(f"业务时区      : {stats_cfg.get('timezone', 'Asia/Shanghai')}，下次汇总 {summary_mod.next_summary_wake(cfg, datetime.now().astimezone())}")
     if spike.get("enabled") and float(watch_cfg.get("interval_minutes", 30)) < float(spike.get("min_gap_minutes", 20)):
         print("高耗提示      : 计划采样间隔短于高耗判定最小间隔，相邻读数可能无法判定")
+    print(f"morning      : {'on' if morning.get('enabled') else 'off'} "
+          f"{morning.get('at') or '-'}（前夜 22:00 起，午前补发）")
     print(f"daily        : {'on' if daily.get('enabled') else 'off'} "
           f"{daily.get('at') or '-'}（按自然日去重）")
     print(f"weekly       : {'on' if weekly.get('enabled') else 'off'} "
@@ -770,7 +774,10 @@ def cmd_summary(args: argparse.Namespace) -> int:
         print(dump(report))
         return 0
 
-    if args.kind == "daily":
+    if args.kind == "morning":
+        balance_chart, charts, chart_error = None, [], None
+        subject, body, html = render_morning_summary(report)
+    elif args.kind == "daily":
         balance_chart = _mail_balance_chart(cfg, svc.store, last_reading)
         charts, chart_error = _summary_charts(cfg, svc.store, last_reading)
         subject, body, html = render_daily_summary(report, charts=charts, balance_chart=balance_chart)
@@ -794,7 +801,7 @@ def cmd_summary(args: argparse.Namespace) -> int:
         print(f"图表        : {chart_count} 张")
     if chart_error:
         print(f"详细图表未生成 : {chart_error}")
-    elif not chart_count:
+    elif not chart_count and args.kind != "morning":
         print("图表        : 历史数据不足，邮件不含趋势图")
     try:
         _submit_manual(notifier, subject, body, html, images=[c.as_tuple() for c in charts])
@@ -931,7 +938,10 @@ def _maybe_summaries(svc: DezhiService, cfg: dict[str, Any], reading) -> None:
             report = summary_mod.build_summary(
                 kind, svc.store, reading, unit_price=reading.unit_price, now=now, cfg=cfg,
             )
-            if kind == "daily":
+            if kind == "morning":
+                charts = []
+                subject, body, html = render_morning_summary(report)
+            elif kind == "daily":
                 balance_chart = _mail_balance_chart(cfg, svc.store, reading)
                 charts, _chart_error = _summary_charts(cfg, svc.store, reading)
                 subject, body, html = render_daily_summary(report, charts=charts, balance_chart=balance_chart)
@@ -1187,8 +1197,8 @@ def build_parser() -> argparse.ArgumentParser:
                                        levels_mod.KIND_RECOVERED, *(s.kind for s in levels_mod.LEVEL_SPECS)])
     sp.set_defaults(func=cmd_alerts)
 
-    sp = sub.add_parser("summary", help="生成或发送日报 / 周报")
-    sp.add_argument("kind", choices=["daily", "weekly"])
+    sp = sub.add_parser("summary", help="生成或发送晨报 / 日报 / 周报")
+    sp.add_argument("kind", choices=["morning", "daily", "weekly"])
     output = sp.add_mutually_exclusive_group()
     output.add_argument("--json", action="store_true", help="输出原始 JSON")
     output.add_argument("--send", action="store_true", help="实际发送邮件")

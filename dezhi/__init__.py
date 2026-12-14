@@ -49,7 +49,7 @@ from .summary import (
     format_runtime,
 )
 
-__version__ = "1.9.0"
+__version__ = "1.10.0"
 
 __all__ = [
     "DezhiService",

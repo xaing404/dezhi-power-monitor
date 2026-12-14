@@ -181,10 +181,10 @@ def main() -> int:
     ap = argparse.ArgumentParser(description="升级后自检：数据完整性 + 服务可用性")
     ap.add_argument("--container", default="dezhi-electricity")
     ap.add_argument("--expect-image", default=os.environ.get("DEZHI_IMAGE") or
-                    "dezhi-electricity:1.9.0-weekly-private")
+                    "dezhi-electricity:1.10.0-morning-private")
     ap.add_argument("--expect-volume", default="dezhi-state")
     ap.add_argument("--expect-id", default="", help="可选，核对实际镜像 sha256 ID")
-    ap.add_argument("--expect-version", default="1.9.0",
+    ap.add_argument("--expect-version", default="1.10.0",
                     help="镜像内 dezhi.__version__ 期望值；传空串可跳过断言")
     ap.add_argument("--baseline", default="", help="升级前导出的 pre-state.json")
     ap.add_argument("--max-age-hours", type=float, default=3.0,

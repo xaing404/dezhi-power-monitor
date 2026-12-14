@@ -144,6 +144,9 @@ stats:
     width: 5.5             # 英寸；110dpi 下约 605px，与邮件正文 552px 接近
     height: 2.2
     dpi: 110
+  morning_summary:
+    enabled: true
+    at: "09:30"   # 前夜 22:00 至发报时刻，支持 06:01–11:59，午前可补发
   daily_summary:
     enabled: true          # 每日汇总邮件
     at: "22:00"            # 每天 22:00 发送最近 24 小时汇总

@@ -46,7 +46,7 @@
 | 一页报表 | `report`：余额、今日花费、最近一小时、日均、可用天数、趋势 |
 | 报表 JSON | `report --json`，便于二次处理 |
 | 余额趋势 | `trend`：日均消耗、可用天数、样本数、`daily_burn_text` |
-| 日报 / 周报 | `summary daily|weekly`，本地读数统计，可 `--json` 或 `--send` |
+| 晨报 / 日报 / 周报 | `summary morning\|daily\|weekly`，本地读数统计，可 `--json` 或 `--send` |
 
 ### 2.2 告警与通知
 
@@ -354,7 +354,11 @@ python cli.py watch
 - `103` 每次可提醒。其他采集错误连续两轮时尝试通知，恢复后再通知一次。外部可调用 `python cli.py health`，仅读本地库，失败或超过两个采集周期未更新时返回非零。
 - 按 `Ctrl+C` 停止。
 
-### 7.7 日报与周报
+### 7.7 晨报、日报与周报
+
+每天北京时间 **09:30** 发送夜间用电晨报，统计前一天 22:00 至当天 09:30。按午夜和 06:00 拆分，展示电费、按当前电价折算的用电量、前一晚同期对比、有效覆盖和最新余额。充值、无效读数和长断档不计入覆盖。每个窗口至少覆盖 75% 才显示金额，两晚都达标才比较。未覆盖部分不会外推。
+
+`stats.morning_summary.enabled` 默认开启，`at` 默认 `"09:30"`，可设在 06:00 之后、12:00 之前。采集进程到点提前唤醒，延迟时在当天中午前补发，仍按计划时刻截断。晨报独立按自然日去重。运行 `python cli.py summary morning` 预览最近已结束的夜间窗口，可加 `--json`。
 
 ```bash
 python cli.py summary daily --json        # 只看数据，不发邮件
@@ -402,7 +406,7 @@ docker compose logs --tail 50
 python scripts/verify-upgrade.py
 ```
 
-两种采集镜像均默认运行 `watch --interval 1800`，时区为 `Asia/Shanghai`。`docker-compose.yaml` 与自检共用进程环境变量 `DEZHI_IMAGE`。私有部署省略该变量时使用 `dezhi-electricity:1.9.0-weekly-private`。升级可传 `--expect-id` 和 `--baseline` 核对镜像摘要与历史数据。Windows DPAPI 密文无法在 Linux 容器内解密。
+两种采集镜像均默认运行 `watch --interval 1800`，时区为 `Asia/Shanghai`。`docker-compose.yaml` 与自检共用进程环境变量 `DEZHI_IMAGE`。私有部署省略该变量时使用 `dezhi-electricity:1.10.0-morning-private`。升级可传 `--expect-id` 和 `--baseline` 核对镜像摘要与历史数据。Windows DPAPI 密文无法在 Linux 容器内解密。
 
 ### 本机与可信内网 Web 看板
 
@@ -474,8 +478,8 @@ docker run -d --name dezhi-electricity --restart unless-stopped `
 .\scripts\build-private-image.ps1
 ```
 
-默认生成 `dist/dezhi-electricity-1.9.0-weekly-private.tar` 和 `.sha256`。
-采集服务和看板的默认标签分别为 `dezhi-electricity:1.9.0-weekly-private` 与 `dezhi-electricity-web:1.8.3-dashboard-hover`，可分别用 `DEZHI_IMAGE` 和 `DEZHI_WEB_IMAGE` 切换。
+默认生成 `dist/dezhi-electricity-1.10.0-morning-private.tar` 和 `.sha256`。
+采集服务和看板的默认标签分别为 `dezhi-electricity:1.10.0-morning-private` 与 `dezhi-electricity-web:1.8.3-dashboard-hover`，可分别用 `DEZHI_IMAGE` 和 `DEZHI_WEB_IMAGE` 切换。
 两者复用 `dezhi-state`，看板以只读方式挂载。
 目标机升级时复用原命名卷 `dezhi-state`，按「停容器 → 备份 → `docker load` →
 删旧容器 → 同卷启动新容器」执行，完整命令见
