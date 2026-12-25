@@ -706,11 +706,13 @@ def p7_3() -> str:
 @check("P7-4", "动态轮询配置与汇总唤醒时刻")
 def p7_4() -> str:
     from datetime import datetime, timedelta, timezone
+    from cli import _sleep_seconds
 
     data = yaml.safe_load((ROOT / "config.example.yaml").read_text(encoding="utf-8")) or {}
     watch = data.get("watch") or {}
-    assert int(watch.get("interval_minutes", 0)) == 30, watch
-    assert int(watch.get("low_interval_minutes", 0)) == 30, watch
+    assert int(watch.get("interval_minutes", 0)) == 60, watch
+    assert all(int(watch.get(k, 0)) == 60 for k in
+               ("low_interval_minutes", "urgent_interval_minutes", "blackout_interval_minutes")), watch
     # 1.8.0：频率下限默认 0 = 无限制，日请求次数不受任何上限约束
     assert int(watch.get("min_interval_seconds", -1)) == 0, watch
 
@@ -725,7 +727,12 @@ def p7_4() -> str:
     wake = next_summary_wake(cfg, sunday)
     expected = datetime(2026, 12, 13, 22, 0, tzinfo=local)
     assert wake == expected, wake
-    return "正常 30 分钟 / 低余额 30 分钟 / 频率下限无限制；周日 21:00 的下一次唤醒为 22:00"
+    assert _sleep_seconds(data, sunday, 0, 3600, 0) == 2700
+    assert _sleep_seconds(data, sunday.replace(minute=45), 0, 3600, 0) == 900
+    assert _sleep_seconds(data, expected, 0, 3600, 0) == 2700
+    assert _sleep_seconds(data, expected.replace(minute=45), 0, 3600, 0, recheck=True) == 300
+    assert _sleep_seconds(data, expected.replace(minute=50), 0, 3600, 0, recheck=True) == 3300
+    return "全档每小时 :45、持平 :50 复查一次，周日 22:00 唤醒后仍在 :45 采集"
 
 
 # ------------------------------------------------------------------- reporting

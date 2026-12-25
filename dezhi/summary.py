@@ -16,17 +16,20 @@
 from __future__ import annotations
 
 import logging
-from dataclasses import dataclass
-from datetime import date, datetime, time as dtime, timedelta
+from dataclasses import dataclass, replace
+from datetime import date, datetime, time as dtime, timedelta, timezone
 from decimal import Decimal, ROUND_HALF_UP
 from typing import Any
 
 from .models import BalanceReading, cents, currency_amount, money_text, row_amount
 from zoneinfo import ZoneInfo
 from .runtime import settings as runtime_settings
-from .runtime import estimate_time_to_empty, shadow_compare
+from .runtime import RuntimeEstimate, estimate_time_to_empty, shadow_compare
 from .store import ReadingStore, parse_ts
-from .consumption import consumption_intervals
+from .consumption import MeterHour, balance_anchor, consumption_intervals, hourly_meter, meter_hour, settled_hours
+from .calibration import adjustment, decimal_cost
+from .forecast import curve_minutes, weekly_rates
+from .levels import load_level_config
 from .weekly import weekly_review
 
 log = logging.getLogger("dezhi.summary")
@@ -35,6 +38,7 @@ DAILY_KEY = "daily_summary_date"
 WEEKLY_KEY = "weekly_summary_week"
 MIN_COVERAGE_RATIO = 0.75
 RUNTIME_MAX_GAP_MINUTES = 180.0
+MAIL_HORIZON_MINUTES = 30 * 24 * 60  # 与余额看板相同：超过 30 天不显示具体时点。
 RATE_HOLD = timedelta(hours=3)
 # 原本两次 30 分钟轮询可积累一小时证据。加密采样时保留这个时长门槛。
 RATE_RECOVERY_COVERAGE = timedelta(hours=1)
@@ -60,6 +64,8 @@ class WindowUsage:
     invalid_samples: int = 0
     visible_drop: Decimal | None = None
     suspect_intervals: int = 0
+    gap_seconds: int = 0
+    cycles: tuple[MeterHour, ...] = ()
 
     def kwh(self, unit_price: Decimal | None) -> Decimal | None:
         if self.spend is None or unit_price is None or unit_price <= 0:
@@ -77,6 +83,8 @@ class WindowUsage:
             "invalid_samples": self.invalid_samples,
             "visible_drop": _fmt2(self.visible_drop),
             "coverage_seconds": self.coverage_seconds,
+            "sampled_seconds": self.coverage_seconds - self.gap_seconds,
+            "gap_seconds": self.gap_seconds,
             "unknown_seconds": max(0, round(self.window_hours * 3600) - self.coverage_seconds),
             "coverage_hours": round(self.coverage_hours, 1),
             "window_hours": self.window_hours,
@@ -124,6 +132,7 @@ def window(
     min_span_hours: float | None = None,
     max_gap_minutes: float | None = None,
     through: datetime | None = None,
+    include_gaps: bool = False,
 ) -> WindowUsage:
     """读取一个窗口并判定数据是否充分。
 
@@ -141,7 +150,8 @@ def window(
         required = min(required, max(float(min_span_hours), 0.0))
     if not room_code:
         return WindowUsage(None, 0, 0.0, hours, False, required_hours=required)
-    raw = store.window_usage(room_code, start, end, max_gap_minutes=max_gap_minutes, through=through)
+    raw = store.window_usage(room_code, start, end, max_gap_minutes=max_gap_minutes,
+                             through=through, include_gaps=include_gaps)
     spend = raw.get("spend")
     coverage_seconds = raw["coverage_seconds"]
     coverage = coverage_seconds / 3600.0
@@ -167,6 +177,7 @@ def window(
         required_hours=required,
         prev_gap_minutes=prev_gap,
         coverage_seconds=coverage_seconds,
+        gap_seconds=raw.get("gap_seconds", 0),
         last_row=raw.get("last_row"),
         invalid_samples=raw.get("invalid_samples", 0),
         visible_drop=raw.get("visible_drop"),
@@ -200,10 +211,26 @@ def runtime_window(
     """按可用于预测的采样时长检查滚动窗口。"""
     if days <= 0:
         raise ValueError("days 必须为正数")
-    return window(
-        store, room_code, now - timedelta(days=days), now,
-        max_gap_minutes=runtime_max_gap_minutes(cfg),
-    )
+    return _forecast_window(store, room_code, now, days * 24, cfg=cfg)
+
+
+def _forecast_window(store, code, end, hours, *, cfg, through=None):
+    """保留原始读数的新鲜度和异常标记，小时表只用相邻周期估费。"""
+    span = timedelta(hours=hours)
+    limit = runtime_max_gap_minutes(cfg)
+    usage = window(store, code, end - span, end, through=through, max_gap_minutes=limit)
+    if not code or not hourly_meter(cfg):
+        return usage
+    edge = meter_hour(end)
+    # 取足左端所属周期。历史子窗口可看该周期的补读，但绝不看下个周期的扣费。
+    cutoff = min(through or end, edge + timedelta(hours=1) - timedelta(seconds=1))
+    # 多读一周期判断窗口左端是否漏补查，不能把前一周期的用量算入窗口。
+    rows = store.readings_between(code, edge - span - timedelta(hours=1), cutoff)
+    cycles = tuple(c for c in settled_hours(rows, timedelta(minutes=limit)) if c.start >= edge - span)
+    count = len(cycles)
+    return replace(usage, cycles=cycles, spend=sum(c.spend for c in cycles) if count else None,
+                   coverage_seconds=count * 3600, coverage_hours=float(count),
+                   sufficient=usage.samples >= 2 and count >= hours * MIN_COVERAGE_RATIO)
 
 
 def sample_interval_minutes(
@@ -321,60 +348,159 @@ class RuntimeForecast:
     source_at: datetime | None
     source_seconds: int | None
     reason: str
+    elapsed_seconds: int | None = None
+    profile_minutes: Decimal | None = None
+    recharge_minutes: Decimal | None = None
+    sampled_at: datetime | None = None
+    evaluated_at: datetime | None = None
+    base_minutes: Decimal | None = None
+    expected_cost: Decimal | None = None
+    factor: Decimal = Decimal(1)
+    samples: int = 0
+    anchor_sample: datetime | None = None
+    gap: timedelta = timedelta(minutes=RUNTIME_MAX_GAP_MINUTES)
+
+    def expired(self, sampled_at: datetime, now: datetime) -> bool:
+        """预测时段已过与余额实际为零属于两种状态。"""
+        if self.elapsed_seconds is None or self.raw_minutes is None or self.balance <= 0:
+            return False
+        return self.raw_minutes * 60 <= Decimal(str((now - sampled_at).total_seconds()))
+
+    @property
+    def past_estimate(self):
+        return bool(self.sampled_at and self.evaluated_at and self.expired(self.sampled_at, self.evaluated_at))
+
+    def recharge_hint(self, sampled_at, *, now=None, cfg=None):
+        if self.recharge_minutes is None:
+            return None
+        sample = business_time(cfg, sampled_at)
+        current = business_time(cfg, now or sampled_at)
+        if current < sample:
+            return None
+        end = sample + timedelta(minutes=float(self.recharge_minutes))
+        deadline = (end + timedelta(seconds=30)).replace(second=0, microsecond=0)
+        if end <= current or deadline <= current:
+            return "建议尽快充值"
+        fmt = "%Y-%m-%d %H:%M" if deadline.year != current.year else "%m-%d %H:%M"
+        return f"建议 {deadline.strftime(fmt)} 前充值"
 
     @property
     def time_left(self):
+        if self.past_estimate:
+            return None, None
+        if self.elapsed_seconds is not None and self.raw_minutes is not None:
+            minutes = self.raw_minutes
+            return float(round(minutes / 1440, 1)), float(round(minutes / 60, 1))
         return estimate_runtime(self.balance, self.average)
 
     @property
     def raw_minutes(self):
         if self.average is None or self.average <= 0 or self.balance is None:
             return None
-        return self.balance * 1440 / self.average
+        # 同一扣费周期内余额未变，重复采样不能把预计耗尽时刻往后推。
+        minutes = self.profile_minutes if self.profile_minutes is not None else self.balance * 1440 / self.average
+        return max(Decimal(0), minutes - Decimal(self.elapsed_seconds or 0) / 60)
+
+    def mail_until(
+        self, sampled_at: datetime, *, now: datetime | None = None, cfg=None,
+        estimate: RuntimeEstimate | None = None,
+    ) -> str | None:
+        """按本次余额采样时刻外推。source_at 是费率来源，充值后可能早于本次读数。"""
+        if (self.stale or self.usage.suspect_intervals or self.balance is None
+                or not self.balance.is_finite() or self.balance <= 0):
+            return None
+        if estimate is not None:
+            # 仅用于确实采用了优化模型的邮件；截断结果是下限而不是耗尽时点。
+            if (estimate.truncated or estimate.confidence not in {"medium", "high"}
+                    or estimate.hours_p50 is None):
+                return None
+            minutes = Decimal(str(estimate.hours_p50)) * 60
+        else:
+            if self.average is None or not self.average.is_finite():
+                return None
+            minutes = self.raw_minutes
+        if minutes is None or not minutes.is_finite() or not 0 < minutes <= MAIL_HORIZON_MINUTES:
+            return None
+
+        sample = business_time(cfg, sampled_at)
+        sent = business_time(cfg, now or sampled_at).astimezone(timezone.utc)
+        start = sample.astimezone(timezone.utc)
+        if start > sent:
+            return None
+        # 用未舍入时长，按绝对时间相加，最后才将时点四舍五入到分钟。
+        try:
+            end = start + timedelta(minutes=float(minutes))
+            rounded = (end + timedelta(seconds=30)).replace(second=0, microsecond=0)
+            if end <= sent or rounded <= sent:
+                return None
+            local = rounded.astimezone(sample.tzinfo)
+        except OverflowError:
+            return None
+        return local.strftime("%Y-%m-%d %H:%M" if local.year != sample.year else "%m-%d %H:%M")
 
     @property
     def note(self):
         if self.reason == "BALANCE_RISE":
             basis = "24 小时" if self.window_days == 1 else f"{self.window_days} 天"
-            return f"沿用余额上升前的 {basis} 耗费速率"
+            method = "分时耗费速率" if self.profile_minutes is not None else "耗费速率"
+            return f"沿用余额上升前的 {basis} {method}"
         if self.reason == "LOAD_CHANGE":
             return "近期耗费升高，按近期 24 小时估算"
         if self.reason == "SHORT_WINDOW":
             return "七天覆盖不足，按近 24 小时估算"
         if self.usage.suspect_intervals:
             return "已排除可疑余额跳变，预测可信度降低"
+        if self.profile_minutes is not None:
+            return "按近 7 天分时耗费与上周同时段估算"
+        if self.elapsed_seconds is not None:
+            return "按小时扣费估算，已扣除本周期经过的时间"
         return ""
 
     def as_dict(self):
         return {
+            "expired": self.past_estimate,
+            "recharge_hint": self.recharge_hint(self.sampled_at, now=self.evaluated_at)
+            if self.sampled_at else None,
             "reason": self.reason, "window_hours": self.window_days * 24 if self.window_days else None,
+            "cycle_elapsed_seconds": self.elapsed_seconds,
             "source_at": self.source_at.isoformat() if self.source_at else None,
             "source_seconds": self.source_seconds, "current_seconds": self.usage.coverage_seconds,
             "stale": self.stale, "note": self.note, "suspect_intervals": self.usage.suspect_intervals,
         }
 
     def text(self):
+        if self.past_estimate:
+            return "预测时段已过，等待新读数"
         text = format_runtime(self.balance, *self.time_left, stale=self.stale)
         if self.stale and self.balance is not None and self.balance <= 0:
             return "0 小时（最后一次余额已耗尽，数据过期）"
         return text
 
     def display_minutes(self):
+        if self.past_estimate:
+            return 0
         return max(1, int(self.raw_minutes.to_integral_value(rounding=ROUND_HALF_UP)))
 
 
 def runtime_forecast(
     store: ReadingStore, code: str, balance: Decimal | None, at: datetime, *,
     now: datetime | None = None, cfg=None, interval: timedelta | None = None, days: int = 7,
+    calibrate: bool = True,
 ) -> RuntimeForecast:
     """在固定余额采样时点选费率，余额上升时短期沿用上升前的有效费率。"""
-    at = at.replace(microsecond=0)
+    sampled_at = at = at.replace(microsecond=0)
     now = now or at
+    hourly = hourly_meter(cfg)
     if interval is None:
-        interval = timedelta(minutes=float(((cfg or {}).get("watch") or {}).get("interval_minutes") or 30))
+        interval = timedelta(minutes=60 if hourly else float(
+            ((cfg or {}).get("watch") or {}).get("interval_minutes") or 30))
     gap = timedelta(minutes=runtime_max_gap_minutes(cfg))
+    if hourly and code:
+        # 冻结整套窗口，连续漏补查也不能移动耗尽时刻。多取一周期判断证据过期。
+        recent = store.readings_between(code, meter_hour(at) - gap - timedelta(hours=1), at)
+        at = balance_anchor(recent, at)
     primary = runtime_window(store, code, days, at, cfg=cfg)
-    stale = now - at >= 2 * interval or primary.stale
+    stale = now - sampled_at >= 2 * interval or sampled_at - at > gap or primary.stale
     if stale or balance is None or balance <= 0:
         reason = "DEPLETED" if balance is not None and balance <= 0 else "STALE" if stale else "INSUFFICIENT"
         return RuntimeForecast(balance, primary, stale, None, None, None, None, reason)
@@ -387,12 +513,12 @@ def runtime_forecast(
         long = primary if end == at else runtime_window(store, code, days, end, cfg=cfg)
         average = eligible(long)
         if average is not None:
-            return days, average, long.coverage_seconds
+            return days, average, long.coverage_seconds, long.cycles
         if days != 7:
             return None
         short = runtime_window(store, code, 1, end, cfg=cfg)
         rate = eligible(short)
-        return (1, rate, short.coverage_seconds) if rate is not None else None
+        return (1, rate, short.coverage_seconds, ()) if rate is not None else None
 
     choice = best(at)
     reason, source = "ROLLING", at
@@ -401,15 +527,14 @@ def runtime_forecast(
     if choice is not None and days == 7 and choice[0] == 7 and balance <= 3:
         midpoint = at - timedelta(hours=12)
         parts = [
-            window(store, code, midpoint - timedelta(hours=12), midpoint,
-                   through=at, max_gap_minutes=gap.total_seconds() / 60),
-            window(store, code, midpoint, at, max_gap_minutes=gap.total_seconds() / 60),
+            _forecast_window(store, code, midpoint, 12, through=at, cfg=cfg),
+            _forecast_window(store, code, at, 12, cfg=cfg),
         ]
         if all(part.sufficient and daily_average(part.spend, part.coverage_seconds) >= choice[1] * 2
                for part in parts):
             coverage = sum(part.coverage_seconds for part in parts)
             recent_rate = daily_average(sum((part.spend for part in parts), Decimal(0)), coverage)
-            choice, reason = (1, recent_rate, coverage), "LOAD_CHANGE"
+            choice, reason = (1, recent_rate, coverage, ()), "LOAD_CHANGE"
 
     if code:
         rows = store.readings_between(code, at - RATE_HOLD - gap, at)
@@ -431,9 +556,14 @@ def runtime_forecast(
                 if segment.spend is None:
                     anchor = origin = None
                     continue
+                duration = segment.end - segment.start
+                if hourly:
+                    duration = meter_hour(segment.end) - meter_hour(segment.start)
+                    if duration != timedelta(hours=1):
+                        continue
                 recovered += 1
-                recovered_coverage += segment.end - segment.start
-                seconds = Decimal(str((segment.end - segment.start).total_seconds()))
+                recovered_coverage += duration
+                seconds = Decimal(str(duration.total_seconds()))
                 rate_changed = anchor and segment.metered and segment.spend * 86400 / seconds >= anchor[1] * 2
                 recovered_rate = False
                 if recovered >= 2 and recovered_coverage >= RATE_RECOVERY_COVERAGE:
@@ -445,8 +575,38 @@ def runtime_forecast(
                 and reason != "LOAD_CHANGE"):
             choice, reason, source = anchor, "BALANCE_RISE", origin
     if choice is not None:
-        selected_days, rate, coverage = choice
-        return RuntimeForecast(balance, primary, False, rate, selected_days, source, coverage, reason)
+        selected_days, rate, coverage, cycles = choice
+        elapsed = profile = recharge = high = None
+        factor, samples = Decimal(1), 0
+        expected = base_minutes = None
+        if hourly and code:
+            edge = meter_hour(at)
+            elapsed = int((sampled_at - edge).total_seconds())
+            expected = rate / 24
+            base = balance * 1440 / rate
+            if selected_days == 7 and cycles:
+                rates, upper = weekly_rates(edge, cycles)
+                expected = decimal_cost(rates[0])
+                base = profile = curve_minutes(balance, rates)
+                if calibrate and reason == "ROLLING" and not primary.suspect_intervals:
+                    factor, samples = adjustment(store, code, at, gap, base)
+                    if factor != 1:
+                        profile = curve_minutes(balance, rates, factor)
+                # 费率下调不得把原先的保守充值参考延后。
+                high = curve_minutes(balance, upper, max(Decimal(1), factor))
+            if base is not None:
+                base_minutes = max(Decimal(0), base - Decimal(elapsed) / 60)
+            levels = load_level_config((cfg or {}).get("alert"))
+            if balance <= levels.threshold_of(1) and not primary.suspect_intervals:
+                minutes = high if high is not None else balance * 1440 / rate
+                reserve = max(Decimal(0), minutes - Decimal(elapsed) / 60 - 60)
+                if balance <= levels.threshold_of(3):
+                    recharge = Decimal(0)
+                elif reserve <= MAIL_HORIZON_MINUTES:
+                    recharge = reserve
+        return RuntimeForecast(balance, primary, False, rate, selected_days, source, coverage,
+                               reason, elapsed, profile, recharge, sampled_at, now,
+                               base_minutes, expected, factor, samples, at, gap)
     average = runtime_daily_average(primary)
     if average is None and days == 7:
         average = runtime_daily_average(runtime_window(store, code, 1, at, cfg=cfg))
@@ -480,7 +640,7 @@ def build_morning_summary(store, reading, *, unit_price=None, now=None, cfg=None
         price = None
 
     def interval(left, right):
-        return window(store, code, left, right, through=moment,
+        return window(store, code, left, right, through=moment, include_gaps=True,
                       max_gap_minutes=runtime_max_gap_minutes(cfg))
 
     current = interval(start, end)
@@ -517,16 +677,17 @@ def build_daily_summary(
     code = (room.room_code if room else "") or ""
     price = unit_price if unit_price is not None else reading.unit_price
 
-    current = window(store, code, moment - timedelta(hours=24), moment, max_gap_minutes=runtime_max_gap_minutes(cfg))
+    current = window(store, code, moment - timedelta(hours=24), moment,
+                     include_gaps=True, max_gap_minutes=runtime_max_gap_minutes(cfg))
     previous = window(store, code, moment - timedelta(hours=48), moment - timedelta(hours=24),
-                      through=moment, max_gap_minutes=runtime_max_gap_minutes(cfg))
+                      through=moment, include_gaps=True, max_gap_minutes=runtime_max_gap_minutes(cfg))
     week = runtime_window(store, code, 7, moment, cfg=cfg)
     # 「今日」与「最近 24 小时」是两个口径：日报 22:00 发出时，今日只覆盖 22 小时，
     # 而 24 小时窗口会带上前一天晚上的用电。两个都给，读者才知道哪个是当天账。
     # 恰好 00:00:00 时窗口长度为 0，store.window_usage 会拒绝 end<=start，这里直接给空窗口。
     today_start = moment.replace(hour=0, minute=0, second=0, microsecond=0)
     today = (
-        window(store, code, today_start, moment, min_samples=1,
+        window(store, code, today_start, moment, min_samples=1, include_gaps=True,
                max_gap_minutes=runtime_max_gap_minutes(cfg)) if moment > today_start
         else WindowUsage(None, 0, 0.0, 0.0, False)
     )
@@ -565,6 +726,7 @@ def build_daily_summary(
         "days_left": days_left,
         "hours_left": hours_left,
         "runtime_text": forecast.text(),
+        "runtime_until": forecast.mail_until(reading.fetched_at, now=moment, cfg=cfg),
         "runtime_basis": forecast.as_dict(),
         "runtime_coverage_seconds": forecast.usage.coverage_seconds,
         "runtime_required_hours": week.required_hours,
@@ -586,9 +748,10 @@ def build_weekly_summary(
     code = (room.room_code if room else "") or ""
     price = unit_price if unit_price is not None else reading.unit_price
 
-    current = window(store, code, moment - timedelta(days=7), moment, max_gap_minutes=runtime_max_gap_minutes(cfg))
+    current = window(store, code, moment - timedelta(days=7), moment,
+                     include_gaps=True, max_gap_minutes=runtime_max_gap_minutes(cfg))
     previous = window(store, code, moment - timedelta(days=14), moment - timedelta(days=7),
-                      through=moment, max_gap_minutes=runtime_max_gap_minutes(cfg))
+                      through=moment, include_gaps=True, max_gap_minutes=runtime_max_gap_minutes(cfg))
 
     runtime_usage = current
     avg_daily = runtime_daily_average(runtime_usage)
@@ -629,6 +792,7 @@ def build_weekly_summary(
         "days_left": days_left,
         "hours_left": hours_left,
         "runtime_text": forecast.text(),
+        "runtime_until": forecast.mail_until(reading.fetched_at, now=moment, cfg=cfg),
         "runtime_basis": forecast.as_dict(),
         "runtime_stale": forecast.stale,
     }
@@ -649,7 +813,7 @@ def repeat_context(
     在 30 分钟轮询下永远无法满足（首尾读数跨度最多 0.5 小时），会把采样能力不足
     误报成数据缺失。
 
-    ``stats.runtime.mode`` 控制优化算法（``dezhi.runtime``）的参与方式：
+    小时表与看板共用主预测。其他电表由 ``stats.runtime.mode`` 控制备用算法：
 
         off    不计算；
         shadow 计算并记日志对比，``days_left``/``hours_left`` 仍为旧口径（默认）；
@@ -710,9 +874,12 @@ def repeat_context(
     }
 
     runtime_dict: dict[str, Any] | None = None
+    displayed_estimate = None
     rs = runtime_settings(cfg)
-    if rs["mode"] != "off" and not forecast.stale and code and balance is not None:
-        est = estimate_time_to_empty(store, code, reading.amount, moment, cfg)
+    # 小时表只有一个对外预测。旧估算器按当前周期起算，等待补查时会多给一小时。
+    if (not hourly_meter(cfg) and rs["mode"] != "off" and not forecast.stale
+            and code and balance is not None):
+        est = estimate_time_to_empty(store, code, reading.amount, business_time(cfg, reading.fetched_at), cfg)
         comparison = shadow_compare(days_left, hours_left, est)
         mode = "shadow" if forecast.reason in {"BALANCE_RISE", "LOAD_CHANGE"} else rs["mode"]
         runtime_dict = {"mode": mode, **est.as_dict()}
@@ -724,8 +891,11 @@ def repeat_context(
             _num(comparison.get("delta_hours")), est.confidence, est.method,
             _num(est.scale), _num(est.rate_recent),
         )
-        if mode == "on" and est.hours_p50 is not None:
-            days_left, hours_left = est.days_p50, est.hours_p50
+        # 与 render_repeat 的展示选择一致：on 优先，shadow 只在旧值缺失时补位。
+        if est.hours_p50 is not None and (mode == "on" or hours_left is None):
+            displayed_estimate = est
+            if mode == "on":
+                days_left, hours_left = est.days_p50, est.hours_p50
 
     previous = store.previous(code, moment) if code else None
     previous_amount = row_amount(previous) if previous else None
@@ -742,6 +912,8 @@ def repeat_context(
         "days_left": days_left,
         "hours_left": hours_left,
         "runtime": runtime_dict,
+        "runtime_until": forecast.mail_until(reading.fetched_at, now=moment, cfg=cfg,
+                                              estimate=displayed_estimate),
         "runtime_basis": forecast.as_dict(),
     }
 

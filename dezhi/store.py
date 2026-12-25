@@ -22,9 +22,9 @@ from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any, Iterator
 
-from .models import BalanceReading, number, row_amount
+from .models import BalanceReading, money_text, number, row_amount
 from .errors import ParseError
-from .consumption import consumption_intervals
+from .consumption import consumption_intervals, meter_hour
 
 DB_ZONE = timezone(timedelta(hours=8))
 
@@ -66,9 +66,35 @@ CREATE TABLE IF NOT EXISTS alert_delivery (
     result TEXT, updated_at TEXT NOT NULL,
     PRIMARY KEY(alert_id,channel)
 );
+CREATE TABLE IF NOT EXISTS blackout_member_delivery (
+    room_code TEXT NOT NULL, recipient_key TEXT NOT NULL,
+    event_id INTEGER NOT NULL, sampled_at TEXT NOT NULL, state TEXT NOT NULL,
+    PRIMARY KEY(room_code, recipient_key)
+);
+CREATE TABLE IF NOT EXISTS balance_member_delivery (
+    room_code TEXT NOT NULL, kind TEXT NOT NULL, recipient_key TEXT NOT NULL,
+    event_id INTEGER NOT NULL, sampled_at TEXT NOT NULL, state TEXT NOT NULL,
+    PRIMARY KEY(room_code, kind, recipient_key)
+);
 CREATE TABLE IF NOT EXISTS summary_delivery (
     period TEXT PRIMARY KEY, owner TEXT NOT NULL, stage TEXT NOT NULL, message_id TEXT NOT NULL,
     updated_at TEXT NOT NULL, result TEXT
+);
+CREATE TABLE IF NOT EXISTS poll_cycles (
+    room_code TEXT NOT NULL, slot_at TEXT NOT NULL,
+    primary_at TEXT NOT NULL, primary_result TEXT NOT NULL, primary_amount TEXT,
+    recheck_at TEXT, recheck_result TEXT,
+    PRIMARY KEY(room_code, slot_at)
+);
+CREATE TABLE IF NOT EXISTS forecast_log (
+    room_code TEXT NOT NULL, sampled_at TEXT NOT NULL, anchor_at TEXT NOT NULL,
+    balance TEXT NOT NULL, reason TEXT NOT NULL,
+    base_minutes TEXT NOT NULL, minutes TEXT NOT NULL,
+    factor TEXT NOT NULL, expected_cost TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending',
+    actual_cost TEXT, error TEXT, matched_at TEXT,
+    depletion_error TEXT, depletion_matched_at TEXT,
+    PRIMARY KEY(room_code, sampled_at)
 );
 CREATE TABLE IF NOT EXISTS meta (
     key         TEXT PRIMARY KEY,
@@ -85,6 +111,7 @@ CREATE INDEX IF NOT EXISTS idx_readings_instant ON readings(room_code, julianday
 CREATE INDEX IF NOT EXISTS idx_alerts_room_time ON alerts(room_code, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_alerts_status ON alerts(status);
 CREATE INDEX IF NOT EXISTS idx_alerts_kind ON alerts(kind, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_forecast_anchor ON forecast_log(room_code, anchor_at);
 """
 
 # 老库升级：CREATE TABLE IF NOT EXISTS 不会补列，必须显式 ALTER
@@ -199,6 +226,19 @@ class ReadingStore:
                 if number(old["amount"]) != reading.amount:
                     conn.execute("INSERT INTO reading_conflicts(reading_id,old_amount,new_amount) VALUES (?,?,?)",
                                  (old["id"], old["amount"], str(reading.amount)))
+                    # 更正某个周期会同时改变前后两笔扣费，也会打断跨过该点的耗尽记录。
+                    when = parse_ts(stamp)
+                    edge = meter_hour(when)
+                    conn.execute(
+                        "UPDATE forecast_log SET status='conflict', actual_cost=NULL, error=NULL, "
+                        "matched_at=NULL WHERE room_code=? AND (anchor_at IN (?,?) OR sampled_at=?)",
+                        (room_code, _iso(edge - timedelta(hours=1)), _iso(edge), _iso(when)),
+                    )
+                    conn.execute(
+                        "UPDATE forecast_log SET depletion_error=NULL, depletion_matched_at=NULL "
+                        "WHERE room_code=? AND sampled_at<=? AND depletion_matched_at>=?",
+                        (room_code, _iso(when), _iso(when)),
+                    )
             conn.execute(
                 """INSERT INTO readings
                    (room_code, room_name, amount, unit, status, endpoint, source_path, fetched_at,
@@ -313,10 +353,11 @@ class ReadingStore:
         *,
         max_gap_minutes: float | None = None,
         through: datetime | None = None,
+        include_gaps: bool = False,
     ) -> dict[str, Any]:
         """按正长度交集分摊。仅历史子窗口可取截至 through 的后一条读数。
 
-        样本数和最后读数严格限于窗口。坏点断开两侧，充值、长断档不计有效时长。
+        样本数和最后读数严格限于窗口。仅消费汇总可选择计入整段核对过的断采。
         """
         if end <= start:
             raise ValueError("end 必须晚于 start")
@@ -341,7 +382,7 @@ class ReadingStore:
         limit = timedelta(minutes=180 if max_gap_minutes is None else max_gap_minutes)
         previous_valid = first_at = last_at = last_row = last_gap = None
         spend = visible = Decimal(0)
-        samples = seconds = longest = invalid = 0
+        samples = seconds = longest = invalid = gap_seconds = 0
         points = [dict(raw, _ts=parse_ts(raw["fetched_at"])) for raw in rows]
         for row in points:
             stamp = row["_ts"]
@@ -367,6 +408,10 @@ class ReadingStore:
             if segment.spend is not None:
                 spend += segment.spend * overlap / gap
                 seconds += overlap
+            elif include_gaps and segment.gap_spend is not None and overlap == gap:
+                spend += segment.gap_spend
+                seconds += gap
+                gap_seconds += gap
         if last_row is not None:
             last_row = {key: value for key, value in last_row.items() if key != "_ts"}
         return {
@@ -375,6 +420,7 @@ class ReadingStore:
             "invalid_samples": invalid, "suspect_intervals": suspect,
             "samples": samples, "coverage_hours": round(seconds / 3600, 3),
             "coverage_seconds": seconds,
+            "gap_seconds": gap_seconds,
             "max_gap_minutes": round(longest / 60, 1) if samples else None,
             "last_gap_seconds": last_gap, "first_at": first_at, "last_at": last_at,
             "last_row": last_row, "prev_at": parse_ts(prev["fetched_at"]) if prev else None,
@@ -392,8 +438,9 @@ class ReadingStore:
         created_at: datetime | None = None,
         sent_at: datetime | None = None,
         level_state: tuple[str, int] | None = None,
-    ) -> int:
-        """写一条告警记录，返回主键。
+        same_level_interval_minutes: float = 0,
+    ) -> int | None:
+        """写一条告警记录，返回主键；同级重复提醒尚未到期时返回 None。
 
         status: sent | deferred | cancelled
         kind:   balance_low | balance_critical | hourly_spike
@@ -402,6 +449,25 @@ class ReadingStore:
         sent = _iso(sent_at)
         detail_text = json.dumps(detail, ensure_ascii=False, default=str) if detail else None
         with self._conn() as conn:
+            transition = False
+            if level_state:
+                # 与插入和更新等级共用事务，避免 watch 和手动查询同时发送。
+                conn.execute("BEGIN IMMEDIATE")
+                key, level = level_state
+                state = conn.execute("SELECT value,updated_at FROM meta WHERE key=?", (key,)).fetchone()
+                transition = not state or state["value"] != str(level)
+                previous = parse_ts(state["updated_at"]) if not transition else None
+                if (previous and same_level_interval_minutes > 0
+                        and (parse_ts(created) - previous).total_seconds() < same_level_interval_minutes * 60):
+                    # 全部渠道明确失败时允许下轮重试。待处理、未知或部分成功不重复投递。
+                    receipts = {row["state"] for row in conn.execute(
+                        """SELECT state FROM alert_delivery WHERE alert_id=(
+                            SELECT id FROM alerts WHERE room_code=? AND kind=? AND status='sent'
+                            ORDER BY id DESC LIMIT 1)""", (room_code, kind),
+                    )}
+                    failed = {"failed", "unavailable"}
+                    if not (receipts & failed and receipts <= failed | {"skipped"}):
+                        return None
             cur = conn.execute(
                 """INSERT INTO alerts
                    (room_code, amount, status, reason, kind, detail, created_at, sent_at)
@@ -409,20 +475,59 @@ class ReadingStore:
                 (room_code, _amount_text(amount), status, reason, kind, detail_text, created, sent),
             )
             event_id = int(cur.lastrowid)
+            send_email = True
             if status == "sent":
-                self._register_delivery(conn, event_id, created)
-            if level_state:
+                send_email = self._register_delivery(conn, event_id, sent or created, transition=transition)
+            # 主查持平时不能刷新同级计时，否则补查的实际扣费可能被拦住。
+            if level_state and send_email:
                 key, level = level_state
                 conn.execute("INSERT OR REPLACE INTO meta(key,value,updated_at) VALUES (?,?,?)",
                              (key, str(level), created))
             return event_id
 
     @staticmethod
-    def _register_delivery(conn, event_id, stamp):
+    def _unchanged_balance(conn, event_id, stamp):
+        """在告警写事务内判定，避免并发采集、重启或同秒重放重复发信。"""
+        current = conn.execute("SELECT room_code,kind,amount FROM alerts WHERE id=?", (event_id,)).fetchone()
+        room, kind, amount = current
+        if kind not in ("balance_repeat", "balance_critical") and not (kind or "").startswith("balance_level_"):
+            return False
+        previous = conn.execute(
+            """SELECT amount,COALESCE(sent_at,created_at) AS stamp FROM alerts
+               WHERE room_code=? AND kind=? AND status='sent' AND id<>?
+               ORDER BY julianday(COALESCE(sent_at,created_at)) DESC,id DESC LIMIT 1""",
+            (room, kind, event_id),
+        ).fetchone()
+        if previous is None or number(amount) is None:
+            return False
+        # 跨进程处理同一秒的读数时，以已占位的告警为准。旧读数不倒放。
+        prior = number(previous["amount"])
+        if parse_ts(previous["stamp"]) > parse_ts(stamp):
+            return True
+        # 冷却期内可能已经变过价，比较上一次有效读数，不能只查上次邮件。
+        for row in conn.execute(
+            """SELECT amount,unit,status FROM readings WHERE room_code=?
+               AND julianday(fetched_at)>julianday(?) AND julianday(fetched_at)<julianday(?)
+               ORDER BY julianday(fetched_at) DESC""", (room, previous["stamp"], stamp),
+        ):
+            value = row_amount(dict(row))
+            if value is not None:
+                prior = value
+                break
+        return prior is not None and money_text(prior) == money_text(amount)
+
+    @classmethod
+    def _register_delivery(cls, conn, event_id, stamp, *, transition=False):
         # alerts.sent 表示策略触发，不能用作外部渠道回执。
-        conn.executemany("INSERT OR IGNORE INTO alert_delivery(alert_id,channel,state,updated_at) "
-                         "VALUES (?,?,'pending',?)",
-                         [(event_id, channel, stamp) for channel in ("email", "webhook")])
+        # 在写事务中确认首次进档或换档，避免真实升级被相同的显示金额遮挡。
+        unchanged = not transition and cls._unchanged_balance(conn, event_id, stamp)
+        conn.executemany("INSERT OR IGNORE INTO alert_delivery(alert_id,channel,state,result,updated_at) "
+                         "VALUES (?,?,?,?,?)", [
+                             (event_id, "email", "skipped" if unchanged else "pending",
+                              "unchanged_balance" if unchanged else None, stamp),
+                             (event_id, "webhook", "pending", None, stamp),
+                         ])
+        return not unchanged
 
     def begin_delivery(self, event_id, channel) -> bool:
         """只有未提交或明确失败的渠道可以开始。提交期间崩溃按未知处理。"""
@@ -442,6 +547,81 @@ class ReadingStore:
     def delivery_states(self, event_id) -> dict[str, str]:
         with self._conn() as conn:
             return dict(conn.execute("SELECT channel,state FROM alert_delivery WHERE alert_id=?", (event_id,)))
+
+    def recover_balance_members(self, room_code: str, at: datetime) -> None:
+        """到达恢复线时推进共同水位，清除其前各级普通成员的投递记录。"""
+        stamp = _iso(at)
+        with self._conn() as conn:
+            changed = conn.execute(
+                """INSERT INTO meta(key,value,updated_at) VALUES (?,?,?)
+                   ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at
+                   WHERE julianday(meta.value)<julianday(excluded.value)""",
+                (f"alert:blackout:recovered:{room_code}", stamp, stamp),
+            ).rowcount
+            if changed:
+                for table in ("blackout_member_delivery", "balance_member_delivery"):
+                    conn.execute(
+                        f"DELETE FROM {table} WHERE room_code=? "
+                        "AND julianday(sampled_at)<=julianday(?)", (room_code, stamp),
+                    )
+
+    def begin_blackout_member(self, room_code: str, recipient_key: str, event_id: int) -> bool:
+        """原子占位后才能发邮件；当机或结果未知不重发，明确拒绝才可用新读数再试。"""
+        with self._conn() as conn:
+            return conn.execute(
+                """INSERT INTO blackout_member_delivery(room_code,recipient_key,event_id,sampled_at,state)
+                   SELECT a.room_code,?,a.id,a.created_at,'unknown' FROM alerts a
+                   WHERE a.id=? AND a.room_code=? AND a.status='sent' AND a.kind='balance_level_3'
+                   AND NOT EXISTS (SELECT 1 FROM meta WHERE key=?
+                                   AND julianday(value)>=julianday(a.created_at))
+                   ON CONFLICT(room_code,recipient_key) DO UPDATE SET event_id=excluded.event_id,
+                       sampled_at=excluded.sampled_at,state=excluded.state
+                   WHERE blackout_member_delivery.state='failed'
+                   AND julianday(blackout_member_delivery.sampled_at)<julianday(excluded.sampled_at)""",
+                (recipient_key, event_id, room_code, f"alert:blackout:recovered:{room_code}"),
+            ).rowcount == 1
+
+    def finish_blackout_member(self, room_code: str, recipient_key: str, event_id: int, state: str) -> None:
+        # 只结算自己的占位，不能覆盖恢复后下一轮的记录。
+        if state not in {"accepted", "partial", "failed"}:
+            return
+        with self._conn() as conn:
+            conn.execute(
+                """UPDATE blackout_member_delivery SET state=?
+                   WHERE room_code=? AND recipient_key=? AND event_id=? AND state='unknown'""",
+                (state, room_code, recipient_key, event_id),
+            )
+
+    def begin_balance_member(self, room_code: str, recipient_key: str, event_id: int) -> bool:
+        """为 1/2/4 档逐人占位；3 档沿用 1.10.4 的原表，升级/回退均保留去重。"""
+        watermark_key = f"alert:blackout:recovered:{room_code}"
+        # 回退时旧版能推进水位但不会清理新表；升级后仍以该水位为准。
+        with self._conn() as conn:
+            return conn.execute(
+                """INSERT INTO balance_member_delivery(room_code,kind,recipient_key,event_id,sampled_at,state)
+                   SELECT a.room_code,a.kind,?,a.id,a.created_at,'unknown' FROM alerts a
+                   WHERE a.id=? AND a.room_code=? AND a.status='sent'
+                   AND a.kind IN ('balance_level_1','balance_level_2','balance_level_4')
+                   AND NOT EXISTS (SELECT 1 FROM meta WHERE key=?
+                                    AND julianday(value)>=julianday(a.created_at))
+                   ON CONFLICT(room_code,kind,recipient_key) DO UPDATE SET event_id=excluded.event_id,
+                        sampled_at=excluded.sampled_at,state=excluded.state
+                   WHERE julianday(balance_member_delivery.sampled_at)<julianday(excluded.sampled_at)
+                   AND (balance_member_delivery.state='failed'
+                        OR julianday(balance_member_delivery.sampled_at)<=(SELECT julianday(value)
+                                                                          FROM meta WHERE key=?))""",
+                (recipient_key, event_id, room_code, watermark_key, watermark_key),
+            ).rowcount == 1
+
+    def finish_balance_member(self, room_code: str, recipient_key: str, event_id: int, state: str) -> None:
+        if state not in {"accepted", "partial", "failed"}:
+            return
+        with self._conn() as conn:
+            conn.execute(
+                """UPDATE balance_member_delivery SET state=?
+                   WHERE room_code=? AND recipient_key=? AND event_id=? AND state='unknown'""",
+                (state, room_code, recipient_key, event_id),
+            )
 
     def last_accepted(self, room_code, kind):
         with self._conn() as conn:
@@ -614,6 +794,39 @@ class ReadingStore:
                 conn.execute("DELETE FROM meta WHERE key=?", (period,))
             return bool(updated)
 
+    def start_poll(self, room_code, slot, at, result, amount) -> bool:
+        """按计划时刻去重，同一分钟重启不覆盖已记录的主查。"""
+        with self._conn() as conn:
+            return conn.execute(
+                "INSERT INTO poll_cycles(room_code,slot_at,primary_at,primary_result,primary_amount) "
+                "VALUES(?,?,?,?,?) ON CONFLICT(room_code,slot_at) DO NOTHING",
+                (room_code, _iso(slot), _iso(at), result, _amount_text(amount)),
+            ).rowcount == 1
+
+    def finish_recheck(self, room_code, slot, at, result) -> bool:
+        with self._conn() as conn:
+            return conn.execute(
+                "UPDATE poll_cycles SET recheck_at=?,recheck_result=? WHERE room_code=? AND slot_at=? "
+                "AND primary_result='unchanged' AND recheck_result IS NULL",
+                (_iso(at), result, room_code, _iso(slot)),
+            ).rowcount == 1
+
+    def poll_cycles(self, room_code: str, through: datetime) -> list[dict[str, Any]]:
+        """按主查计划时刻取最近 24 小时，回看历史时隐藏当时还没有发生的补查。"""
+        end = _iso(through)
+        with self._conn() as conn:
+            rows = conn.execute(
+                "SELECT slot_at, primary_at, primary_result, primary_amount, recheck_at, recheck_result "
+                "FROM poll_cycles WHERE room_code=? AND slot_at>? AND slot_at<=? AND primary_at<=? "
+                "ORDER BY slot_at",
+                (room_code, _iso(through - timedelta(hours=24)), end, end),
+            ).fetchall()
+        cycles = [dict(row) for row in rows]
+        for row in cycles:
+            if row["recheck_at"] and row["recheck_at"] > end:
+                row["recheck_at"] = row["recheck_result"] = None
+        return cycles
+
     def meta_get(self, key: str) -> str | None:
         with self._conn() as conn:
             row = conn.execute("SELECT value FROM meta WHERE key=?", (key,)).fetchone()
@@ -696,6 +909,8 @@ class ReadingStore:
                 (cutoff_text,),
             ).rowcount
             conn.execute("DELETE FROM reading_conflicts WHERE reading_id NOT IN (SELECT id FROM readings)")
+            conn.execute("DELETE FROM poll_cycles WHERE slot_at < ?", (cutoff_text,))
+            conn.execute("DELETE FROM forecast_log WHERE sampled_at < ?", (cutoff_text,))
             conn.execute("DELETE FROM alert_delivery WHERE alert_id NOT IN (SELECT id FROM alerts)")
             conn.execute("DELETE FROM meta WHERE key LIKE 'alert:last_error:%' "
                          "AND key NOT IN (SELECT 'alert:last_error:' || id FROM alerts)")

@@ -97,6 +97,88 @@ function comparison(id, title, delta, suffix, risingCostsMore = false) {
   node.append(change);
 }
 
+// Timestamps from the dashboard are already in Beijing time, independent of the browser's timezone.
+function forecastTime(stamp, sampledAt, previous = null) {
+  const parts = typeof stamp === "string" && stamp.match(/^(\d{4})-(\d{2})-(\d{2})T(\d{2}:\d{2}):\d{2}\+08:00$/);
+  if (!parts || !Number.isFinite(Date.parse(stamp))) return "";
+  const [, year, month, day, minute] = parts;
+  if (previous && stamp.slice(0, 10) === previous.slice(0, 10)) return minute;
+  const prefix = year === sampledAt?.slice(0, 4) ? "" : `${year}年`;
+  return `${prefix}${Number(month)}月${Number(day)}日 ${minute}`;
+}
+
+function renderForecastWindow(balance) {
+  const panel = byId("forecast-window");
+  if (!panel) return;
+  const span = byId("runtime-range");
+  const source = byId("range-source");
+  const status = byId("calibration");
+  span.replaceChildren();
+  source.textContent = status.textContent = "";
+  const bounds = balance?.runtime_range;
+  const calibration = balance?.calibration;
+  panel.hidden = !bounds && !calibration;
+  if (panel.hidden) return;
+
+  if (Number.isInteger(calibration?.samples) && calibration.samples >= 0 &&
+      Number.isFinite(calibration.factor) && calibration.factor > 0) {
+    const delta = Math.round((calibration.factor - 1) * 1000) / 10;
+    const adjustment = delta ? `首日预计耗费速率${delta > 0 ? "上调" : "下调"} ${Math.abs(delta)}%` : "沿用原耗费速率";
+    status.textContent = `已核对 ${calibration.samples} 小时 · ${adjustment}`;
+  }
+  if (!bounds) {
+    span.textContent = "历史样本不足，暂不估算范围";
+    return;
+  }
+  const {earliest, latest, samples, minutes} = bounds;
+  const start = forecastTime(earliest, balance.fetched_at);
+  const end = start && forecastTime(latest, balance.fetched_at, earliest);
+  if (!start || !end || earliest > balance.runtime_until || latest < balance.runtime_until ||
+      !Number.isInteger(minutes) || minutes < 1 ||
+      !Number.isInteger(samples) || samples < 1 || !["scenario", "replay", "observed"].includes(bounds.source)) {
+    panel.hidden = true;
+    return;
+  }
+  const first = document.createElement("time");
+  const last = document.createElement("time");
+  first.dateTime = earliest;
+  first.textContent = start;
+  last.dateTime = latest;
+  last.textContent = end;
+  span.append(first, " 至 ", last);
+  if (bounds.source === "scenario") {
+    source.textContent = `按 ${samples} 组历史日耗偏差推算 · 仅供参考`;
+  } else {
+    const hours = Math.floor(minutes / 60);
+    const rest = minutes % 60;
+    const margin = [hours && `${hours} 小时`, rest && `${rest} 分钟`].filter(Boolean).join(" ");
+    const method = bounds.source === "replay" ? `历史回放 ${samples} 次` : `实测余额回算 ${samples} 个样本（可能重叠）`;
+    source.textContent = `${method} · 至少 90% 的误差在 ${margin}内`;
+  }
+}
+
+function renderRuntimeUntil(balance) {
+  const hint = byId("recharge-hint");
+  if (hint) {
+    hint.textContent = balance?.recharge_hint || "";
+    hint.hidden = !hint.textContent;
+  }
+  const label = byId("runtime-until");
+  const time = byId("runtime-until-time");
+  if (!label || !time) return;
+  const eta = balance?.runtime_until;
+  const text = forecastTime(eta, balance?.fetched_at);
+  label.hidden = !text;
+  renderForecastWindow(text ? balance : null);
+  if (!text) {
+    time.removeAttribute("datetime");
+    time.textContent = "";
+    return;
+  }
+  time.dateTime = eta;
+  time.textContent = text;
+}
+
 function renderBalance({balance, stale, history, insights, daily_spend: daily, trend}) {
   const empty = balance ? "数据不足" : "—";
   byId("balance").textContent = balance?.amount ?? "—";
@@ -104,18 +186,30 @@ function renderBalance({balance, stale, history, insights, daily_spend: daily, t
   balanceNode.classList.toggle("long", (balance?.amount?.length ?? 0) > 7);
   balanceNode.parentElement.dataset.depleted = Boolean(balance && Number(balance.amount) <= 0);
   comparison("balance-change", "较上次", insights?.change, " 元");
-  const runtime = balance?.runtime?.match(/^([\d.]+) 小时（(.+)）$/);
+  const runtime = balance?.runtime?.match(/^((?:不足 )?[\d.]+) 小时（(.+)）$/);
+  const days = runtime?.[2].endsWith(" 天") ? runtime[2] : null;
+  const dayLabel = byId("runtime-days");
+  dayLabel.hidden = !days && runtime?.[1] !== "0";
+  dayLabel.textContent = !days ? "0 天" : days === "0.0 天" ? "不足 0.1 天" : `约 ${days}`;
   metric("runtime", runtime?.[1], "小时", balance?.runtime ?? "—");
-  byId("runtime-note").textContent = balance?.runtime_basis?.note
-    || (runtime ? (runtime[2].endsWith("天") ? `约 ${runtime[2]}` : runtime[2]) : "按有效采样估算");
+  renderRuntimeUntil(stale ? null : balance);
+  byId("runtime-note").textContent = runtime && !days ? runtime[2]
+    : balance?.runtime_basis?.note || "按有效采样估算";
   metric("today", insights?.today, "元", empty);
   const hasToday = daily?.sampled_at.slice(0, 10) === trend.end.slice(0, 10);
   byId("today-note").textContent = hasToday
     ? `00:00 至 ${shortTime.format(new Date(daily.sampled_at))}` : "今日暂无有效采样";
+  if (insights?.today != null && daily?.days.at(-1)?.gapSeconds) {
+    byId("today-note").append(" · 含断采补算");
+  }
   metric("expense", balance?.expense_24h, "元", empty);
   comparison("expense-change", "较前 24 小时", insights?.delta_pct, "%", true);
   if (insights?.previous_24h != null && insights.delta_pct == null) {
     byId("expense-change").textContent = `前 24 小时 ${insights.previous_24h} 元`;
+  }
+  if ((balance?.expense_24h != null && balance.gap_seconds_24h) ||
+      (insights?.previous_24h != null && balance?.gap_seconds_previous)) {
+    byId("expense-change").append(" · 含断采补算");
   }
   metric("average", insights?.avg7, "元", empty);
   byId("history-start").textContent = history
@@ -245,7 +339,8 @@ function renderDailySpend(dailySpend, today, history) {
     if (day.spendCents == null) label.setAttribute("aria-label", "数据不足");
     column.append(label);
     entry.append(stamp, column);
-    const value = day.spendCents == null ? "采样不足" : `估算花费 ${label.textContent} 元`;
+    const value = day.spendCents == null ? "采样不足"
+      : `估算花费 ${label.textContent} 元${day.gapSeconds ? " · 含断采补算" : ""}`;
     const note = day.date === dailySpend.sampled_at.slice(0, 10)
       ? `截至 ${shortTime.format(new Date(dailySpend.sampled_at))}` : "";
     entry.tabIndex = 0;
@@ -594,6 +689,7 @@ async function refresh() {
     hasData = true;
   } catch {
     if (requested !== range) return;
+    renderRuntimeUntil(null);
     if (hasData) {
       setStatus("刷新失败", "warning");
       const notice = byId("refresh-failure");

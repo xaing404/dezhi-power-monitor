@@ -113,21 +113,100 @@ def test_each_level_sends_once(store, amount, level):
     assert f"level={level}" in decision.line()
 
 
-def test_same_level_sends_every_time(store):
-    """已取消同级抑制：余额持续处于同一等级时每次读数都发。"""
+def test_low_repeat_boundary_survives_restart(store):
     policy = AlertPolicy(make_cfg(), store)
-    assert policy.process(reading(2.0, at(12, 0)))[0].status == "sent"
-    second = policy.process(reading(2.0, at(13, 0)))[0]
-    assert second.status == "sent"
-    assert second.reason == "level_repeat"
-    assert second.email is True
+    assert policy.process(reading("3.00", at()))[0].notify
+    restarted = AlertPolicy(make_cfg(), ReadingStore(store.path))
+    for seconds in (0, 1800, 7200, 14400, 19800, 21599):
+        blocked = restarted.process(reading("1.01", at() + timedelta(seconds=seconds)))[0]
+        assert not blocked.notify and not blocked.email and blocked.alert_id is None
+        assert blocked.reason == "low_repeat_interval"
+    assert len(store.alerts(CODE)) == 1
+    assert restarted.process(reading(2, at(18)))[0].reason == "level_repeat"
+    assert not restarted.process(reading(2, at(19)))[0].notify
+    assert restarted.process(reading(2, at(0, day=9)))[0].notify
 
 
-def test_same_amount_after_restart_still_sends(store):
-    """去重状态不再拦截发送，进程重启后同样照发。"""
-    AlertPolicy(make_cfg(), store).process(reading(2.0, at(12, 0)))
-    restarted = AlertPolicy(make_cfg(), store).process(reading(2.0, at(13, 0)))[0]
-    assert restarted.status == "sent"
+@pytest.mark.parametrize("amount", ["0.30", "0.00"])
+def test_critical_tiers_log_but_do_not_mail_identical_balance(store, amount):
+    policy = AlertPolicy(make_cfg(), store)
+    assert policy.process(reading(2, at()))[0].notify
+    assert policy.process(reading(amount, at(12, 1)))[0].reason == "level_upgrade"
+    again = policy.process(reading(amount, at(12, 2)))[0]
+    assert again.notify and not again.email and again.reason == "level_repeat"
+    assert store.delivery_states(again.alert_id) == {"email": "skipped", "webhook": "pending"}
+
+
+def test_urgent_repeat_boundary_survives_restart(store):
+    policy = AlertPolicy(make_cfg(), store)
+    assert policy.process(reading("1.00", at()))[0].notify
+    restarted = AlertPolicy(make_cfg(), ReadingStore(store.path))
+    for seconds in (0, 1200, 2400, 3599):
+        blocked = restarted.process(reading("0.31", at() + timedelta(seconds=seconds)))[0]
+        assert not blocked.notify and not blocked.email and blocked.alert_id is None
+        assert blocked.reason == "urgent_repeat_interval"
+    assert len(store.alerts(CODE)) == 1
+    assert restarted.process(reading("0.50", at(13)))[0].notify
+    assert not restarted.process(reading("0.70", at(13, 40)))[0].notify
+    assert restarted.process(reading("0.60", at(14)))[0].notify
+
+
+def test_urgent_cooldown_does_not_block_level_transitions(store):
+    policy = AlertPolicy(make_cfg(), store)
+    assert policy.process(reading(2, at()))[0].notify
+    assert policy.process(reading("1.00", at(12, 1)))[0].reason == "level_upgrade"
+    assert not policy.process(reading("0.31", at(12, 2)))[0].notify
+    assert policy.process(reading("0.30", at(12, 3)))[0].reason == "level_upgrade"
+    assert policy.process(reading("0.30", at(12, 4)))[0].notify
+    assert policy.process(reading("0.00", at(12, 5)))[0].reason == "level_upgrade"
+    assert policy.process(reading("0.00", at(12, 6)))[0].notify
+    assert policy.process(reading("0.80", at(12, 7)))[0].reason == "level_downgrade"
+    assert not policy.process(reading("0.31", at(12, 8)))[0].notify
+    assert policy.process(reading(5, at(12, 9)))[0].kind == KIND_RECOVERED
+    assert policy.process(reading("0.70", at(12, 10)))[0].notify
+
+
+def test_urgent_interval_can_be_disabled_without_disabling_low(store):
+    policy = AlertPolicy(make_cfg(urgent_repeat_interval_minutes=0), store)
+    assert policy.process(reading(2, at()))[0].notify
+    assert not policy.process(reading(2, at(12, 20)))[0].notify
+    assert policy.process(reading("1.00", at(12, 40)))[0].notify
+    assert policy.process(reading("0.31", at(12, 59)))[0].notify
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+def test_low_repeat_resets_on_recovery(store, enabled):
+    policy = AlertPolicy(make_cfg(recovery_enabled=enabled), store)
+    assert policy.process(reading(2, at()))[0].notify
+    policy.process(reading(5, at(12, 15)))
+    again = policy.process(reading(2, at(12, 30)))[0]
+    assert again.notify and again.email
+    assert not policy.process(reading(1.9, at(12, 31)))[0].notify
+
+
+def test_low_repeat_is_configurable(store):
+    policy = AlertPolicy(make_cfg(low_repeat_interval_minutes=15), store)
+    assert policy.process(reading(2, at()))[0].notify
+    assert not policy.process(reading(2, at(12, 14)))[0].notify
+    assert policy.process(reading(2, at(12, 15)))[0].notify
+
+
+@pytest.mark.parametrize("field", ["low_repeat_interval_minutes", "urgent_repeat_interval_minutes"])
+@pytest.mark.parametrize("bad", [-1, "NaN", "inf", "oops", True, None])
+def test_invalid_repeat_interval_fails_at_startup(field, bad):
+    with pytest.raises(ConfigError, match=field):
+        load_level_config({"levels": {field: bad}})
+
+
+def test_concurrent_low_readings_claim_one_notice(store):
+    from concurrent.futures import ThreadPoolExecutor
+
+    def check(_):
+        return AlertPolicy(make_cfg(), store).process(reading(2, at()))[0].notify
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        assert sum(pool.map(check, range(8))) == 1
+    assert len(store.alerts(CODE)) == 1
 
 
 def test_direct_drop_sends_only_highest_level(store):
@@ -217,7 +296,7 @@ def test_quiet_hours_ignored_by_default(store):
 
 def test_repeat_interval_key_no_longer_gates(store):
     """配置里的 repeat_interval_minutes 不再参与判定，每次读数都发。"""
-    policy = AlertPolicy(make_cfg(repeat_interval_minutes=30), store)
+    policy = AlertPolicy(make_cfg(repeat_interval_minutes=30, low_repeat_interval_minutes=0), store)
     assert policy.process(reading(2.0, at(12, 0)))[0].status == "sent"
     assert policy.process(reading(2.0, at(12, 20)))[0].status == "sent"
     again = policy.process(reading(2.0, at(12, 40)))[0]
@@ -233,12 +312,12 @@ def test_missing_amount_is_not_zero(store):
 
 
 def test_multi_room_state_is_independent(store):
-    """多房间互不遮挡：每个房间每次读数都发。"""
+    """多房间互不遮挡：冷却按房间独立计算。"""
     policy = AlertPolicy(make_cfg(), store)
     assert policy.process(reading(2.0, at(12, 0), code="ROOM-A"))[0].status == "sent"
     assert policy.process(reading(2.0, at(12, 1), code="ROOM-B"))[0].status == "sent"
-    assert policy.process(reading(2.0, at(12, 2), code="ROOM-A"))[0].status == "sent"
-    assert policy.process(reading(2.0, at(12, 3), code="ROOM-B"))[0].status == "sent"
+    assert policy.process(reading(2.0, at(12, 2), code="ROOM-A"))[0].status == "suppressed"
+    assert policy.process(reading(2.0, at(12, 3), code="ROOM-B"))[0].status == "suppressed"
 
 
 def test_disabled_levels_keep_legacy_repeat(store):

@@ -40,6 +40,6 @@ USER dezhi
 VOLUME ["/app/.state"]
 
 ENTRYPOINT ["python", "cli.py"]
-# 30 分钟一次（1800s），与 config.yaml 的 watch.interval_minutes 一致
+# 从 config.yaml 选择小时对齐或固定间隔
 HEALTHCHECK --interval=5m --timeout=15s --start-period=2m --retries=2 CMD ["python", "cli.py", "health"]
-CMD ["watch", "--interval", "1800"]
+CMD ["watch"]

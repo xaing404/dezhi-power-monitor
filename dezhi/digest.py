@@ -29,7 +29,7 @@ from .stats import (
 )
 from .store import ReadingStore
 from .summary import (
-    estimate_runtime, format_runtime, runtime_forecast, runtime_max_gap_minutes,
+    business_time, format_runtime, runtime_forecast, runtime_max_gap_minutes,
     sample_interval_minutes, window as summary_window,
 )
 
@@ -42,13 +42,13 @@ def _chart_settings(cfg: dict[str, Any]) -> dict[str, Any]:
 
 
 def _runtime_block(
-    amount: Decimal | None,
-    avg: Decimal | None,
+    forecast,
     *,
     basis: str,
     valid_days: int,
     stale_reason: str,
 ) -> dict[str, Any]:
+    amount, avg = forecast.balance, forecast.average
     if amount is None or not amount.is_finite():
         return {"hours": None, "days": None, "text": "暂无数据（未取到余额）", "basis": basis}
     if amount <= 0:
@@ -67,7 +67,7 @@ def _runtime_block(
             "text": f"数据不足（近 7 天有效 {valid_days} 天，暂无法推算）",
             "basis": basis,
         }
-    days, hours = estimate_runtime(amount, avg)
+    days, hours = forecast.time_left
     if hours is None:
         return {"hours": None, "days": None, "text": "暂无可用估算（有效区间内余额无下降）", "basis": basis}
     # 余额不足 1 天时「0.0 天」是纯噪音，只给小时；≥1 天才补上天数便于直观判断
@@ -139,9 +139,13 @@ def build_digest(
     avg = summary["avg"]
     basis = f"近 7 天按有效采样时长折算（{summary['valid_days']} 天有有效数据）"
     runtime = _runtime_block(
-        balance, forecast.average, basis=forecast.note or "按有效采样时长折算",
+        forecast, basis=forecast.note or "按日均消费推算",
         valid_days=summary["valid_days"], stale_reason=stale_reason,
     )
+    runtime_basis = forecast.as_dict()
+    if runtime_basis.get("expired"):
+        runtime.update(hours=None, days=None, text=forecast.text())
+    runtime["until"] = forecast.mail_until(reading.fetched_at, now=moment, cfg=cfg)
     if stale and forecast.reason == "DEPLETED":
         runtime["text"] = forecast.text()
 
@@ -199,7 +203,7 @@ def build_digest(
         },
         "usage": usage,
         "runtime": runtime,
-        "runtime_basis": forecast.as_dict(),
+        "runtime_basis": runtime_basis,
         "stale": stale,
         "stale_reason": stale_reason,
         "series": series,
@@ -214,7 +218,7 @@ def build_digest(
         ),
         "unit_price": str(price) if price is not None else None,
         "window_minutes": round(window_minutes, 1),
-        "updated_at": moment,
+        "updated_at": business_time(cfg, reading.fetched_at),
         "room_code": room_code,
         "room_name": (room.name if room else "") or "",
     }

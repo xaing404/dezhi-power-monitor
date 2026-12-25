@@ -94,7 +94,7 @@ DEFAULTS: dict[str, Any] = {
         "webhook_kind": "generic",       # generic | wecom | dingtalk | serverchan
         "quiet_hours": "23:00-07:00",    # 空字符串表示不设静默
         "defer_in_quiet": True,          # 静默期命中则顺延到结束时刻补记一次
-        # 注意：邮件发送的速率 / 数量上限已全部取消。
+        # 只有四级模式的 1–2 级同级提醒有独立间隔，不恢复旧的全局限频项。
         # min_interval_hours、auth_failure.min_interval_hours、
         # repeat.interval_minutes、spike.cooldown_hours、
         # levels.repeat_interval_minutes 均已移除；配置里即使残留这些键也会被忽略。
@@ -119,7 +119,9 @@ DEFAULTS: dict[str, Any] = {
         "levels": {
             "enabled": False,
             "low": 3.0,                  # 1 级：低余额提醒
+            "low_repeat_interval_minutes": 360,  # 仅 1 级重复提醒；0 = 每次命中都发
             "urgent": 1.0,               # 2 级：紧急提醒
+            "urgent_repeat_interval_minutes": 60,  # 仅 2 级重复提醒；0 = 每次命中都发
             "blackout": 0.3,             # 3 级：即将断电
             "exhausted": 0.0,            # 4 级：余额耗尽
             "recovery_threshold": 5.0,   # 高于此值才发恢复通知，防止阈值抖动
@@ -138,7 +140,10 @@ DEFAULTS: dict[str, Any] = {
             "username": "",              # 发件 QQ 邮箱
             "auth_code": "",             # QQ 邮箱授权码（不是登录密码）
             "sender": "",                # 留空 = username
-            "recipients": [],            # 收件人列表
+            "recipients": [],            # 收件人列表（未分组时全部视为管理员）
+            # 收件人分组：admin 收全部，member 默认只收周报/月报；见 dezhi/groups.py
+            "groups": {},
+            "groups_file": ".state/mail_groups.json",
             "subject_prefix": "[德智用电]",
             "timeout": 15,
             "max_retries": 2,            # 网络类失败重试次数（认证失败不重试）
@@ -171,7 +176,8 @@ DEFAULTS: dict[str, Any] = {
         },
     },
     "watch": {
-        "interval_minutes": 30,          # 余额正常时的轮询间隔
+        "hourly_meter": False,           # 旧配置保持原间隔，模板及本机使用小时表
+        "interval_minutes": 30,          # 未启用小时表时的正常间隔
         "low_interval_minutes": 30,      # 四级预警 1 级或传统高频档
         "urgent_interval_minutes": 20,   # 四级模式，余额 ≤ 紧急线
         "blackout_interval_minutes": 10, # 四级模式，余额严格低于断电线
@@ -280,7 +286,24 @@ def load_config(path: str | os.PathLike[str] | None = None) -> dict[str, Any]:
     if os.environ.get("DEZHI_MAIL_FROM"):
         email_cfg["sender"] = os.environ["DEZHI_MAIL_FROM"]
     if os.environ.get("DEZHI_MAIL_TO"):
-        email_cfg["recipients"] = _as_list(os.environ["DEZHI_MAIL_TO"])
+        admins = _as_list(os.environ["DEZHI_MAIL_TO"])
+        email_cfg["recipients"] = admins
+        # 环境变量优先级最高：即使 config.yaml 写了 groups.admin.recipients，也以这里为准。
+        groups_cfg = email_cfg.get("groups")
+        if not isinstance(groups_cfg, dict):
+            groups_cfg = email_cfg["groups"] = {}
+        admin = groups_cfg.get("admin")
+        if not isinstance(admin, dict):
+            admin = groups_cfg["admin"] = {}
+        admin["recipients"] = admins
+    if os.environ.get("DEZHI_MAIL_TO_MEMBER"):
+        groups_cfg = email_cfg.get("groups")
+        if not isinstance(groups_cfg, dict):
+            groups_cfg = email_cfg["groups"] = {}
+        member = groups_cfg.get("member")
+        if not isinstance(member, dict):
+            member = groups_cfg["member"] = {}
+        member["recipients"] = _as_list(os.environ["DEZHI_MAIL_TO_MEMBER"])
     if os.environ.get("DEZHI_ALERT_THRESHOLD"):
         try:
             cfg["alert"]["threshold"] = float(os.environ["DEZHI_ALERT_THRESHOLD"])
@@ -299,6 +322,14 @@ def load_config(path: str | os.PathLike[str] | None = None) -> dict[str, Any]:
 
     # 收件人允许写成字符串（YAML 里用逗号分隔）
     email_cfg["recipients"] = _as_list(email_cfg.get("recipients"))
+    groups_cfg = email_cfg.get("groups")
+    if isinstance(groups_cfg, dict):
+        for group in ("admin", "member"):
+            block = groups_cfg.get(group)
+            if isinstance(block, dict):
+                block["recipients"] = _as_list(block.get("recipients"))
+                if "events" in block:
+                    block["events"] = _as_list(block["events"])
     return cfg
 
 

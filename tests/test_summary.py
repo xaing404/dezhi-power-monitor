@@ -14,6 +14,8 @@ from __future__ import annotations
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 
+import re
+
 import pytest
 
 from dezhi.models import BalanceReading, Room
@@ -365,6 +367,24 @@ def test_format_runtime_units_and_boundaries():
 
 
 # ------------------------------------------------------------ 邮件渲染
+@pytest.mark.parametrize("build,render", [
+    (build_daily_summary, render_daily_summary),
+    (build_weekly_summary, render_weekly_summary),
+])
+def test_short_window_mail_keeps_days_and_basis(store, build, render):
+    for i in range(25):
+        save(store, (Decimal("12.21") + Decimal("3.11") * i / 24).quantize(Decimal(".01")),
+             NOW - timedelta(hours=i))
+    report = build(store, reading("12.21", NOW), now=NOW)
+    assert report["runtime_basis"]["reason"] == "SHORT_WINDOW"
+    _, body, html = render(report)
+    assert "94.2 小时（3.9 天）" in body
+    visible = re.sub(r"<[^>]+>", "", html).replace("&nbsp;", " ")
+    for text in (body, visible):
+        for part in ("94.2 小时", "3.9 天", "按近 24 小时估算", "126 小时"):
+            assert part in text
+
+
 def test_render_daily_summary_contains_fields(store):
     seed_daily(store)
     report = build_daily_summary(store, reading("38.80", NOW), now=NOW)

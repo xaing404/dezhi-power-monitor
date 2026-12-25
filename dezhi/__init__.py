@@ -23,6 +23,7 @@ from .errors import (
     ParamError,
     ParseError,
 )
+from .groups import GROUP_ADMIN, GROUP_MEMBER, GroupRegistry, load_registry
 from .levels import LEVEL_SPECS, LevelConfig, LevelSpec, load_level_config
 from .models import BalanceReading, Room
 from .notify import EmailNotifier
@@ -49,7 +50,7 @@ from .summary import (
     format_runtime,
 )
 
-__version__ = "1.10.0"
+__version__ = "1.14.0"
 
 __all__ = [
     "DezhiService",
@@ -76,6 +77,10 @@ __all__ = [
     "LevelConfig",
     "LEVEL_SPECS",
     "load_level_config",
+    "GroupRegistry",
+    "GROUP_ADMIN",
+    "GROUP_MEMBER",
+    "load_registry",
     "WindowUsage",
     "build_summary",
     "build_daily_summary",

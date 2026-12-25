@@ -107,7 +107,8 @@ def test_build_lease_expiry_cannot_release_or_replay_unknown(ledger, instant):
                                                ("failed", 2, "accepted"), ("accepted", 1, "accepted")])
 def test_summary_delivery_restart(review_cfg, ledger, sample, state, calls, final, monkeypatch):
     sender = mail()
-    svc = SimpleNamespace(store=ledger, notifier=sender)
+    svc = SimpleNamespace(store=ledger, notifier=sender,
+                          notifier_for=lambda kind: sender)
     ledger.save(sample(8))
     monkeypatch.setattr(cli, "_summary_charts", lambda *_: ([], None))
     value = {"failed": NotifyError("SECRET"), "unknown": DeliveryUnknown("SECRET")}.get(state, Delivery(state))
@@ -160,7 +161,8 @@ def test_log_only_suppresses_all_transports(review_cfg, ledger, sample, monkeypa
     post = Mock()
     monkeypatch.setattr(cli.requests, "post", post)
     sender.send = Mock()
-    svc = SimpleNamespace(store=ledger, notifier=sender)
+    svc = SimpleNamespace(store=ledger, notifier=sender,
+                          notifier_for=lambda kind: sender)
     item = sample(0)
     ledger.save(item)
     cli.process_saved_reading(svc, review_cfg, AlertPolicy(review_cfg, ledger), item, sender)
@@ -223,8 +225,53 @@ def test_real_sqlite_lock_recovery_and_no_replay(review_cfg, ledger, sample, mon
     assert len(ledger.history("sample")) == 2
     assert len(ledger.alerts("sample", kind="balance_repeat")) == 2
     assert ledger.meta_get("watch:failure") is None
-    assert sender.send.call_count == 4  # 失联、恢复、两次低余额提醒
+    assert sender.send.call_count == 3  # 失联、恢复、一次低余额提醒
     assert cli.cmd_health(SimpleNamespace(config=None)) == 1  # 固定历史时间已过期
+
+
+@pytest.mark.parametrize("mail_state, retry", [
+    ("failed", True), ("unavailable", True), ("accepted", False),
+    ("partial", False), ("unknown", False), ("skipped", False),
+])
+def test_low_cooldown_retries_only_known_failure(ledger, review_cfg, sample, mail_state, retry):
+    review_cfg["alert"]["levels"]["enabled"] = True
+    policy = AlertPolicy(review_cfg, ledger)
+    event = policy.process(sample("2.80"))[0]
+    for channel, state in (("email", mail_state), ("webhook", "skipped")):
+        assert ledger.begin_delivery(event.alert_id, channel)
+        ledger.finish_delivery(event.alert_id, channel, Delivery(state))
+    assert policy.process(sample("2.70", seconds=1800))[0].notify is retry
+
+
+def test_watch_repeat_cooldowns_do_not_slow_polling(review_cfg, ledger, sample, monkeypatch):
+    review_cfg["alert"]["levels"]["enabled"] = True
+    review_cfg["alert"]["spike"]["enabled"] = False
+    for key in ("daily_summary", "weekly_summary", "morning_summary"):
+        review_cfg["stats"].setdefault(key, {})["enabled"] = False
+    amounts = iter(
+        ["3.00"] + ["2.70"] * 11 + ["1.80", "1.00", "0.85", "0.70", "0.60", "0.30", "0.20", "0.00"]
+    )
+    delays = []
+    sender = mail()
+
+    def collect(**kw):
+        amount = next(amounts, None)
+        if amount is None:
+            raise KeyboardInterrupt
+        item = sample(amount, seconds=sum(delays))
+        ledger.save(item)
+        return item
+
+    svc = SimpleNamespace(store=ledger, notifier=sender, balance=collect)
+    monkeypatch.setattr(cli, "DezhiService", lambda _: svc)
+    monkeypatch.setattr(cli, "load_config", lambda _: review_cfg)
+    monkeypatch.setattr(cli, "time", SimpleNamespace(monotonic=lambda: 0, sleep=delays.append))
+    assert cli.cmd_watch(cli.build_parser().parse_args(["watch", "--interval", "1800"])) == 0
+    assert delays == [1800] * 13 + [1200] * 5 + [600, 600]
+    assert [r["amount"] for r in reversed(ledger.alerts("sample"))] == [
+        "3.00", "1.80", "1.00", "0.60", "0.30", "0.20", "0.00",
+    ]
+    assert sender.send.call_count == 7
 
 
 @pytest.mark.parametrize("floor,expected", [
@@ -260,8 +307,10 @@ def test_watch_changes_poll_and_email_cadence(review_cfg, ledger, sample, monkey
         levels.kind_for(1), levels.kind_for(2), levels.kind_for(3), levels.kind_for(3),
         levels.kind_for(3), levels.kind_for(4), levels.KIND_RECOVERED,
     ]
-    assert sender.send.call_count == len(events)
-    assert all(ledger.delivery_states(event["id"])["email"] == "accepted" for event in events)
+    assert sender.send.call_count == len(events) - 1
+    assert [ledger.delivery_states(event["id"])["email"] for event in reversed(events)] == [
+        "accepted", "accepted", "accepted", "accepted", "skipped", "accepted", "accepted",
+    ]
 
 
 @pytest.mark.parametrize("switch", [True, False])

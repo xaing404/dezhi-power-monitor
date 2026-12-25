@@ -6,8 +6,8 @@
   <meta name="color-scheme" content="dark">
   <meta name="theme-color" content="#090f1b">
   <title>德智用电 · 宿舍用电监测</title>
-  <link rel="stylesheet" href="{{ url_for('static', filename='dashboard.css') }}">
-  <script defer src="{{ url_for('static', filename='dashboard.js') }}"></script>
+  <link rel="stylesheet" href="{{ url_for('static', filename='dashboard.css', v='calibration-1') }}">
+  <script defer src="{{ url_for('static', filename='dashboard.js', v='calibration-1') }}"></script>
 </head>
 <body>
   {% macro icon(path) -%}
@@ -50,9 +50,16 @@
         <p class="metric-note" id="balance-change">较上次 —</p>
       </article>
       <article class="metric runtime-card">
-        <h2>{{ icon('M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0 M12 7v5l3.5 2') }}预计可用时间</h2>
-        <p class="metric-value" id="runtime">—</p>
-        <p class="metric-note" id="runtime-note">按近 7 天日均估算</p>
+        <h2>{{ icon('M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0 M12 7v5l3.5 2') }}采样时预计可用时间</h2>
+        <div class="runtime-values">
+          <span class="metric-value" id="runtime">—</span>
+          <span id="runtime-days" hidden></span>
+        </div>
+        <p class="runtime-until" id="runtime-until" hidden title="北京时间，按最近一次有效采样和耗费速率估算">
+          预计可用到 <time id="runtime-until-time"></time>
+        </p>
+        <p class="metric-note negative" id="recharge-hint" hidden title="按较高用电量预留充值时间，仅供参考"></p>
+        <p class="metric-note" id="runtime-note">按有效采样估算</p>
       </article>
       <article class="metric today-card">
         <h2>{{ icon('M20 10H4 M7 3v4 M17 3v4 M6 5h12q2 0 2 2v12q0 2-2 2H6q-2 0-2-2V7q0-2 2-2 M8 14h2 M14 14h2 M8 17h2') }}今日估算电费</h2>
@@ -69,6 +76,15 @@
         <p class="metric-value" id="average">—</p>
         <p class="metric-note" id="average-note">按有效采样时长折算</p>
       </article>
+    </section>
+
+    <section class="forecast-window" id="forecast-window" aria-label="预计耗尽时间的误差与校准" hidden>
+      <p class="forecast-span">
+        <span>耗尽时间参考范围</span>
+        <strong id="runtime-range"></strong>
+      </p>
+      <p id="range-source"></p>
+      <p id="calibration"></p>
     </section>
 
     <div class="board">

@@ -26,7 +26,8 @@ def test_schedule_and_single_delivery(tmp_path):
     assert not summary.due_summaries({"stats": {"morning_summary": {"enabled": False}}}, END, store)
     sent = []
     notifier = SimpleNamespace(readiness=lambda: (True, ""), send=lambda *args, **kw: sent.append(args))
-    svc = SimpleNamespace(store=store, notifier=notifier)
+    svc = SimpleNamespace(store=store, notifier=notifier,
+                          notifier_for=lambda kind: notifier)
     for delay in (15, 30):
         cli._maybe_summaries(svc, DEFAULTS, point(END + timedelta(minutes=delay), "12"))
     assert len(sent) == 1 and "晨报" in sent[0][0]

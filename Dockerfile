@@ -29,4 +29,4 @@ VOLUME ["/app/.state"]
 
 ENTRYPOINT ["python", "cli.py"]
 HEALTHCHECK --interval=5m --timeout=15s --start-period=2m --retries=2 CMD ["python", "cli.py", "health"]
-CMD ["watch", "--interval", "1800"]
+CMD ["watch"]

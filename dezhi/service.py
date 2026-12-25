@@ -3,19 +3,21 @@
 from __future__ import annotations
 
 import logging
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any
 
 from .auth import Authenticator
 from .balance import BalanceService, to_decimal
 from .client import GatewayClient
 from .config import load_config
+from .consumption import hourly_meter
+from .forecast_log import record_forecast
 from .models import BalanceReading, Room, money_text
 from .errors import ConfigError
 from .notify import EmailNotifier
 from .stats import build_report, fetch_unit_price
 from .store import ReadingStore
-from .summary import build_summary, runtime_forecast, runtime_window
+from .summary import build_summary, runtime_forecast, runtime_max_gap_minutes, runtime_window
 
 log = logging.getLogger("dezhi")
 
@@ -47,7 +49,12 @@ class DezhiService:
 
     @property
     def notifier(self) -> EmailNotifier:
+        """即时告警用：只投递管理员分组。"""
         return EmailNotifier(self.cfg)
+
+    def notifier_for(self, category: str) -> EmailNotifier:
+        """按邮件类别取通知器（morning/daily/weekly 等），成员分组规则在 groups.py。"""
+        return EmailNotifier(self.cfg, category=category)
 
     # ------------------------------------------------------------------ data
     def rooms(self) -> list[Room]:
@@ -89,6 +96,16 @@ class DezhiService:
             )
         if save and reading.amount is not None:
             self.store.save(reading)
+            if hourly_meter(self.cfg) and reading.room:
+                code = reading.room.room_code
+                try:
+                    forecast = runtime_forecast(self.store, code, reading.amount, reading.fetched_at,
+                                                cfg=self.cfg)
+                    record_forecast(self.store, code, reading.amount, reading.fetched_at, forecast,
+                                    max_gap=timedelta(minutes=runtime_max_gap_minutes(self.cfg)))
+                except Exception as exc:
+                    # 余额已落库。校准日志异常不能触发重复取数或阻塞低余额告警。
+                    log.warning("预测核对记录失败（%s）", type(exc).__name__)
         return reading
 
     def report(

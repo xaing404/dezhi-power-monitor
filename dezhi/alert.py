@@ -5,12 +5,11 @@
 **余额**（`process`）
     * 预警线 `alert.threshold`（默认 10 元）→ 写 ALERT，仅日志；
     * 告警线 `alert.mail_threshold`（默认 5 元）→ 写 ALERT + 发邮件；
-    * **不做任何速率 / 数量限制**：每次读数命中阈值就记一条、发一封，
-      不看上次发了什么、金额变没变、隔了多久。
+    * 告警记账与外部投递分开；同档余额未变化时跳过重复邮件。
 
 **低余额高频提醒**（`process` 内前置分支）
     * 余额 ≤ `alert.repeat.threshold`（默认 3 元）时接管余额判定；
-    * **每次读数都发一封邮件**，不再有最小间隔；
+    * 同档金额变化后才再发邮件，不设最小间隔；
     * 默认**突破静默**，余额回升到阈值以上后恢复原两级；
     * 接管期间不再单独触发 10 元 / 5 元档，避免同一读数连发多封。
 
@@ -34,7 +33,7 @@ ok          余额正常或未取到金额，无需告警
 sent        已触发（含静默期补记），渠道结果见 alert_delivery，输出 ``ALERT``
 deferred    静默期命中，已挂起，输出一行 ``DEFER``
 cancelled   挂起后余额恢复，撤销，不输出 ALERT
-suppressed  仅剩静默时段这一种拦截原因
+suppressed  静默时段或四级模式的 1–2 级重复提醒未到期
 ==========  ==========================================================
 """
 
@@ -196,7 +195,7 @@ class AlertPolicy:
         self.mail_threshold = float(section.get("mail_threshold", 5.0))
         self.quiet = parse_quiet_hours(str(section.get("quiet_hours", "") or ""))
         self.defer_in_quiet = bool(section.get("defer_in_quiet", True))
-        # 邮件发送已取消全部速率 / 数量上限：不再读取 min_interval_hours、
+        # 传统模式不再读取 min_interval_hours、
         # repeat.interval_minutes、spike.cooldown_hours —— 配置里即使还留着这些键
         # 也会被忽略，不会再拦截任何一次发送。
         repeat = section.get("repeat", {}) or {}
@@ -297,14 +296,15 @@ class AlertPolicy:
             return AlertDecision(status="suppressed", reason="quiet_hours",
                                  amount=amount, **base)
 
-        # 无速率上限：每条命中阈值的读数都发一封，不再查询上次发送时间
+        # 命中照常记账，邮件是否重复由写入告警时的事务判定。
         detail = {"unlimited": True}
         alert_id = self.store.add_alert(
             room_code, amount, status="sent", reason="repeat_low",
             kind=KIND_REPEAT, detail=detail, created_at=at, sent_at=at,
         )
         return AlertDecision(
-            status="sent", reason="repeat_low", amount=amount, email=True,
+            status="sent", reason="repeat_low", amount=amount,
+            email=self.store.delivery_states(alert_id)["email"] == "pending",
             alert_id=alert_id, detail=detail, **base,
         )
 
@@ -360,7 +360,8 @@ class AlertPolicy:
         self.store.mark_alert_sent(int(row["id"]), sent_at=at, amount=amount)
         return AlertDecision(
             status="sent", reason="deferred_flushed", amount=amount,
-            threshold=limit, kind=kind, email=(kind == KIND_CRITICAL),
+            threshold=limit, kind=kind,
+            email=kind == KIND_CRITICAL and self.store.delivery_states(row["id"])["email"] == "pending",
             alert_id=int(row["id"]), **base,
         )
 
@@ -390,7 +391,6 @@ class AlertPolicy:
                                  amount=amount, **base)
 
         base["threshold"] = limit
-        # 无去重、无最小间隔：金额变没变、隔了多久都不影响本次发送
 
         # 静默时段：挂起或直接丢弃
         if self.in_quiet_hours(at):
@@ -415,7 +415,8 @@ class AlertPolicy:
             kind=kind, created_at=at, sent_at=at,
         )
         return AlertDecision(status="sent", reason=reason, amount=amount,
-                             kind=kind, email=(kind == KIND_CRITICAL),
+                             kind=kind, email=(kind == KIND_CRITICAL and
+                                               self.store.delivery_states(alert_id)["email"] == "pending"),
                              alert_id=alert_id, **base)
 
     # ------------------------------------------------------------- 四级预警
@@ -426,7 +427,7 @@ class AlertPolicy:
         room_code: str,
         room_name: str,
     ) -> list[AlertDecision]:
-        """四级余额预警：命中即发，恢复单独通知。
+        """四级余额预警：仅连续 1–2 级限制各自的重复频率，恢复单独通知。
 
         状态机（``last`` = 该房间已通知等级，None 表示从未通知，0 表示已发过恢复）：
 
@@ -436,11 +437,12 @@ class AlertPolicy:
         无命中 / last 空  ok                  从未告警，或已恢复正常
         无命中 / last>0  holding_level       回升但未到恢复线，保持原等级
         无命中 / 到恢复线 sent(recovered)     充值确认，重置状态
-        命中任意等级      sent(level_N)       **无同级 / 降级抑制，无重复间隔**
+        连续 1–2 级未到期 suppressed          仅限制各档同级提醒
+        其他命中         sent(level_N)       首次、升级及 3–4 级不等待
         ==============  ==================  ================================
 
-        已取消的发送上限：同级不再抑制、降级不再抑制、``repeat_interval_minutes``
-        不再参与判定。命中哪个等级就发哪个等级，状态仍照常落库，供恢复判定使用。
+        沿用持久化的等级和时间，旧的 ``repeat_interval_minutes``
+        不参与判定。抑制读数不刷新上次触发时间。
         """
         conf = self.levels
         amount = reading.amount
@@ -455,6 +457,9 @@ class AlertPolicy:
         last = levels_mod.notified_level(self.store, room_code)
 
         if hit is None:
+            if amount >= conf.recovery_threshold:
+                # 普通成员的下一轮独立于恢复邮件开关、静默时段和管理员邮件回执。
+                self.store.recover_balance_members(room_code, at)
             return [self._evaluate_recovery(amount, last, at, room_code, room_name)]
 
         threshold = conf.threshold_of(hit.level)
@@ -501,11 +506,18 @@ class AlertPolicy:
             room_code, amount, status="sent", reason=reason,
             kind=hit.kind, detail=detail, created_at=at, sent_at=at,
             level_state=(levels_mod.LEVEL_STATE_KEY.format(room=room_code), hit.level),
+            same_level_interval_minutes=self.levels.repeat_interval_of(hit.level),
         )
+        if alert_id is None:
+            return AlertDecision(
+                status="suppressed", reason=f"{hit.key}_repeat_interval", amount=amount, threshold=float(threshold),
+                room_code=room_code, room_name=room_name, at=at, kind=hit.kind, level=hit.level,
+            )
         return AlertDecision(
             status="sent", reason=reason, amount=amount, threshold=float(threshold),
             room_code=room_code, room_name=room_name, at=at, alert_id=alert_id,
-            kind=hit.kind, email=True, detail=detail, level=hit.level,
+            kind=hit.kind, email=self.store.delivery_states(alert_id)["email"] == "pending",
+            detail=detail, level=hit.level,
         )
 
     def _evaluate_recovery(
@@ -569,9 +581,12 @@ class AlertPolicy:
         if not room_code or not getattr(rate, "usable", False):
             return None
         threshold = Decimal(str(self.spike_threshold))
-        if rate.rate is None:
+        if rate.rate is None or not getattr(rate, "new_charge", True):
             return None
-        if getattr(rate, "exact_rate", None) is not None:
+        if getattr(rate, "hourly_meter", False):
+            if rate.exact_rate <= threshold:
+                return None
+        elif getattr(rate, "exact_rate", None) is not None:
             seconds = int((rate.at - rate.prev_at).total_seconds())
             if rate.delta * 3600 <= threshold * seconds:
                 return None

@@ -109,11 +109,11 @@ def test_repeat_ignores_amount_change_is_no_longer_blocked(store):
 
 
 def test_repeat_survives_restart(store):
-    """重启后同样不再受上次发送时间约束。"""
+    """重启后仍记录触发，但同一余额不再发邮件。"""
     AlertPolicy(make_cfg(), store).process(reading("2.90", at(10, 0)))
 
     restarted = AlertPolicy(make_cfg(), store).process(reading("2.90", at(10, 10)))[0]
-    assert restarted.status == "sent"
+    assert restarted.status == "sent" and not restarted.email
     assert len(store.alerts(CODE, kind=KIND_REPEAT)) == 2
 
 

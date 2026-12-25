@@ -77,7 +77,7 @@ alert:
   webhook_kind: generic    # generic | wecom | dingtalk | serverchan
   quiet_hours: "23:00-07:00"   # 空字符串表示不静默
   defer_in_quiet: true     # 静默期命中则挂起，结束后首次运行补记一次
-  # 邮件发送的速率 / 数量上限已全部取消：每次命中阈值都发，不做去重、
+  # 仅四级模式的 1–2 级有各自的重复提醒间隔。传统余额和其他告警
   # 不设最小间隔、不设冷却。min_interval_hours / auth_failure.min_interval_hours /
   # repeat.interval_minutes / spike.cooldown_hours / levels.repeat_interval_minutes
   # 均已移除，配置里残留这些键会被静默忽略。
@@ -101,13 +101,15 @@ alert:
   #   2 级 ≤ urgent   紧急提醒
   #   3 级 ≤ blackout 即将断电
   #   4 级 ≤ exhausted 余额耗尽
-  # 同一读数只命中最高等级；命中即发（同级 / 降级都不再抑制）；
+  # 同一读数只命中最高等级；同档金额不变不重复发邮件，1–2 级另受间隔限制；
   # 已触发等级且余额达到 recovery_threshold 并离开预警区才发恢复通知。
   # 短时高耗 spike 不受影响，仍独立判定。
   levels:
     enabled: true
     low: 3.00
+    low_repeat_interval_minutes: 360  # 仅 1 级重复提醒；0 只取消间隔限制
     urgent: 1.00
+    urgent_repeat_interval_minutes: 60  # 仅 2 级重复提醒；0 只取消间隔限制
     blackout: 0.30
     exhausted: 0.00
     recovery_threshold: 5.00   # 必须 ≥ low，否则会在阈值附近反复发信
@@ -130,6 +132,21 @@ notify:
     timeout: 15
     max_retries: 2             # 仅重试明确未受理的临时故障，提交未知时不重发
     retry_delay_seconds: 1.0   # 第 n 次重试等待 n 倍
+
+    # ── 收件人分组 ────────────────────────────────────────────────
+    # admin 收全部邮件；member 不收早晚报，保留按档去重的四级余额提醒，默认也收周报/月报。
+    # 未配置 groups 时，上面的 recipients 全部视为管理员，
+    # 行为与旧版本一致。运行时分配某个地址属于哪一组：
+    #   python cli.py mail-groups list
+    #   python cli.py mail-groups assign someone@example.invalid member
+    #   python cli.py mail-groups remove someone@example.invalid
+    groups:
+      admin:
+        recipients: []       # 留空回落到上面的 recipients / DEZHI_MAIL_TO
+      member:
+        recipients: []       # 或 .env 的 DEZHI_MAIL_TO_MEMBER
+        events: ["weekly", "monthly"]   # 早晚报仅管理员接收，月报为预留类别
+    groups_file: ".state/mail_groups.json"   # mail-groups 的分配记录
 
 stats:
   timezone: "Asia/Shanghai"
@@ -179,10 +196,12 @@ stats:
     min_rate: 0.01           # 低于此消费率（元/小时）的小时不计消耗
 
 watch:
-  interval_minutes: 30     # 余额正常时的轮询间隔
-  low_interval_minutes: 30 # 四级预警 1 级或传统高频档
-  urgent_interval_minutes: 20   # 四级模式，余额 ≤ 紧急线（默认 1 元）
-  blackout_interval_minutes: 10 # 四级模式，余额严格低于断电线（默认 0.30 元）
+  hourly_meter: true       # 每小时 :45 采集，余额不变则 :50 补查一次
+  interval_minutes: 60     # 关闭 hourly_meter 后使用的普通轮询间隔
+  # 小时表统一采集，下列间隔只在关闭 hourly_meter 时生效。
+  low_interval_minutes: 60
+  urgent_interval_minutes: 60
+  blackout_interval_minutes: 60
   # 频率下限（秒）。0 = 不限制，日请求次数不受任何上限约束。
   # 设成正数可恢复自我保护，例如 300（5 分钟）/ 1800（30 分钟）。
   # 注意：高频轮询可能触发平台风控（token 返回 103），请自行权衡。

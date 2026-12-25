@@ -44,7 +44,7 @@ from zoneinfo import ZoneInfo
 
 from .models import row_amount, CURRENCY_UNITS, number
 from .store import parse_ts
-from .consumption import consumption_intervals
+from .consumption import consumption_intervals, hourly_meter, meter_hour, settled_hours
 
 log = logging.getLogger("dezhi.runtime")
 
@@ -110,6 +110,7 @@ def settings(cfg: dict[str, Any] | None) -> dict[str, Any]:
         except (TypeError, ValueError):
             log.warning("stats.runtime.%s=%r 非法，使用默认 %s", key, raw[key], default)
     s["_tz"] = _safe_zone(str(stats.get("timezone") or "").strip())
+    s["hourly_meter"] = hourly_meter(cfg)
 
     selected = raw.get("mode", DEFAULTS["mode"])
     mode = ("on" if selected else "off") if isinstance(selected, bool) else str(selected).strip().lower()
@@ -327,7 +328,8 @@ def _intervals(rows: Iterable[dict], s: dict[str, Any]) -> tuple[list[dict], lis
             else:
                 skipped_bad += 1
         points.append(dict(row, _ts=stamp))
-    for segment in consumption_intervals(points, timedelta(minutes=s["max_gap_minutes"])):
+    intervals = settled_hours if s.get("hourly_meter") else consumption_intervals
+    for segment in intervals(points, timedelta(minutes=s["max_gap_minutes"])):
         gap = (segment.end - segment.start).total_seconds() / 3600.0
         if segment.spend is None or gap < min_gap:
             continue
@@ -524,7 +526,8 @@ class _Prepared:
 
 def _prepare(store, room_code: str, now: datetime, s: dict[str, Any]) -> _Prepared | None:
     """加载窗口数据并完成区间构造与融合；数据不足返回 None。"""
-    start = now - timedelta(days=s["history_days"])
+    anchor = meter_hour(now) if s.get("hourly_meter") else now
+    start = anchor - timedelta(days=s["history_days"])
     try:
         rows = store.readings_between(room_code, start, now)
     except AttributeError:
@@ -550,7 +553,7 @@ def _prepare(store, room_code: str, now: datetime, s: dict[str, Any]) -> _Prepar
 
     coverage = sum(iv["gap"] for iv in intervals)
 
-    recent_cutoff = now - timedelta(hours=s["recent_hours"])
+    recent_cutoff = anchor - timedelta(hours=s["recent_hours"])
     recent = []
     for iv in intervals:
         if iv["end"] <= recent_cutoff:
@@ -698,6 +701,7 @@ def estimate_time_to_empty(
             prep.coverage_hours, prep.valid_days,
         )
 
+    anchor = meter_hour(now) if s["hourly_meter"] else now
     if method == "recent":
         t50 = float(balance) / prep.r_recent if prep.r_recent else None
         t_cons = t50
@@ -713,17 +717,19 @@ def estimate_time_to_empty(
                 t_cons = t50
     else:
         t50, truncated = _time_to_empty(
-            float(balance), now, prep.daily, prep.profile, prep.scale, s,
+            float(balance), anchor, prep.daily, prep.profile, prep.scale, s,
         )
         t_cons, _trunc_cons = _time_to_empty(
-            float(balance), now, prep.d_p75 or prep.daily, prep.profile, prep.scale_cons, s,
+            float(balance), anchor, prep.d_p75 or prep.daily, prep.profile, prep.scale_cons, s,
         )
         if t_cons is not None and t50 is not None and t_cons > t50:
             # 保守值口径上应不晚于 P50（高消费情景）；数值兜底防画像分位倒挂
             t_cons = t50
 
+    elapsed = (now - anchor).total_seconds() / 3600
     return RuntimeEstimate(
-        t50, t_cons, prep.r_recent, prep.r_hist_now,
+        max(0.0, t50 - elapsed) if t50 is not None else None,
+        max(0.0, t_cons - elapsed) if t_cons is not None else None, prep.r_recent, prep.r_hist_now,
         prep.scale if method == "blend" else None,
         prep.w, _confidence(prep), method, tuple(prep.notes),
         len(prep.recent), len(prep.intervals), prep.coverage_hours, prep.valid_days,

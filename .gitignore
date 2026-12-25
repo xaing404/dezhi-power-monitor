@@ -55,3 +55,18 @@ dist/
 *.tar
 *.tar.gz
 .workbuddy/
+
+# 本地开发说明和私有工具
+AGENTS.md
+/recon/
+/scripts/*watchdog*
+/dezhi/token_recovery.py
+/tests/test_token_recovery.py
+/docs/01-*
+/docs/03-*
+/docs/05-*
+/docs/17-*
+/docs/21-*
+compose.private.yaml
+*.pcap
+*.pcapng

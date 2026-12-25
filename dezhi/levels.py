@@ -14,13 +14,13 @@
 状态机规则：
 
 1. 一次读数只命中**最高**等级：阈值从低到高扫描，第一个满足即返回；
-2. **无同级去重、无降级抑制、无重复间隔** —— 每次读数命中等级就发一封，
-   邮件发送数量不受任何上限约束（已通知等级仍落 ``meta`` 表，仅用于恢复判定）；
+2. 同档余额不变时不重复发邮件。连续命中 1 级或 2 级还受间隔限制（默认 6 小时、1 小时）；
+   首次进档及 3–4 级金额变化不等待。
+   已通知等级与最近触发时间仍落 ``meta`` 表，供冷却与恢复判定；
 3. 余额从正常直接跌到 0.30 以下时，命中的就是 3/4 级，不会补发 1、2 级；
 4. 等级升高（余额继续下降）立即发送升级通知；
 5. 余额回到 ``recovery_threshold`` 以上才发恢复通知，并重置状态；
-6. 余额部分回升但没到恢复线（例如 0.8 → 1.5）时**保持原等级**，
-   只用于恢复判定，不再拦截任何预警邮件；
+6. 余额离开预警区但未到恢复线时保留原等级；回到预警区按当前等级判定；
 7. 静默时段默认不拦截（停电风险优先），可用 ``ignore_quiet_hours=false`` 改回拦截。
 
 本模块只做「算等级 + 读写状态」，发不发邮件由 :class:`dezhi.alert.AlertPolicy` 决定。
@@ -31,6 +31,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal, InvalidOperation
+from math import isfinite
 from typing import Any
 
 from .errors import ConfigError
@@ -140,6 +141,15 @@ class LevelConfig:
     thresholds: tuple[Decimal, Decimal, Decimal, Decimal] = (
         Decimal("3.00"), Decimal("1.00"), Decimal("0.30"), Decimal("0.00"),
     )
+    low_repeat_interval_minutes: float = 360.0
+    urgent_repeat_interval_minutes: float = 60.0
+
+    def repeat_interval_of(self, level: int) -> float:
+        if level == 1:
+            return self.low_repeat_interval_minutes
+        if level == 2:
+            return self.urgent_repeat_interval_minutes
+        return 0.0
 
     def threshold_of(self, level: int) -> Decimal:
         return self.thresholds[int(level) - 1]
@@ -164,6 +174,8 @@ class LevelConfig:
             "recovery_enabled": self.recovery_enabled,
             "recovery_threshold": str(self.recovery_threshold),
             "stale_after_minutes": self.stale_after_minutes,
+            "low_repeat_interval_minutes": self.low_repeat_interval_minutes,
+            "urgent_repeat_interval_minutes": self.urgent_repeat_interval_minutes,
             "low": str(self.thresholds[0]),
             "urgent": str(self.thresholds[1]),
             "blackout": str(self.thresholds[2]),
@@ -177,9 +189,9 @@ def load_level_config(alert_cfg: dict[str, Any] | None) -> LevelConfig:
     校验项：
         * ``0 ≤ exhausted < blackout < urgent < low``（严格递增，否则等级会重叠）；
         * ``recovery_threshold ≥ low``（低于 1 级阈值会让恢复与预警互相打架）；
-        * ``stale_after_minutes > 0``。
+        * ``stale_after_minutes > 0``。两个独立重复间隔均为非负有限数；0 表示每次都发。
 
-    邮件发送的速率 / 数量上限已取消：``repeat_interval_minutes`` 不再读取、
+    1 级和 2 级各用独立重复间隔；旧的 ``repeat_interval_minutes`` 不再读取、
     不再校验，配置里残留该键会被静默忽略（不会抛 ConfigError）。
     """
     section = ((alert_cfg or {}).get("levels") or {})
@@ -211,7 +223,15 @@ def load_level_config(alert_cfg: dict[str, Any] | None) -> LevelConfig:
     if stale <= 0:
         raise ConfigError("alert.levels.stale_after_minutes 必须为正数")
 
+    def load_interval(field: str, default: int) -> float:
+        interval = float(_decimal(section.get(field, default), field=field))
+        if not isfinite(interval) or interval < 0:
+            raise ConfigError(f"alert.levels.{field} 必须是非负有限数")
+        return interval
+
     return LevelConfig(
+        low_repeat_interval_minutes=load_interval("low_repeat_interval_minutes", 360),
+        urgent_repeat_interval_minutes=load_interval("urgent_repeat_interval_minutes", 60),
         enabled=bool(section.get("enabled", False)),
         ignore_quiet_hours=bool(section.get("ignore_quiet_hours", True)),
         recovery_enabled=bool(section.get("recovery_enabled", True)),

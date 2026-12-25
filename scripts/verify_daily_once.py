@@ -24,6 +24,7 @@ LOCAL = timezone(timedelta(hours=8))
 # 2027 年的第一个周日仍属于 2026-W53，下一周是 2027-W01。
 NOW = datetime(2027, 1, 3, 22, 0, tzinfo=LOCAL)
 CFG = {
+    "watch": {"hourly_meter": True, "interval_minutes": 60},
     "stats": {
         "daily_summary": {"enabled": True, "at": "22:00"},
         "weekly_summary": {"enabled": True, "weekday": 6, "at": "22:00"},
@@ -69,14 +70,14 @@ def _reading(now: datetime) -> BalanceReading:
 
 def _worker(db: Path, barrier, result) -> None:
     notifier = _RecordingNotifier(barrier=barrier)
-    svc = SimpleNamespace(store=ReadingStore(db), notifier=notifier)
+    svc = SimpleNamespace(store=ReadingStore(db), notifier_for=lambda kind: notifier)
     _maybe_summaries(svc, CFG, _reading(NOW))
     result.put(notifier.sent)
 
 
 def _verify_retry_and_schedule(store: ReadingStore) -> None:
     notifier = _RecordingNotifier(fail_daily_once=True)
-    svc = SimpleNamespace(store=store, notifier=notifier)
+    svc = SimpleNamespace(store=store, notifier_for=lambda kind: notifier)
     checks = (
         (NOW - timedelta(minutes=1), []),
         (NOW, ["weekly"]),

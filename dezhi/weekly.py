@@ -11,12 +11,20 @@ def weekly_review(store, code, end, *, max_gap, ratio, average, balance, compare
     start = end - timedelta(days=14)
     amounts = [Decimal(0)] * 336
     seconds = [0] * 336
+    gap_cost = [Decimal(0)] * 14
+    gap_seconds = [0] * 14
     group_cost = [Decimal(0), Decimal(0)]
     group_time = [0, 0]
     slot_cost = [Decimal(0)] * 4
     slot_time = [0] * 4
     rows = store.readings_between(code, start - max_gap, end) if code else []
     for part in consumption_intervals(rows, max_gap):
+        # 整段只能记入完整包含它的滚动日，不能据此猜测每个小时的用电。
+        if part.gap_spend is not None and part.start >= start:
+            day = (part.start - start).days
+            if part.end <= start + timedelta(days=day + 1):
+                gap_cost[day] += part.gap_spend
+                gap_seconds[day] += int((part.end - part.start).total_seconds())
         if part.spend is None:
             continue
         duration = int((part.end - part.start).total_seconds())
@@ -39,8 +47,10 @@ def weekly_review(store, code, end, *, max_gap, ratio, average, balance, compare
             cursor = stop
 
     def total(offset, length):
-        if sum(seconds[offset:offset + length]) >= length * 3600 * ratio:
-            return money_text(sum(amounts[offset:offset + length]))
+        day = offset // 24
+        extra = gap_seconds[day] if length == 24 else 0
+        if sum(seconds[offset:offset + length]) + extra >= length * 3600 * ratio:
+            return money_text(sum(amounts[offset:offset + length]) + (gap_cost[day] if extra else 0))
         return None
 
     def group_average(group, days):

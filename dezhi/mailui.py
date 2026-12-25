@@ -187,6 +187,7 @@ def hero(
     status: str = "brand",
     caption: str = "",
     secondary: tuple[str, str, str] | None = None,
+    secondary_detail: tuple[str, str] | None = None,
 ) -> str:
     """通常并排，金额或辅助指标过长时改为上下排版，不截断数字。"""
     color = EMPHASIS.get(status, INK)
@@ -212,12 +213,21 @@ def hero(
             f'padding-left:10px;border-left:1px solid {LINE};width:52%;'
         )
         second_size = FS_VALUE if secondary_width <= 10 else FS_VALUE - 3
+        detail_html = ""
+        if secondary_detail:
+            # 窄屏让标签和时点分成两行；别把日期挤到余额或页眉的采样时间里。
+            detail_html = (
+                f'<div style="padding:3px 0;color:{INK_SOFT};font-size:{FS_SUB}px;line-height:1.5;">'
+                f'<span style="display:inline-block;">{esc(secondary_detail[0])}</span> '
+                f'<strong style="display:inline-block;max-width:100%;word-break:normal;color:{INK};">'
+                f'{esc(secondary_detail[1])}</strong></div>'
+            )
         second_cell = (
             ('</tr><tr>' if stacked else '')
             + f'<td valign="top" style="{second_style}{WRAP}">'
             f'<div style="color:{INK_SOFT};font-size:{FS_LABEL}px;line-height:1.4;">{esc(second_label)}</div>'
             f'<div style="color:{INK};font-size:{second_size}px;font-weight:700;line-height:1.4;padding-top:3px;">'
-            f'{_stat_text(second_value)}</div>'
+            f'{_stat_text(second_value)}</div>{detail_html}'
             f'<div style="color:{MUTED};font-size:{FS_SUB}px;line-height:1.5;word-break:keep-all;">'
             f'{_stat_text(second_note)}</div>'
             '</td>'

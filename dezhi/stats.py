@@ -6,7 +6,7 @@
                   todayElectricUsed 随余额响应免费带回；电价来自
                   getElectricUnitPrice，缓存 stats.unit_price_ttl_hours 小时。
 
-    最近一小时  = (满足最小间隔的上一笔余额 − 当前余额) / 间隔小时数
+    最近一小时  = 小时表比较相邻扣费周期；其他表按实测间隔折算
                   平台的 2 小时桶是「累计到现在」的，不能当完整桶用，
                   所以短时速率只能靠本地读数差分。间隔过短（噪声）或过长
                   （错过巡检）都返回不可用，不猜。
@@ -26,6 +26,7 @@ from decimal import Decimal
 from typing import Any
 
 from .balance import to_decimal
+from .consumption import hourly_meter as uses_hourly_meter, meter_hour
 from .models import Room, row_amount, cents, currency_amount
 from .store import ReadingStore, parse_ts
 from .summary import (
@@ -56,6 +57,8 @@ class HourlyRate:
     prev_at: datetime | None = None
     at: datetime | None = None
     exact_rate: Decimal | None = None
+    hourly_meter: bool = False
+    new_charge: bool = True
 
     @property
     def usable(self) -> bool:
@@ -68,6 +71,8 @@ class HourlyRate:
             "exact_rate": str(self.exact_rate) if self.exact_rate is not None else None,
             "gap_minutes": round(self.gap_minutes, 1) if self.gap_minutes is not None else None,
             "status": self.status,
+            "hourly_meter": self.hourly_meter,
+            "new_charge": self.new_charge,
             "prev_at": self.prev_at.isoformat(timespec="seconds") if self.prev_at else None,
             "at": self.at.isoformat(timespec="seconds") if self.at else None,
         }
@@ -174,6 +179,49 @@ def _label(raw: str, granularity: str) -> str:
     return raw
 
 
+def _meter_rate(store, code, curr, at, minimum, maximum):
+    """本周期与上个周期比较。补读只更新展示，不重复告警。"""
+    edge = meter_hour(at)
+    after = row_amount(curr)
+    if after is None:
+        return HourlyRate(None, None, None, "insufficient_data")
+    rows = store.readings_between(code, edge - timedelta(hours=1), at)
+    # 同周期最后一笔扣费才是检测终点。晚些时候的补读沿用原观测间隔。
+    observed = at
+    newer = after
+    baseline = None
+    for row in reversed(rows[:-1]):
+        stamp, amount = row["_ts"], row_amount(row)
+        span = (observed - stamp).total_seconds() / 60
+        cycle = meter_hour(stamp)
+        # 上个周期可能也有补扣，不能退到补扣前的高余额。
+        if baseline is not None and amount != baseline[1]:
+            break
+        if amount is None:
+            return HourlyRate(None, None, span, "insufficient_data", stamp, at)
+        if amount < newer:
+            return HourlyRate(None, amount - newer, span, "recharge", stamp, at)
+        if cycle == edge and amount == after:
+            observed = stamp
+        if cycle < edge:
+            baseline = stamp, amount, span
+            if span >= minimum:
+                break
+        newer = amount
+    if baseline is None:
+        return HourlyRate(None, None, None, "insufficient_data")
+    stamp, before, span = baseline
+    if span > maximum:
+        return HourlyRate(None, None, span, "stale", stamp, observed)
+    if span < minimum:
+        return HourlyRate(None, None, span, "too_close", stamp, at)
+    delta = before - after
+    if not delta:
+        return HourlyRate(None, delta, span, "unchanged", stamp, at)
+    return HourlyRate(cents(delta), delta, span, "ok", stamp, observed, delta,
+                      hourly_meter=True, new_charge=observed == at)
+
+
 def hourly_rate(
     store: ReadingStore,
     room_code: str,
@@ -182,6 +230,7 @@ def hourly_rate(
     min_gap_minutes: float = 20,
     max_gap_minutes: float = 90,
     now: datetime | None = None,
+    hourly_meter: bool = False,
 ) -> HourlyRate:
     """用最近一笔达到最小间隔的读数估算「最近一小时」的费用速率。
 
@@ -197,6 +246,8 @@ def hourly_rate(
     if t_curr is None or t_prev is None:
         return HourlyRate(None, None, None, "insufficient_data")
     gap_minutes = (t_curr - t_prev).total_seconds() / 60.0
+    if hourly_meter and 0 < gap_minutes <= max_gap_minutes:
+        return _meter_rate(store, room_code, curr, t_curr, min_gap_minutes, max_gap_minutes)
     if 0 < gap_minutes < min_gap_minutes <= max_gap_minutes:
         # 高频轮询仍需跨足够长的时间来计算速率。向前找起点时，不能跨过
         # 无效读数或可见充值，否则两端净差会掩盖中途的余额变化。
@@ -275,6 +326,7 @@ class DayUsage:
     counts_for_average: bool
     max_gap_minutes: float | None = None
     coverage_seconds: int = 0
+    gap_seconds: int = 0
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -283,6 +335,7 @@ class DayUsage:
             "kwh": str(self.kwh) if self.kwh is not None else None,
             "samples": self.samples,
             "coverage_hours": round(self.coverage_hours, 2),
+            "gap_seconds": self.gap_seconds,
             "sufficient": self.sufficient,
             "is_today": self.is_today,
             "counts_for_average": self.counts_for_average,
@@ -328,7 +381,7 @@ def daily_series(
 ) -> list[DayUsage]:
     """最近 N 个自然日（含今天）的每日用电与电费。
 
-    按日累计有效区间的消费和覆盖，排除断档和可见充值区间。
+    按日累计有效区间及核对通过的整段断采，排除其他断档和可见充值区间。
     单日有效覆盖低于该窗口的 75% 时标记数据不足。
 
     今日窗口是 00:00 → now 的部分窗口，覆盖率按已过时长算；不足 8 小时的数据
@@ -349,7 +402,7 @@ def daily_series(
             continue
         window_hours = (end - start).total_seconds() / 3600.0
         # 当天第一笔可由昨日末条与今日首条共同覆盖，仍需有效区间和覆盖率达标。
-        usage = window(store, room_code, start, end, min_samples=1,
+        usage = window(store, room_code, start, end, min_samples=1, include_gaps=True,
                        max_gap_minutes=max_gap_minutes, through=local_now)
         spend = usage.spend if usage.sufficient else None
         is_today = day == today
@@ -368,6 +421,7 @@ def daily_series(
             counts_for_average=counts,
             max_gap_minutes=usage.max_gap_minutes,
             coverage_seconds=usage.coverage_seconds,
+            gap_seconds=usage.gap_seconds,
         ))
     return out
 
@@ -421,6 +475,7 @@ def build_report(
         store,
         room_code,
         now=moment,
+        hourly_meter=uses_hourly_meter(cfg),
         window_minutes=int(spike_cfg.get("window_minutes", 60)),
         min_gap_minutes=float(spike_cfg.get("min_gap_minutes", 20)),
         max_gap_minutes=float(spike_cfg.get("max_gap_minutes", 90)),

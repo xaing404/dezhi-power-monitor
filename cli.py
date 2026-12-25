@@ -9,13 +9,16 @@
     python cli.py alerts --room YOUR_ROOM_CODE
     python cli.py notify-test            # 发一封测试邮件，验证 SMTP
     python cli.py probe                  # 探测候选端点，输出判定表
-    python cli.py watch --interval 1800  # 常驻监控（余额 + 短时高耗）
+    python cli.py watch                  # 常驻监控（余额 + 短时高耗）
+    python cli.py poll-stats             # 只读查看最近 24 小时主查与补查统计
     python cli.py maintenance --days 90  # 清理 90 天前的读数与告警
 """
 
 from __future__ import annotations
 
 import argparse
+from functools import cache
+import hashlib
 import json
 import logging
 import sqlite3
@@ -31,12 +34,14 @@ import requests
 
 from dezhi import AlertDecision, AlertPolicy, DezhiService, EmailNotifier, load_config, to_decimal
 from dezhi import levels as levels_mod
+from dezhi import groups as groups_mod
 from dezhi import summary as summary_mod
 from dezhi.alert import KIND_CRITICAL, KIND_REPEAT, KIND_SPIKE
 from dezhi.client import dump, redact
+from dezhi.consumption import hourly_meter, POLL_MINUTE, RETRY_MINUTE
 from dezhi.digest import build_digest
 from dezhi.errors import DeliveryUnknown, AuthError, ConfigError, DezhiError, NotifyError
-from dezhi.models import BalanceReading, Room, row_amount, money_text
+from dezhi.models import BalanceReading, Room, row_amount, money_text, currency_amount
 from dezhi.notify import (
     Delivery,
     render_alert,
@@ -51,6 +56,7 @@ from dezhi.notify import (
 )
 from dezhi import runtime as runtime_mod
 from dezhi.probe import PRESETS, probe_many, summarize
+from dezhi.polling import format_poll_stats, poll_stats, record_poll
 from dezhi.stats import format_trend, hourly_rate
 from dezhi.store import ReadingStore, parse_ts
 
@@ -60,6 +66,7 @@ RATE_STATUS_HINTS = {
     "too_close": "间隔过短，稍后再测",
     "stale": "间隔过长，巡检断档",
     "recharge": "余额未下降（充值或抄表延迟）",
+    "unchanged": "本周期尚未观察到扣费",
     "insufficient_data": "样本不足",
 }
 
@@ -115,13 +122,7 @@ def _receipt(result) -> Delivery:
     return result if isinstance(result, Delivery) else Delivery("unknown")
 
 
-def _send_level_email(
-    cfg: dict[str, Any],
-    decision: AlertDecision,
-    notifier: EmailNotifier,
-    reading,
-    store,
-) -> Delivery:
+def _level_email_content(cfg: dict[str, Any], decision: AlertDecision, reading, store):
     """四级预警邮件：统计 + 图表 + 卡片模板；任何增强步骤失败都退回文字邮件。"""
     level = None
     threshold = None
@@ -144,11 +145,70 @@ def _send_level_email(
         logging.error("预警增强内容生成失败，保留原决策 %s", type(exc).__name__)
         subject = decision.message()
         body = f"{subject}\n阈值 {decision.threshold:.2f} 元\n采样时间 {reading.fetched_at.isoformat()}"
+        return subject, body, None, None
+    return subject, body, html, images
+
+
+def _submit_level_copy(notifier, content) -> Delivery:
+    subject, body, html, images = content
+    if html is None:
         return _receipt(notifier.send(subject, body, None))
     return _receipt(notifier.send(subject, body, html, images=images))
 
 
-def _spike_baseline(store, reading) -> dict[str, Any] | None:
+def _send_balance_level_email(cfg, decision, notifier: EmailNotifier, reading, store) -> Delivery:
+    """余额提醒：管理员路径的回执照旧，普通成员按档逐人去重、单独发送。"""
+    admins, members = notifier.registry.balance_alert_recipients()
+
+    @cache
+    def content():
+        return _level_email_content(cfg, decision, reading, store)
+
+    def deliver(target) -> Delivery:
+        try:
+            return _submit_level_copy(target, content())
+        except DeliveryUnknown:
+            logging.error("余额预警邮件受理结果未知，不重试本次投递")
+            return Delivery("unknown")
+        except NotifyError as exc:
+            logging.error("余额预警邮件未受理：%s", type(exc).__name__)
+            return Delivery("failed", type(exc).__name__)
+        except Exception as exc:
+            logging.error("余额预警邮件受理结果未知，不重试本次投递：%s", type(exc).__name__)
+            return Delivery("unknown", type(exc).__name__)
+
+    # 保留正常发件顺序和管理员的 To；成员的地址绝不放入管理员邮件。
+    admin = notifier if notifier.recipients == admins else notifier.for_recipients(admins)
+    ready, why = admin.readiness()
+    result = Delivery("unavailable")
+    if ready:
+        result = deliver(admin)
+    elif admins or not members:
+        logging.warning("邮件未发送：%s", why)
+
+    room_code, event_id = decision.room_code, decision.alert_id
+    if not room_code or not event_id:
+        return result
+    if decision.level == 3:
+        begin, finish = store.begin_blackout_member, store.finish_blackout_member
+    else:
+        begin, finish = store.begin_balance_member, store.finish_balance_member
+    for address in members:
+        target = notifier.for_recipients([address], private=True)
+        if not target.readiness()[0]:
+            continue
+        recipient_key = hashlib.sha256(address.encode("utf-8")).hexdigest()
+        try:
+            if begin(room_code, recipient_key, event_id):
+                receipt = deliver(target)
+                finish(room_code, recipient_key, event_id, receipt.state)
+        except sqlite3.Error as exc:
+            # 占位失败不发；结算失败留作未知，不让下一轮重发给该成员。
+            logging.error("普通成员余额提醒投递记录不可用：%s", type(exc).__name__)
+    return result
+
+
+def _spike_baseline(store, reading, cfg=None, *, through=None) -> dict[str, Any] | None:
     """短时高耗邮件用的「平时用电水平」：近 7 天日均 ÷ 24 = 元/小时。
 
     历史不足时返回 ``None``，模板会写「暂无法对比平时用电水平」——
@@ -161,10 +221,10 @@ def _spike_baseline(store, reading) -> dict[str, Any] | None:
         return None
     try:
         previous = store.previous(room_code, reading.fetched_at)
-        end = parse_ts(previous["fetched_at"]) if previous else None
+        end = through or (parse_ts(previous["fetched_at"]) if previous else None)
         if end is None:
             return None
-        usage = summary_mod.runtime_window(store, room_code, 7, end)
+        usage = summary_mod.runtime_window(store, room_code, 7, end, cfg=cfg)
         burn = summary_mod.runtime_daily_average(usage)
     except Exception as exc:  # noqa: BLE001 - 基线只是增强
         logging.debug("高耗基线计算失败：%s", exc)
@@ -219,6 +279,14 @@ def deliver_email(
     """按策略决定是否发信，并返回受理证据。"""
     if not decision.email or not getattr(notifier, "enabled", True):
         return Delivery("skipped")
+    if (decision.level in levels_mod.LEVEL_BY_NUMBER
+            and decision.kind == levels_mod.kind_for(decision.level)
+            and store is not None and isinstance(notifier, EmailNotifier)):
+        return _send_balance_level_email(cfg, decision, notifier, reading, store)
+    if decision.kind == levels_mod.KIND_RECOVERED and isinstance(notifier, EmailNotifier):
+        admins, members = notifier.registry.balance_alert_recipients()
+        if members:
+            notifier = notifier.for_recipients([*admins, *members], blind=True)
     ready, why = notifier.readiness()
     if not ready:
         logging.warning("邮件未发送：%s", why)
@@ -227,12 +295,12 @@ def deliver_email(
         if decision.level is not None or decision.kind == levels_mod.KIND_RECOVERED:
             if store is None:
                 raise RuntimeError("缺少 store，无法生成统计与图表")
-            return _send_level_email(cfg, decision, notifier, reading, store)
+            return _submit_level_copy(notifier, _level_email_content(cfg, decision, reading, store))
         balance_chart = _mail_balance_chart(cfg, store, reading)
         if decision.kind == KIND_SPIKE and rate is not None:
             subject, body, html = render_spike(
                 reading, cfg, rate,
-                baseline=_spike_baseline(store, reading),
+                baseline=_spike_baseline(store, reading, cfg, through=getattr(rate, "prev_at", None)),
                 balance_chart=balance_chart,
             )
         elif decision.kind == KIND_REPEAT:
@@ -251,6 +319,7 @@ def deliver_email(
                 reading, cfg, level="critical", rate=rate,
                 days_left=days_left, hours_left=hours_left, balance_chart=balance_chart,
                 runtime_basis=(context or {}).get("runtime_basis"),
+                runtime_until=(context or {}).get("runtime_until"),
             )
         return _receipt(notifier.send(subject, body, html))
     except DeliveryUnknown:
@@ -397,6 +466,7 @@ def check_reading(
             svc.store,
             room_code,
             now=reading.fetched_at,
+            hourly_meter=hourly_meter(cfg),
             window_minutes=int(spike_cfg.get("window_minutes", 60)),
             min_gap_minutes=float(spike_cfg.get("min_gap_minutes", 20)),
             max_gap_minutes=float(spike_cfg.get("max_gap_minutes", 90)),
@@ -407,13 +477,18 @@ def check_reading(
     return decisions, rate
 
 
+def _forecast_for(svc: DezhiService, reading, days: int = 7) -> summary_mod.RuntimeForecast:
+    room_code = reading.room.room_code if reading.room else ""
+    amount = currency_amount(reading.amount, reading.unit, reading.status)
+    return summary_mod.runtime_forecast(svc.store, room_code, amount, reading.fetched_at,
+                                        cfg=svc.cfg, days=days)
+
+
 def runtime_for(
     svc: DezhiService, reading, days: int = 7
 ) -> tuple[float | None, float | None]:
     """按最近 days 天日均消费估算可用时长，返回 ``(天数, 小时数)``。"""
-    room_code = reading.room.room_code if reading.room else ""
-    return summary_mod.runtime_forecast(svc.store, room_code, reading.amount, reading.fetched_at,
-                                        cfg=svc.cfg, days=days).time_left
+    return _forecast_for(svc, reading, days).time_left
 
 
 def unify_runtime_caliber(
@@ -472,13 +547,13 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     print(f"mail_threshold: {alert_cfg.get('mail_threshold')} 元（告警，发邮件）")
     print(f"quiet_hours  : {alert_cfg.get('quiet_hours') or '(不静默)'}")
     print(f"defer        : {alert_cfg.get('defer_in_quiet')}")
-    print("rate_limit   : 已取消（日请求次数与邮件发送条数均不受任何上限约束）")
+    print("rate_limit   : 已取消（无全局日上限；四级预警的 1–2 级重复间隔见下方）")
     print(f"spike        : {'on' if spike.get('enabled') else 'off'} "
           f"{spike.get('threshold')} 元/小时，窗口 {spike.get('window_minutes')} 分钟，"
           f"静默{'不生效' if spike.get('ignore_quiet_hours') else '生效'}")
     repeat = alert_cfg.get("repeat", {}) or {}
     print(f"repeat       : {'on' if repeat.get('enabled', True) else 'off'} "
-          f"{float(repeat.get('threshold', 3.0)):.2f} 元 / 每次命中即发，"
+          f"{float(repeat.get('threshold', 3.0)):.2f} 元 / 同余额不重复发邮件，"
           f"静默{'不生效' if repeat.get('ignore_quiet_hours', True) else '生效'}")
     try:
         lv = levels_mod.load_level_config(alert_cfg)
@@ -486,15 +561,19 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         print(f"levels       : {'on' if lv.enabled else 'off'} "
               f"1级≤{lv.threshold_of(1)} 2级≤{lv.threshold_of(2)} "
               f"3级≤{lv.threshold_of(3)} 4级≤{lv.threshold_of(4)} 元；"
-              f"恢复线 {lv.recovery_threshold} 元；命中即发（无同级抑制）")
+              f"恢复线 {lv.recovery_threshold} 元；重复间隔 1 级 {lv.low_repeat_interval_minutes:g} 分钟，"
+              f"2 级 {lv.urgent_repeat_interval_minutes:g} 分钟，3–4 级不设间隔，余额不变不重复发邮件")
     except ConfigError as exc:
         print(f"levels       : 配置非法 - {exc}")
     watch_cfg = cfg.get("watch", {}) or {}
     _floor = int(float(watch_cfg.get("min_interval_seconds", 0) or 0))
-    print(f"watch        : 正常 {watch_cfg.get('interval_minutes', 30)} 分钟，"
-          f"低余额 {watch_cfg.get('low_interval_minutes', 30)} 分钟，"
-          f"四级模式紧急档 {watch_cfg.get('urgent_interval_minutes', 20)} 分钟，"
-          f"低于断电线 {watch_cfg.get('blackout_interval_minutes', 10)} 分钟，"
+    schedule = (f"全档每小时第 {POLL_MINUTE} 分钟，持平时第 {RETRY_MINUTE} 分钟补查一次"
+                if hourly_meter(cfg) else
+                f"正常 {watch_cfg.get('interval_minutes', 30)} 分钟，"
+                f"低余额 {watch_cfg.get('low_interval_minutes', 30)} 分钟，"
+                f"紧急档 {watch_cfg.get('urgent_interval_minutes', 20)} 分钟，"
+                f"低于断电线 {watch_cfg.get('blackout_interval_minutes', 10)} 分钟")
+    print(f"watch        : {schedule}，"
           f"频率下限 {'无限制' if _floor <= 0 else str(_floor) + ' 秒'}")
     stats_cfg = cfg.get("stats", {}) or {}
     morning = stats_cfg.get("morning_summary", {}) or {}
@@ -527,6 +606,11 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     print(f"email        : {'就绪' if ready else '未就绪'}  {notifier.mask()}")
     if not ready:
         print(f"               原因：{why}")
+    mail_groups = groups_mod.load_registry(cfg).summary()
+    print(f"mail_groups  : 管理员 {len(mail_groups['groups'][groups_mod.GROUP_ADMIN])} 人 / "
+          f"普通成员 {len(mail_groups['groups'][groups_mod.GROUP_MEMBER])} 人"
+          f"（成员常规订阅：{'、'.join(mail_groups['events'][groups_mod.GROUP_MEMBER]) or '无'}；"
+          "四级余额提醒同一轮每档一次）")
     print()
     print("== 解析路径 ==")
     for p in cfg["parse"]["amount_paths"][:8]:
@@ -581,7 +665,11 @@ def process_saved_reading(svc, cfg, policy, reading, notifier):
         if any(d.kind == KIND_REPEAT and d.notify for d in decisions):
             context = summary_mod.repeat_context(svc.store, reading, unit_price=reading.unit_price, cfg=cfg)
         if any(d.kind == KIND_CRITICAL and d.email for d in decisions):
-            fallback = runtime_for(svc, reading)
+            forecast = _forecast_for(svc, reading)
+            fallback = forecast.time_left
+            if context is None:
+                context = {"runtime_basis": forecast.as_dict(),
+                           "runtime_until": forecast.mail_until(reading.fetched_at, cfg=cfg)}
     except (ArithmeticError, ValueError, sqlite3.Error) as exc:
         logging.warning("告警统计不可用，保留基础提醒 %s", type(exc).__name__)
     days, hours = unify_runtime_caliber(context, fallback)
@@ -620,7 +708,8 @@ def cmd_report(args: argparse.Namespace) -> int:
     rate = report["hourly_rate"]
     rate_text = "-"
     if rate.get("rate"):
-        rate_text = (f"{rate['rate']} 元/小时（{rate['gap_minutes']:.0f} 分钟，"
+        basis = "一个扣费周期，采样间隔 " if rate.get("hourly_meter") else ""
+        rate_text = (f"{rate['rate']} 元/小时（{basis}{rate['gap_minutes']:.0f} 分钟，"
                      f"{rate['delta']} 元）")
     elif rate.get("status") not in (None, "ok"):
         status = str(rate["status"])
@@ -645,6 +734,8 @@ def cmd_report(args: argparse.Namespace) -> int:
     window_text = f"（近 {window_hours} 小时）" if window_hours else ""
     print(f"估算日均消耗  {burn_text} 元/天{window_text}")
     print(f"预计可用      {report.get('runtime_text') or '-'}")
+    if basis.get("recharge_hint"):
+        print(f"充值参考      {basis['recharge_hint']}")
     if basis.get("note"):
         print(f"估算依据      {basis['note']}")
     print()
@@ -693,7 +784,8 @@ def _submit_manual(notifier, subject, body, html, **kwargs):
 
 def cmd_notify_test(args: argparse.Namespace) -> int:
     cfg = load_config(args.config)
-    notifier = EmailNotifier(cfg)
+    # 通道自检发给全部分组，避免「只配了成员组时无法验证 SMTP」。
+    notifier = EmailNotifier(cfg, category=None)
     ready, why = notifier.readiness()
     print(f"通道        : {notifier.mask()}")
     if not ready:
@@ -702,6 +794,9 @@ def cmd_notify_test(args: argparse.Namespace) -> int:
     # 测试邮件是唯一显示完整收发地址的地方，方便确认新增收件人
     print(f"发件账号    : {notifier.username}")
     print(f"收件人      : {', '.join(notifier.recipients)}")
+    groups = notifier.registry.summary()["groups"]
+    print(f"分组        : 管理员 {len(groups[groups_mod.GROUP_ADMIN])} 人 / "
+          f"普通成员 {len(groups[groups_mod.GROUP_MEMBER])} 人")
 
     if getattr(args, "chart", False):
         return _notify_test_chart(cfg, notifier)
@@ -765,6 +860,62 @@ def _notify_test_chart(cfg: dict[str, Any], notifier: EmailNotifier) -> int:
     return 0
 
 
+def cmd_mail_groups(args: argparse.Namespace) -> int:
+    """查看 / 分配邮件收件人分组：普通成员收晚报，按档去重收余额预警。"""
+    cfg = load_config(args.config)
+    section = cfg.get("notify", {}).get("email", {})
+    if not isinstance(section.get("groups"), dict) or not section.get("groups"):
+        print("未配置 notify.email.groups；请先在 config.yaml 声明 admin / member 两组"
+              "（模板见 config.example.yaml）")
+        print("提示：未配置分组时 recipients 全部视为管理员，行为与旧版本一致。")
+        return 2
+
+    registry = groups_mod.load_registry(cfg)
+    if args.action == "list":
+        data = registry.summary()
+        if args.json:
+            print(dump(data))
+            return 0
+        print(f"分组文件    : {data['file'] or '(未配置)'}")
+        for group in groups_mod.GROUPS:
+            scopes = data["events"][group]
+            events = "全部" if groups_mod.ALL_EVENTS in scopes else ("、".join(scopes) or "无")
+            members = ", ".join(data["groups"][group]) or "(空)"
+            print(f"{group:7}（{groups_mod.GROUP_LABELS[group]}） 事件={events}")
+            print(f"        地址={members}")
+        return 0
+
+    address = groups_mod.normalize(args.address)
+    if not address:
+        print("用法: python cli.py mail-groups assign <邮箱> admin|member")
+        print("      python cli.py mail-groups remove <邮箱>")
+        return 2
+
+    if args.action == "assign":
+        if not args.group:
+            print("用法: python cli.py mail-groups assign <邮箱> admin|member")
+            return 2
+        try:
+            previous = registry.assign(address, args.group)
+        except ConfigError as exc:
+            print(f"分配失败    : {exc}")
+            return 2
+        path = registry.save()
+        label = groups_mod.GROUP_LABELS[args.group]
+        moved = f"，原分组 {previous}" if previous and previous != args.group else ""
+        print(f"已分配      : {address} -> {args.group}（{label}）{moved}")
+        print(f"已保存      : {path}")
+        return 0
+
+    if registry.unassign(address):
+        path = registry.save()
+        print(f"已取消分配  : {address}（回到配置里的默认分组）")
+        print(f"已保存      : {path}")
+    else:
+        print(f"无显式分配  : {address}（当前按配置分组）")
+    return 0
+
+
 def cmd_summary(args: argparse.Namespace) -> int:
     cfg = load_config(args.config)
     svc = DezhiService(cfg)
@@ -791,7 +942,7 @@ def cmd_summary(args: argparse.Namespace) -> int:
         print("\n（未发送；加 --send 才会投递邮件）")
         return 0
 
-    notifier = svc.notifier
+    notifier = svc.notifier_for(args.kind)
     ready, why = notifier.readiness()
     if not ready:
         print(f"未发送      : {why}")
@@ -924,12 +1075,13 @@ def _maybe_summaries(svc: DezhiService, cfg: dict[str, Any], reading) -> None:
     due = summary_mod.due_summaries(cfg, now, svc.store)
     if not due:
         return
-    notifier = svc.notifier
-    ready, why = notifier.readiness()
-    if not ready:
-        logging.warning("汇总未发送（%s）：%s", "/".join(due), why)
-        return
     for kind in due:
+        # 按类别取收件人：晨报/日报/周报各按分组规则投递，互不牵连。
+        notifier = svc.notifier_for(kind)
+        ready, why = notifier.readiness()
+        if not ready:
+            logging.warning("汇总未发送（%s）：%s", kind, why)
+            continue
         ticket = svc.store.start_summary(*summary_mod._dedup_value(kind, now), now)
         if ticket is None:
             logging.info("汇总本周期已有占位，跳过 kind=%s at=%s", kind, now.isoformat())
@@ -1013,9 +1165,32 @@ def cmd_health(args):
     return int(age is None or not 0 <= age <= max(60, 2 * period) or bool(report))
 
 
-def _sleep_seconds(cfg, started, elapsed, interval, floor):
+def cmd_poll_stats(args):
+    cfg = load_config(args.config)
+    now = parse_ts(args.at) if args.at else datetime.now().astimezone()
+    if now is None:
+        raise ConfigError("请提供 ISO 格式的统计截止时间")
+    try:
+        store = ReadingStore(cfg["storage"]["sqlite"], readonly=True)
+        stats = poll_stats(store, cfg["room"]["code"], summary_mod.business_time(cfg, now))
+    except (OSError, sqlite3.Error) as exc:
+        print(f"查询采集统计失败 {type(exc).__name__}", file=sys.stderr)
+        return 1
+    print(json.dumps(stats, ensure_ascii=False) if args.json else format_poll_stats(stats))
+    return 0
+
+
+def _sleep_seconds(cfg, started, elapsed, interval, floor, *, fixed=False, recheck=False):
     wake = summary_mod.next_summary_wake(cfg, started)
     remaining = interval - elapsed
+    if hourly_meter(cfg) and not fixed:
+        local = summary_mod.business_time(cfg, started)
+        target = local.replace(minute=POLL_MINUTE, second=0, microsecond=0)
+        if target <= local:
+            target += timedelta(hours=1)
+        if recheck and POLL_MINUTE <= local.minute < RETRY_MINUTE:
+            target = local.replace(minute=RETRY_MINUTE, second=0, microsecond=0)
+        remaining = min(remaining, (target - local).total_seconds() - elapsed)
     if wake:
         remaining = min(remaining, (wake - started).total_seconds() - elapsed)
     return max(0.0, remaining, floor - elapsed)
@@ -1050,26 +1225,31 @@ def cmd_watch(args: argparse.Namespace) -> int:
     policy = AlertPolicy(cfg, svc.store)
     notifier = svc.notifier
     watch_cfg = cfg.get("watch", {}) or {}
+    aligned = hourly_meter(cfg) and args.interval is None
     normal = args.interval if args.interval is not None else int(
         float(watch_cfg.get("interval_minutes", 30) or 30) * 60
     )
-    low = args.low_interval if args.low_interval is not None else int(
-        float(watch_cfg.get("low_interval_minutes", 30) or 30) * 60
-    )
+    if aligned:
+        normal = 3600
     # 频率下限已取消：默认 0 = 不限制，日请求次数不受任何上限约束。
     # 需要自我保护时在配置里设 watch.min_interval_seconds（如 300 / 1800）即可恢复下限。
     floor = int(float(watch_cfg.get("min_interval_seconds", 0) or 0))
     floor = max(0, floor)
     normal = max(floor, int(normal))
-    low = max(floor, int(low))
-    low = min(low, normal)          # 正常间隔更短时，不退化成更慢
     repeat = cfg["alert"].get("repeat", {}) or {}
     levels = policy.levels
     low_threshold = levels.threshold_of(1) if levels.enabled else Decimal(str(repeat.get("threshold", 3.0)))
-    urgent = blackout = low
-    if levels.enabled:
-        urgent = max(floor, min(low, int(float(watch_cfg.get("urgent_interval_minutes", 20)) * 60)))
-        blackout = max(floor, min(urgent, int(float(watch_cfg.get("blackout_interval_minutes", 10)) * 60)))
+    # 小时表的所有余额档使用同一周期，旧配置残留的加速间隔也不再生效。
+    low = urgent = blackout = normal
+    if not hourly_meter(cfg):
+        low = args.low_interval if args.low_interval is not None else int(
+            float(watch_cfg.get("low_interval_minutes", 30) or 30) * 60
+        )
+        low = max(floor, min(low, normal))
+        urgent = blackout = low
+        if levels.enabled:
+            urgent = max(floor, min(low, int(float(watch_cfg.get("urgent_interval_minutes", 20)) * 60)))
+            blackout = max(floor, min(urgent, int(float(watch_cfg.get("blackout_interval_minutes", 10)) * 60)))
     room_code = args.room or cfg["room"].get("code") or ""
     print(
         f"开始监控 room={room_code or '-'} interval={normal}s low={low}s "
@@ -1080,8 +1260,10 @@ def cmd_watch(args: argparse.Namespace) -> int:
             f"levels=on(≤{levels.threshold_of(1)}/{levels.threshold_of(2)}/"
             f"{levels.threshold_of(3)}/{levels.threshold_of(4)}) "
             f"urgent={urgent}s blackout={blackout}s "
+            f"low_repeat={levels.low_repeat_interval_minutes:g}min "
+            f"urgent_repeat={levels.urgent_repeat_interval_minutes:g}min "
             if levels.enabled else
-            f"repeat={low_threshold:.2f}元/每次命中即发 "
+            f"repeat={low_threshold:.2f}元/同余额不重复发邮件 "
         )
         + f"quiet={cfg['alert'].get('quiet_hours') or 'off'} db={svc.store.path}"
     )
@@ -1089,9 +1271,10 @@ def cmd_watch(args: argparse.Namespace) -> int:
     print(f"邮件通道：{'就绪' if ready else '未就绪 - ' + why}  {notifier.mask()}")
     failed = startup_failures
     notified = startup_notified
-    cached_amount = None
+    cached_amount = _last_known_amount(svc.store, room_code) if aligned else None
     while True:
         reading = None
+        previous_amount = cached_amount
         started = datetime.now().astimezone()
         tick = time.monotonic()
         error = None
@@ -1132,7 +1315,7 @@ def cmd_watch(args: argparse.Namespace) -> int:
         if cached_amount is None and not (error or "").startswith("SQLITE_"):
             cached_amount = _last_known_amount(svc.store, room_code)
         interval = normal
-        if cached_amount is not None and cached_amount <= low_threshold:
+        if not hourly_meter(cfg) and cached_amount is not None and cached_amount <= low_threshold:
             interval = low
             if levels.enabled and cached_amount < levels.threshold_of(3):
                 interval = blackout
@@ -1143,12 +1326,28 @@ def cmd_watch(args: argparse.Namespace) -> int:
                 if reading:
                     svc.store.meta_set("watch:last_success", reading.fetched_at.isoformat())
                 svc.store.meta_set("watch:interval_seconds", interval)
+                svc.store.meta_set("watch:hourly_meter", int(hourly_meter(cfg)))
                 svc.store.meta_set("watch:failure", f"{failed} {error}" if error else None)
             except sqlite3.Error:
                 logging.warning("无法更新采集健康状态")
-        delay = _sleep_seconds(cfg, started, time.monotonic() - tick, interval, floor)
+        recheck = reading is not None and previous_amount is not None and reading.amount == previous_amount
+        if aligned:
+            local = summary_mod.business_time(cfg, started)
+            try:
+                event, recheck = record_poll(svc.store, room_code, local, previous_amount,
+                                             reading.amount if reading else None)
+                stats = poll_stats(svc.store, room_code, local)
+                print(f"采集统计 {local:%Y-%m-%d %H:%M:%S} {event} | {format_poll_stats(stats)}")
+            except sqlite3.Error as exc:
+                # 统计故障不重放业务请求，保留本轮金额比较和原调度。
+                logging.warning("无法记录采集统计 %s", type(exc).__name__)
+        delay = _sleep_seconds(cfg, started, time.monotonic() - tick, interval, floor,
+                               fixed=args.interval is not None, recheck=recheck)
         if error in {"SQLITE_BUSY", "SQLITE_LOCKED"}:
             delay += random.uniform(0.1, 0.5)
+        if aligned:
+            target = summary_mod.business_time(cfg, started + timedelta(seconds=time.monotonic() - tick + delay))
+            print(f"下次采集 {target:%Y-%m-%d %H:%M:%S}（每小时 :{POLL_MINUTE} 对齐）")
         time.sleep(delay)
 
 
@@ -1204,8 +1403,21 @@ def build_parser() -> argparse.ArgumentParser:
     output.add_argument("--send", action="store_true", help="实际发送邮件")
     sp.set_defaults(func=cmd_summary)
 
+    sp = sub.add_parser("mail-groups", help="查看或分配邮件收件人分组")
+    sp.add_argument("action", choices=["list", "assign", "remove"])
+    sp.add_argument("address", nargs="?", help="邮箱地址（assign / remove 必填）")
+    sp.add_argument("group", nargs="?", choices=list(groups_mod.GROUPS),
+                    help="目标分组（assign 必填）")
+    sp.add_argument("--json", action="store_true", help="list 输出 JSON")
+    sp.set_defaults(func=cmd_mail_groups)
+
     sp = sub.add_parser("health", help="只读检查采集心跳与最近故障")
     sp.set_defaults(func=cmd_health)
+
+    sp = sub.add_parser("poll-stats", help="只读查看小时表最近 24 小时主查与补查统计")
+    sp.add_argument("--at", help="统计截止时间，ISO 格式，缺省为现在")
+    sp.add_argument("--json", action="store_true", help="输出统计和每小时查询结果")
+    sp.set_defaults(func=cmd_poll_stats)
 
     sp = sub.add_parser("maintenance", help="清理历史数据（默认保留 90 天）")
     sp.add_argument("--days", type=int, default=90, help="保留天数，默认 90")
@@ -1226,9 +1438,9 @@ def build_parser() -> argparse.ArgumentParser:
     sp = sub.add_parser("watch", help="常驻监控 + 阈值/高耗告警")
     sp.add_argument("--room", help="房间编码，缺省读配置")
     sp.add_argument("--interval", type=int, default=None,
-                    help="正常轮询间隔（秒），缺省读 watch.interval_minutes；不设下限")
+                    help="指定固定间隔（秒）覆盖整点对齐调度；缺省按 watch 配置")
     sp.add_argument("--low-interval", dest="low_interval", type=int, default=None,
-                    help="低余额轮询间隔（秒），缺省读 watch.low_interval_minutes；不设下限")
+                    help="仅非小时表使用的低余额轮询间隔（秒），缺省读 watch.low_interval_minutes")
     sp.add_argument("--threshold", type=float, default=None, help="预警阈值（元）")
     sp.add_argument("--mail-threshold", dest="mail_threshold", type=float, default=None,
                     help="邮件告警阈值（元）")
